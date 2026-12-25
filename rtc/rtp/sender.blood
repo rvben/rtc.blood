@@ -121,8 +121,8 @@ priv struct Stream {
     keyframe_at: Option<u64>
     /// Frames were left out, so only a keyframe can follow.
     broken: bool
-    /// The packets before this one belong to the keyframe that came after frames were left out. A
-    /// next one would be as large, so leaving this one out as well would only stop the picture.
+    /// The packets before this one belong to a keyframe that was made after congestion began. A next one
+    /// would be as large, so leaving this one out as well would only stop the picture.
     fresh: u64
     /// Packets before this one are of no use any more.
     useful: u64
@@ -254,13 +254,15 @@ pub fn Sender.send_frame(mut s: Sender, now: u64, stream: u64, captured: u64, fr
     let audio = s.streams[stream].config.codec == .Opus
     let payloads = packetize(s.streams[stream].config.codec, frame, max_payload(s, stream))
     if payloads.is_empty() { return false }
-    if s.streams[stream].broken {
-        if !is_keyframe(s.streams[stream].config.codec, payloads) {
+    if s.streams[stream].broken || (!audio && s.estimator.is_draining()) {
+        if is_keyframe(s.streams[stream].config.codec, payloads) {
+            s.streams[stream].broken = false
+            // One at a time, or a receiver that keeps asking for keyframes makes the queue ever longer.
+            if !keeps_keyframe(s, stream) { s.streams[stream].fresh = s.streams[stream].next + payloads.len() }
+        } else if s.streams[stream].broken {
             s.streams[stream].stats.refused += 1
             return true
         }
-        s.streams[stream].broken = false
-        s.streams[stream].fresh = s.streams[stream].next + payloads.len()
     }
     let queued = if audio { s.audio.len() } else { s.video.len() }
     if queued + payloads.len() > (if audio { AUDIO_HISTORY / 2 } else { MAX_QUEUE }) {
@@ -341,6 +343,14 @@ pub fn Sender.poll(mut s: Sender, now: u64) -> Vec<Outgoing> {
     }
     announce(mut s)
     out
+}
+
+/// Whether a keyframe waits that has to go out also when the queue drains.
+priv fn keeps_keyframe(s: Sender, stream: u64) -> bool {
+    for n in 0..s.video.len() {
+        if s.video.get(n) is .Some(q) && q.stream == stream { return q.sequence < s.streams[stream].fresh }
+    }
+    false
 }
 
 /// Whether video waits that a new keyframe can replace.
