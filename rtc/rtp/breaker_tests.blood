@@ -4,7 +4,7 @@ priv fn block(highest: u32, fraction: u8) -> ReportBlock {
     ReportBlock { ssrc: VIDEO, fraction_lost: fraction, lost: 0, highest, jitter: 0, last_sender_report: 0, delay: 0 }
 }
 
-priv fn out(packets: u64, octets: u64) -> Outlay { Outlay { packets, octets, all: packets, spared: 0 } }
+priv fn out(packets: u64, octets: u64) -> Outlay { Outlay { packets, octets, known: 0, losses: 0 } }
 
 test "stops when no report comes for 15 seconds" {
     let b = Breaker.new()
@@ -88,36 +88,67 @@ test "a stream that slows down when told goes on" {
     assert eased == 1
 }
 
-/// What the breaker allows after ten reports, one each second. The round trip that the last one shows is
-/// `last`.
-priv fn allows(fraction: u8, rtt: u64, last: u64, spared: u64) -> Option<f64> {
+/// What the breaker allows after `count` reports, one each second, when much is sent before the last one.
+/// That one shows a round trip of `last`, all others one of `rtt`. `losses` are those that transport
+/// feedback tells of, among 512 packets for each report.
+priv fn allows(count: u64, fraction: u8, rtt: u64, last: u64, losses: Option<u64>) -> Option<f64> {
     let b = Breaker.new()
     b.sending(0)
-    for i in 1..11u64 {
-        let packets = i * 512
-        let sent = Outlay { packets, octets: packets * 1000, all: packets, spared: i * spared }
-        assert b.report(i * 1_000_000, block(i.to_u32(), fraction), if i == 10 { last } else { rtt }, sent) != .Stop(.Congestion)
+    for i in 1..=count {
+        let packets = i * 512 + (if i == count { 1_000_000 } else { 0 })
+        let sent = Outlay { packets, octets: packets * 1000, known: if losses is .Some(_) { i * 512 } else { 0 }, losses: i * losses.unwrap_or(0) }
+        assert b.report(i * 1_000_000, block(i.to_u32(), fraction), if i == count { last } else { rtt }, sent) == .Continue
     }
     b.limit()
 }
 
 test "one report that waited on its way does not count for much" {
-    let .Some(quick) = allows(2, 4000, 4000, 0) else { assert false }
-    let .Some(waited) = allows(2, 4000, 90_000, 0) else { assert false }
+    let .Some(quick) = allows(60, 2, 4000, 4000, .None) else { assert false }
+    let .Some(waited) = allows(60, 2, 4000, 90_000, .None) else { assert false }
     // The smoothed round trip is 0.8 * 4 + 0.2 * 90 = 21.2 ms.
     assert waited > quick * 4.0 / 21.3 && waited < quick * 4.0 / 21.1
     // When all of them take that long, the path is that long.
-    let .Some(long) = allows(2, 90_000, 90_000, 0) else { assert false }
+    let .Some(long) = allows(60, 2, 90_000, 90_000, .None) else { assert false }
     assert long < quick * 4.0 / 89.0
 }
 
-test "packets that got lost together while the path stood still are one loss" {
-    // 32 of 256, which are 64 of 512 packets.
-    let .Some(all) = allows(32, 4000, 4000, 0) else { assert false }
-    let .Some(some) = allows(32, 4000, 4000, 60) else { assert false }
-    // Four of them were lost on their own: the share is 16 times less.
+test "the first report counts no more than the others when it waited" {
+    let b = Breaker.new()
+    b.sending(0)
+    for i in 1..=8u64 {
+        assert b.report(i * 1_000_000, block(i.to_u32(), 2), if i == 1 { 150_000 } else { 4000 }, out(i * 4000, i * 4_000_000)) == .Continue
+        // 1000 bytes, 1 of 128 lost, and a smoothed round trip of 4 + 146 * 0.8^(i - 1) / (1 + 0.8 + ...) ms.
+        if i >= 4 { assert b.limit().unwrap_or(1e9) > 10_000.0 / (0.0294 * 0.0722) }
+        if i == 8 { assert b.limit().unwrap_or(1e9) > 10_000.0 / (0.0114 * 0.0722) }
+    }
+    assert b.trips > 4.1 && b.rounds / b.trips < 0.0114
+}
+
+test "transport feedback tells how many losses there were, in place of the share that got lost" {
+    // 32 of 256 packets got lost, and most of them together.
+    let .Some(all) = allows(10, 32, 4000, 4000, .None) else { assert false }
+    let .Some(some) = allows(10, 32, 4000, 4000, .Some(4)) else { assert false }
+    // 4 of 512 are 16 times less.
     assert some > all * 3.99 && some < all * 4.01
-    assert allows(32, 4000, 4000, 64) is .None
-    // The other side may tell of a loss later than `spared` does.
-    assert allows(0, 4000, 4000, 64) is .None
+    assert allows(10, 32, 4000, 4000, .Some(0)) is .None
+}
+
+test "there is no limit before enough reports have come" {
+    // The first round trips and losses of a session are too few to go by.
+    for count in 1..=3u64 { assert allows(count, 32, 90_000, 90_000, .None) is .None }
+    assert allows(4, 32, 90_000, 90_000, .None) is .Some(_)
+}
+
+test "what a stream that sends little shows does not limit it later" {
+    let b = Breaker.new()
+    b.sending(0)
+    // 20 packets of 200 bytes each second, of which one gets lost, on a path of 50 ms. The formula gives
+    // 10 * 200 / (0.05 * 0.18) = 220 kB/s.
+    for i in 1..=10u64 {
+        assert b.report(i * 1_000_000, block(i.to_u32(), 13), 50_000, out(i * 20, i * 4000)) == .Continue
+        assert b.limit() is .None
+    }
+    // Close to that rate, it does.
+    assert b.report(11_000_000, block(11, 13), 50_000, out(1000, 200_000)) == .Continue
+    assert b.limit() is .Some(most) && most > 200_000.0 && most < 240_000.0
 }

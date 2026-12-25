@@ -55,8 +55,8 @@ priv fn Pipe.put(mut p: Pipe) {
         if at % 524_000 < p.still {
             let end = at - at % 524_000 + p.still
             if p.waiting.0 != end { p.waiting = (end, 0) }
+            if p.waiting.1 == 50 { return }
             p.waiting.1 += 1
-            if p.waiting.1 > 50 { return }
             // They come one after the other, faster than they were sent.
             at = end + p.waiting.1 * 140
         }
@@ -330,14 +330,15 @@ test "a path that stands still for a moment again and again is not a slow one" (
     assert mean > 40_000_000
     assert p.e.loss() < 0.02
     // Twice in a second, all but the 50 packets of each time get lost together.
-    let (_, spared) = p.e.spared()
+    let (known, losses) = p.e.losses()
     let lost = p.e.sent.filter({ x => x.fate == .Lost }).len()
-    assert spared > 10_000 && lost > 500
+    assert lost > 500 && losses > 40 && losses < 70 && known > 100_000
     // Without such times, each loss counts.
     let q = Pipe.new(seed, RANGE, 200_000_000)
     q.loss = 0.02
     let _ = q.run(10_000_000)
-    assert q.e.spared().1 == 0
+    let (known, losses) = q.e.losses()
+    assert losses > known / 65 && losses < known / 40
 }
 
 test "packets that waited for a path that stood still are not a queue" (seed: u64) {
@@ -377,9 +378,9 @@ test "feedback that gets lost does not tell of a path that stands still" {
     let p = Pipe.new(1, RateRange { min: 100_000, start: 4_000_000, max: 4_000_000 }, 100_000_000)
     p.unheard = 3
     let _ = p.run(10_000_000)
-    assert p.messages > 100 && p.e.stop is .None && p.e.spared().1 == 0
+    assert p.messages > 100 && p.e.stop is .None
     // Nor of packets that got lost.
-    assert p.e.loss() == 0.0 && p.e.target() == 4_000_000
+    assert p.e.losses().1 == 0 && p.e.loss() == 0.0 && p.e.target() == 4_000_000
 }
 
 test "the messages go on from number 255 to 0" {
@@ -418,10 +419,21 @@ test "one packet at a time on a very slow link is not a path that stands still" 
 
 test "of the packets that get lost while the path stands still, one counts" {
     let e = Estimator.new(RANGE)
-    e.stop = .Some(Stop { from: 1000, until: 5000, end: 9000, lost: 0 })
-    for at in [999i64, 1000, 2000, 4999, 5000] { spare(mut e, at) }
-    assert e.spared == 2
-    e.stop = .Some(Stop { from: 10_000, until: 12_000, end: 13_000, lost: 0 })
-    spare(mut e, 11_000)
-    assert e.spared == 2
+    e.stop = .Some(Stop { from: 1000, until: 5000, end: 9000, lossy: false })
+    for at in [999i64, 1000, 2000, 4999, 5000] { count_loss(mut e, at) }
+    assert e.losses == 3
+    e.stop = .Some(Stop { from: 10_000, until: 12_000, end: 13_000, lossy: false })
+    count_loss(mut e, 11_000)
+    assert e.losses == 4
+}
+
+test "a packet that was overtaken is no loss once it arrives" {
+    let e = Estimator.new(RANGE)
+    let first = e.sent(1_000_000, 1000)
+    for i in 1..4u64 { let _ = e.sent(1_000_000 + i * 1000, 1000) }
+    let whole = all_arrived(first, 4)
+    e.feedback(1_050_000, TransportFeedback { arrivals: whole.arrivals.filter({ a => a.sequence != whole.base + 1 }), ..whole })
+    assert e.losses() == (4, 1)
+    e.feedback(1_075_000, TransportFeedback { number: whole.number + 1, ..all_arrived(first + 1, 1) })
+    assert e.losses() == (4, 0)
 }

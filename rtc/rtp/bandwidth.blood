@@ -119,9 +119,9 @@ priv struct Point { at: f64, delay: f64 }
 priv struct Bucket { slot: i64, bytes: u64 }
 
 /// The path stood still: what was sent after `from` and before `until` was not to arrive in time. `end`
-/// is the first arrival after that. `lost` is how many of those packets never arrived.
+/// is the first arrival after that. `lossy` once one of those packets turned out to be lost.
 @derive(Copy)
-priv struct Stop { from: i64, until: i64, end: i64, lost: u64 }
+priv struct Stop { from: i64, until: i64, end: i64, lossy: bool }
 
 /// The packets of a train. `end` is set when the last one went out, at `at`.
 @derive(Copy)
@@ -164,8 +164,10 @@ pub struct Estimator {
     /// The packet that arrived last, and when.
     newest: Option<(u64, i64)>
     stop: Option<Stop>
-    /// Packets that got lost while the path stood still, except one for each time.
-    spared: u64
+    /// Packets that feedback told of, and the losses among them. What got lost while the path stood still
+    /// is one loss for each time.
+    known: u64
+    losses: u64
     /// Turns the wrapping time of the feedback into one that goes on.
     raw_arrival: Option<i64>
     arrival_offset: i64
@@ -212,7 +214,7 @@ pub fn Estimator.new(range: RateRange) -> Estimator {
         group: .None, before: .None, points: std.VecDeque.new(), accumulated: 0.0, smoothed: 0.0, trend: 0.0
         threshold: THRESHOLD, threshold_at: .None, over_since: .None
         base: .None, base_now: .None, base_at: 0, standing: .None, queue: 0, draining: .None
-        buckets: std.VecDeque.new(), first_arrival: .None, newest: .None, stop: .None, spared: 0, raw_arrival: .None, arrival_offset: 0
+        buckets: std.VecDeque.new(), first_arrival: .None, newest: .None, stop: .None, known: 0, losses: 0, raw_arrival: .None, arrival_offset: 0
         phase: .Increase, starting: true, by_delay: start.to_f64(), by_loss: max.to_f64(), cap: max.to_f64(), eased: .None
         link: .None, link_variance: 0.4, changed_at: .None, decreased_at: .None
         window: 1, window_since: 0, window_packets: 0, window_lost: 0, counted: 0, loss: 0.0, rtt: 100_000
@@ -360,7 +362,10 @@ pub fn Estimator.feedback(mut e: Estimator, now: u64, f: TransportFeedback) {
         let sequence = base + distance(a.sequence, f.base)
         let p = noted(e, sequence)
         if p.sequence != sequence || p.fate == .Arrived { continue }
-        if p.fate == .Lost && p.window == e.window && e.window_lost > 0 { e.window_lost -= 1 }
+        if p.fate == .Lost && p.window > 0 {
+            if p.window == e.window && e.window_lost > 0 { e.window_lost -= 1 }
+            if e.losses > 0 { e.losses -= 1 }
+        }
         let at = arrival_time(mut e, a.time)
         notice_stop(mut e, sequence, at)
         e.sent[sequence % SENT].fate = .Arrived
@@ -379,10 +384,12 @@ pub fn Estimator.feedback(mut e: Estimator, now: u64, f: TransportFeedback) {
         let i = e.open % SENT
         let told = follows || e.open >= base
         let counts = told && e.open >= e.counted && !held(e, e.sent[i].at.to_i64())
+        if told { e.known += 1 }
         if counts { e.window_packets += 1 }
         if e.sent[i].fate == .Unknown {
             e.sent[i].fate = .Lost
-            if counts { e.window_lost += 1 } else if told { spare(mut e, e.sent[i].at.to_i64()) }
+            if counts { e.window_lost += 1 }
+            if told { count_loss(mut e, e.sent[i].at.to_i64()) }
         }
         e.sent[i].window = if counts { e.window } else { 0 }
         e.open += 1
@@ -413,7 +420,7 @@ priv fn notice_stop(mut e: Estimator, sequence: u64, at: i64) {
     if missed <= STILL * BUCKET + packets.to_i64() { return }
     // A path that stands still most of the time cannot carry more.
     if e.stop is .Some(s) { if before - s.end < gap { return } }
-    e.stop = .Some(Stop { from: next.at.to_i64(), until: next.at.to_i64() + missed, end: at, lost: 0 })
+    e.stop = .Some(Stop { from: next.at.to_i64(), until: next.at.to_i64() + missed, end: at, lossy: false })
 }
 
 /// Whether a packet that was sent at `sent` met the path when it stood still.
@@ -421,17 +428,20 @@ priv fn held(e: Estimator, sent: i64) -> bool {
     if e.stop is .Some(s) { sent >= s.from && sent < s.until } else { false }
 }
 
-/// Counts a lost packet that was sent at `sent`, when the path stood still.
-priv fn spare(mut e: Estimator, sent: i64) {
-    if !held(e, sent) { return }
-    let .Some(s) = e.stop else { return }
-    if s.lost > 0 { e.spared += 1 }
-    e.stop = .Some(Stop { lost: s.lost + 1, ..s })
+/// Counts a lost packet that was sent at `sent`.
+priv fn count_loss(mut e: Estimator, sent: i64) {
+    if held(e, sent) {
+        let .Some(s) = e.stop else { return }
+        if s.lossy { return }
+        e.stop = .Some(Stop { lossy: true, ..s })
+    }
+    e.losses += 1
 }
 
-/// How many packets went out in all, and how many of them got lost with others while the path stood
-/// still. For TCP, all packets that get lost at one time are one loss.
-pub fn Estimator.spared(e: Estimator) -> (u64, u64) { (e.next, e.spared) }
+/// How many packets feedback told of until now, and how many losses there were among them. For TCP, all
+/// packets that get lost at one time are one loss, so those of a time at which the path stood still count
+/// as one.
+pub fn Estimator.losses(e: Estimator) -> (u64, u64) { (e.known, e.losses) }
 
 /// The lowest delay of late. It contains the difference between the clocks.
 priv fn lowest_delay(e: Estimator) -> Option<i64> {

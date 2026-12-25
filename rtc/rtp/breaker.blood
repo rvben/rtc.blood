@@ -27,17 +27,20 @@ priv const REPORT_TIMEOUT: u64 = 15_000_000
 /// Reports in a row without progress. The interval of the reports is longer than a frame or a round
 /// trip here, so section 4.2 gives five.
 priv const STALLED: u32 = 5
+/// Below this part of the harmful rate, that rate is no limit. There is no danger then, and what a few small
+/// packets show does not hold for a stream that sends many large ones.
+priv const NEAR: f64 = 0.3
 
-/// What went out in all until now.
+/// What went out until now, and what became of it.
 @derive(Copy)
 pub struct Outlay {
     /// Of this stream.
     pub packets: u64
     pub octets: u64
-    /// Of all streams, and how many of those got lost with others while the path stood still. TCP sees
-    /// that as one loss.
-    pub all: u64
-    pub spared: u64
+    /// Packets of all streams that transport feedback told of, and the losses among them that TCP would
+    /// have seen: packets that get lost together are one. Both are 0 without such feedback.
+    pub known: u64
+    pub losses: u64
 }
 
 @derive(Copy)
@@ -53,17 +56,19 @@ pub struct Breaker {
     /// Reports since the start or the last `Ease`.
     heard: u64
     eased: bool
-    /// The smoothed round trip in seconds (section 3). A report that waited somewhere on its way says little
-    /// about the path.
-    round: Option<f64>
+    /// The sum of the round trips in seconds, and how many they count for. Each report takes a fifth off
+    /// both, which is the smoothing of section 3 without the first round trip counting for five. A report
+    /// that waited somewhere on its way says little about the path.
+    rounds: f64
+    trips: f64
     /// The last report showed too much as well.
     over: bool
-    /// Payload bytes per second above which this is harm.
+    /// Payload bytes per second above which this is harm, when the stream comes near it.
     limit: Option<f64>
 }
 
 pub fn Breaker.new() -> Breaker {
-    Breaker { since: .None, highest: .None, stalled: 0, sent: Outlay { packets: 0, octets: 0, all: 0, spared: 0 }, reports: std.VecDeque.new(), heard: 0, eased: false, round: .None, over: false, limit: .None }
+    Breaker { since: .None, highest: .None, stalled: 0, sent: Outlay { packets: 0, octets: 0, known: 0, losses: 0 }, reports: std.VecDeque.new(), heard: 0, eased: false, rounds: 0.0, trips: 0.0, over: false, limit: .None }
 }
 
 /// Tells that a packet went out.
@@ -88,8 +93,8 @@ pub fn Breaker.report(mut b: Breaker, now: u64, block: ReportBlock, rtt: u64, ou
     b.since = .Some(now)
     let sent = out.packets - std.num.min(b.sent.packets, out.packets)
     let bytes = out.octets - std.num.min(b.sent.octets, out.octets)
-    let all = out.all - std.num.min(b.sent.all, out.all)
-    let spared = out.spared - std.num.min(b.sent.spared, out.spared)
+    let known = out.known - std.num.min(b.sent.known, out.known)
+    let losses = out.losses - std.num.min(b.sent.losses, out.losses)
     b.sent = out
     let moved = if b.highest is .Some(h) { block.highest != h } else { true }
     b.highest = .Some(block.highest)
@@ -98,8 +103,8 @@ pub fn Breaker.report(mut b: Breaker, now: u64, block: ReportBlock, rtt: u64, ou
     if interval == 0 { return .Continue }
 
     let seconds = interval.to_f64() / 1_000_000.0
-    // The report may tell of a loss before or after `spared` does, so this can be negative.
-    let loss = block.fraction_lost.to_f64() / 256.0 - (if all > 0 { spared.to_f64() / all.to_f64() } else { 0.0 })
+    // The fraction lost only approximates the rate of the losses that TCP sees.
+    let loss = if known > 0 { losses.to_f64() / known.to_f64() } else { block.fraction_lost.to_f64() / 256.0 }
     b.reports.push_back(Heard { at: interval, loss, rate: bytes.to_f64() / seconds, packets: sent })
     b.heard += 1
     let size = if out.packets > 0 { out.octets.to_f64() / out.packets.to_f64() } else { 0.0 }
@@ -107,15 +112,16 @@ pub fn Breaker.report(mut b: Breaker, now: u64, block: ReportBlock, rtt: u64, ou
     // Section 4.3: CB_INTERVAL, in reports, with one frame per group and a frame time below the
     // other terms.
     if rtt > 0 {
-        let latest = rtt.to_f64() / 1_000_000.0
-        b.round = .Some(if b.round is .Some(r) { 0.8 * r + 0.2 * latest } else { latest })
+        b.rounds = 0.8 * b.rounds + rtt.to_f64() / 1_000_000.0
+        b.trips = 0.8 * b.trips + 1.0
     }
-    let round = b.round.unwrap_or(0.0)
+    let round = if b.trips > 0.0 { b.rounds / b.trips } else { 0.0 }
     let span = std.f64.min(std.f64.max(10.0 * round, 3.0 * seconds), 15.0)
     let need = std.num.clamp(std.f64.ceil(span / seconds).to_u64(), 3u64, 60u64)
     while b.reports.len() > need { let _ = b.reports.pop_front() }
     b.limit = .None
-    if b.round is .None { return .Continue }
+    // After `Ease` it is known already that the path has trouble.
+    if b.trips == 0.0 || (b.heard <= need && !b.eased) { return .Continue }
     let time = 0.0
     let loss = 0.0
     // The rate now, not the mean, so that a sender that has slowed down already is left alone.
@@ -130,7 +136,10 @@ pub fn Breaker.report(mut b: Breaker, now: u64, block: ReportBlock, rtt: u64, ou
         }
     }
     let p = loss / time
-    if p > 0.0 { b.limit = .Some(10.0 * size / (round * std.f64.pow(2.0 * p / 3.0, 0.5))) }
+    if p > 0.0 {
+        let most = 10.0 * size / (round * std.f64.pow(2.0 * p / 3.0, 0.5))
+        if b.eased || sending > NEAR * most { b.limit = .Some(most) }
+    }
     if b.heard <= need { return .Continue }
     let harm = count >= need && b.limit is .Some(most) && sending > most
     if !harm {
@@ -154,5 +163,5 @@ pub fn Breaker.report(mut b: Breaker, now: u64, block: ReportBlock, rtt: u64, ou
 }
 
 /// The rate in payload bytes per second at which this stops the stream, with the loss of late.
-/// `.None` without loss.
+/// `.None` without loss, far below that rate, and while too few reports have come.
 pub fn Breaker.limit(b: Breaker) -> Option<f64> { b.limit }

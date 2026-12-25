@@ -644,8 +644,8 @@ priv fn heard(mut s: Sender, now: u64, b: ReportBlock) {
     }
     if s.streams[i].config.codec != .Opus { s.estimator.report(now, b.fraction_lost) }
     let stats = s.streams[i].stats
-    let (all, spared) = s.estimator.spared()
-    let verdict = s.streams[i].breaker.report(now, b, s.rtt.unwrap_or(0), Outlay { packets: stats.packets, octets: stats.octets, all, spared })
+    let (known, losses) = s.estimator.losses()
+    let verdict = s.streams[i].breaker.report(now, b, s.rtt.unwrap_or(0), Outlay { packets: stats.packets, octets: stats.octets, known, losses })
     if s.streams[i].config.codec != .Opus {
         // The breaker is for when this has failed.
         s.estimator.set_cap(s.streams[i].breaker.limit().map({ move l => l * 8.0 * BREAKER_MARGIN }))
