@@ -378,6 +378,8 @@ test "feedback that gets lost does not tell of a path that stands still" {
     p.unheard = 3
     let _ = p.run(10_000_000)
     assert p.messages > 100 && p.e.stop is .None && p.e.spared().1 == 0
+    // Nor of packets that got lost.
+    assert p.e.loss() == 0.0 && p.e.target() == 4_000_000
 }
 
 test "the messages go on from number 255 to 0" {

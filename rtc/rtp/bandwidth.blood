@@ -351,7 +351,8 @@ pub fn Estimator.feedback(mut e: Estimator, now: u64, f: TransportFeedback) {
     e.feedback_at = .Some(now)
     e.halved_at = now
     // Packets that a lost message told of are not packets that did not arrive.
-    if e.awaited != .Some(f.number) { e.newest = .None }
+    let follows = e.awaited == .Some(f.number)
+    if !follows { e.newest = .None }
     e.awaited = .Some(if f.number == 255 { 0 } else { f.number + 1 })
     let state = 0i64
     let lowest: Option<i64> = .None
@@ -376,11 +377,12 @@ pub fn Estimator.feedback(mut e: Estimator, now: u64, f: TransportFeedback) {
     // Everything before the end of the message that has not arrived is lost, as far as we know.
     while e.open < end {
         let i = e.open % SENT
-        let counts = e.open >= e.counted && !held(e, e.sent[i].at.to_i64())
+        let told = follows || e.open >= base
+        let counts = told && e.open >= e.counted && !held(e, e.sent[i].at.to_i64())
         if counts { e.window_packets += 1 }
         if e.sent[i].fate == .Unknown {
             e.sent[i].fate = .Lost
-            if counts { e.window_lost += 1 } else { spare(mut e, e.sent[i].at.to_i64()) }
+            if counts { e.window_lost += 1 } else if told { spare(mut e, e.sent[i].at.to_i64()) }
         }
         e.sent[i].window = if counts { e.window } else { 0 }
         e.open += 1
