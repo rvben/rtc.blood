@@ -322,7 +322,7 @@ pub fn Sender.poll(mut s: Sender, now: u64) -> Vec<Outgoing> {
     let out: Vec<Outgoing> = []
     if !s.stopped {
         for i in 0..s.streams.len() {
-            if s.streams[i].breaker.tick(now) is .Some(why) { stop(mut s, why) }
+            if s.streams[i].breaker.tick(now) is .Some(why) { stop(mut s, now, why) }
         }
     }
     if s.stopped { return out }
@@ -369,7 +369,7 @@ priv fn start_afresh(mut s: Sender, now: u64) {
         s.streams[i].keyframe_at = .None
         ask_keyframe(mut s, now, i)
     }
-    drop_waiting(mut s)
+    drop_waiting(mut s, now)
 }
 
 /// Sends the next group of video, when it is time.
@@ -541,7 +541,7 @@ priv fn queue_repair(mut s: Sender, now: u64, stream: u64, sequence: u64) {
         let .Some(at) = s.streams[stream].sent[slot] else { return }
         if now < at + std.num.min(s.rtt.unwrap_or(10_000), 500_000u64) * 3 / 4 { return }
     } else { return }
-    s.streams[stream].sent[slot] = .Some(now)
+    s.streams[stream].sent[slot] = .None
     if s.video.is_empty() && s.repairs.is_empty() { s.next_group = std.num.max(std.num.min(s.next_group, now + GROUP), now) }
     s.waiting += size
     s.repairs.push_back(Queued { stream, sequence, repair: true, size })
@@ -634,7 +634,8 @@ priv fn heard(mut s: Sender, now: u64, b: ReportBlock) {
     }
     if s.streams[i].config.codec != .Opus { s.estimator.report(now, b.fraction_lost) }
     let stats = s.streams[i].stats
-    let verdict = s.streams[i].breaker.report(now, b, s.rtt.unwrap_or(0), stats.packets, stats.octets)
+    let (all, spared) = s.estimator.spared()
+    let verdict = s.streams[i].breaker.report(now, b, s.rtt.unwrap_or(0), Outlay { packets: stats.packets, octets: stats.octets, all, spared })
     if s.streams[i].config.codec != .Opus {
         // The breaker is for when this has failed.
         s.estimator.set_cap(s.streams[i].breaker.limit().map({ move l => l * 8.0 * BREAKER_MARGIN }))
@@ -647,26 +648,30 @@ priv fn heard(mut s: Sender, now: u64, b: ReportBlock) {
             for x in 0..s.streams.len() {
                 if s.streams[x].config.codec != .Opus && !s.video.is_empty() { ask_keyframe(mut s, now, x) }
             }
-            drop_waiting(mut s)
+            drop_waiting(mut s, now)
         }
-        .Stop(why) => stop(mut s, why)
+        .Stop(why) => stop(mut s, now, why)
     }
 }
 
-priv fn drop_waiting(mut s: Sender) {
+priv fn drop_waiting(mut s: Sender, now: u64) {
     for x in mut s.streams { x.begun = .None }
     s.video.clear()
-    s.repairs.clear()
+    // These were sent before, so the receiver may ask for them again.
+    while s.repairs.pop_front() is .Some(q) {
+        let slot = q.sequence % s.streams[q.stream].sent.len()
+        s.streams[q.stream].sent[slot] = .Some(now)
+    }
     s.waiting = 0
     s.probe = .None
     s.filmed = .None
 }
 
-priv fn stop(mut s: Sender, why: StopReason) {
+priv fn stop(mut s: Sender, now: u64, why: StopReason) {
     if s.stopped { return }
     s.stopped = true
     s.audio.clear()
-    drop_waiting(mut s)
+    drop_waiting(mut s, now)
     s.feedback.clear()
     tell(mut s, .Stopped(why))
 }

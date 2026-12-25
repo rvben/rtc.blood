@@ -353,6 +353,42 @@ test "each packet carries its extensions and fits, also when it is sent again" {
     assert only_video(s.poll(now + 22_000)).len() == 1
 }
 
+/// Asks for the packets `from..to` of the video, counted from the first one.
+priv fn ask_from(from: u64, to: u64) -> Vec<Rtcp> {
+    let lost: Vec<u16> = []
+    for i in from..to { lost.push(nth(65_500, i)) }
+    [.Nack { sender: 9, media: VIDEO, lost }]
+}
+
+test "a packet that waits to be sent again is not queued twice" {
+    let s = video_sender(0, RateRange { min: 1_000_000, start: 2_000_000, max: 2_000_000 })
+    assert s.send_frame(0, 0, 0, encoded(0, true, 60_000))
+    let now = 0u64
+    let count = 0u64
+    while s.queue_time() > 0 {
+        count += only_video(s.poll(now)).len()
+        now += 2000
+    }
+    assert count > 50
+    // The receiver asks each 10 ms for what has not come yet, and all of that takes longer.
+    s.set_rtt(4000)
+    now += 20_000
+    let start = now
+    let went = 0u64
+    while now == start || s.queue_time() > 0 {
+        if (now - start) % 10_000 == 0 { s.receive_rtcp(now, ask_from(went, count)) }
+        went += only_video(s.poll(now)).len()
+        now += 2000
+    }
+    assert now - start > 30_000 && went == count
+    // What waited and was dropped can be asked for again.
+    s.receive_rtcp(now + 20_000, ask_from(0, count))
+    drop_waiting(mut s, now + 20_000)
+    assert s.repairs.is_empty()
+    s.receive_rtcp(now + 40_000, ask_from(0, count))
+    assert s.repairs.len() == count
+}
+
 test "audio does not wait for video" {
     let s = video_sender(0, RateRange { min: 100_000, start: 300_000, max: 300_000 })
     let audio = s.add_stream(audio_config()) ?? fail Error.Malformed

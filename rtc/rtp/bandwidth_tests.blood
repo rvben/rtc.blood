@@ -18,8 +18,19 @@ priv struct Pipe {
     dice: std.rand.Rng
     loss: f64
     longest_queue: u64
+    /// The longest queue. What does not fit is lost.
+    room: u64
+    /// Of each 20 messages with feedback, so many get lost together.
+    unheard: u64
+    messages: u64
     /// Extra time on the way.
     detour: u64
+    /// The path stands still for so long each 524 ms. It keeps 50 packets and drops the others.
+    still: u64
+    /// The end of the last such time, and the packets that wait for it.
+    waiting: (u64, u64)
+    /// How far the clock of the receiver is ahead.
+    ahead: u64
     /// Whether trains go out when the estimator wants them, and how many did.
     trains: bool
     count: u64
@@ -28,7 +39,7 @@ priv struct Pipe {
 priv fn Pipe.new(seed: u64, range: RateRange, capacity: u64) -> Pipe {
     Pipe {
         e: Estimator.new(range), log: ArrivalLog.new(), now: 1_000_000, free_at: 0, capacity, most: 1_000_000_000
-        flying: std.VecDeque.new(), returning: std.VecDeque.new(), dice: std.rand.seeded(seed), loss: 0.0, longest_queue: 0, detour: 0, trains: false, count: 0
+        flying: std.VecDeque.new(), returning: std.VecDeque.new(), dice: std.rand.seeded(seed), loss: 0.0, longest_queue: 0, room: 300_000, unheard: 0, messages: 0, detour: 0, still: 0, waiting: (0, 0), ahead: 0, trains: false, count: 0
     }
 }
 
@@ -38,9 +49,20 @@ priv fn Pipe.put(mut p: Pipe) {
     let start = std.num.max(p.free_at, p.now)
     let queue = start - p.now
     p.longest_queue = std.num.max(p.longest_queue, queue)
-    if queue < 300_000 && p.dice.unit() >= p.loss {
+    if queue < p.room && p.dice.unit() >= p.loss {
         p.free_at = start + 8_000_000_000 / p.capacity
-        p.flying.push_back((sequence, p.free_at + 20_000 + p.detour))
+        let at = p.free_at + 20_000 + p.detour
+        if at % 524_000 < p.still {
+            let end = at - at % 524_000 + p.still
+            if p.waiting.0 != end { p.waiting = (end, 0) }
+            p.waiting.1 += 1
+            if p.waiting.1 > 50 { return }
+            // They come one after the other, faster than they were sent.
+            at = end + p.waiting.1 * 140
+        }
+        // Nothing overtakes them.
+        if p.waiting.0 > 0 { at = std.num.max(at, p.waiting.0 + p.waiting.1 * 140) }
+        p.flying.push_back((sequence, at))
     }
 }
 
@@ -64,13 +86,14 @@ priv fn Pipe.run(mut p: Pipe, time: u64) -> u64 {
     while p.now < end {
         while p.flying.front() is .Some(f) {
             if f.1 > p.now { break }
-            p.log.add(f.1, f.0)
+            p.log.add(f.1 + p.ahead, f.0)
             let _ = p.flying.pop_front()
         }
-        while p.log.poll(p.now, 1, 2) is .Some(f) { p.returning.push_back((p.now + 20_000, f)) }
+        while p.log.poll(p.now + p.ahead, 1, 2) is .Some(f) { p.returning.push_back((p.now + 20_000, f)) }
         while p.returning.front() is .Some(f) {
             if f.0 > p.now { break }
-            p.e.feedback(p.now, f.1)
+            p.messages += 1
+            if p.messages % 20 >= p.unheard { p.e.feedback(p.now, f.1) }
             let _ = p.returning.pop_front()
         }
         p.e.tick(p.now)
@@ -292,4 +315,111 @@ test "eases to a tenth, below the range, and comes back" (seed: u64) {
     assert p.e.target() < 1_000_000
     let _ = p.run(5_000_000)
     assert p.e.target() == 4_000_000
+}
+
+test "a path that stands still for a moment again and again is not a slow one" (seed: u64) {
+    let p = Pipe.new(seed, RANGE, 200_000_000)
+    p.still = 90_000
+    p.ahead = 7_000_000
+    p.trains = true
+    // A train that meets such a time does not end the search.
+    let _ = p.run(3_000_000)
+    assert p.e.target() > 40_000_000
+    let _ = p.run(5_000_000)
+    let mean = p.run(20_000_000)
+    assert mean > 40_000_000
+    assert p.e.loss() < 0.02
+    // Twice in a second, all but the 50 packets of each time get lost together.
+    let (_, spared) = p.e.spared()
+    let lost = p.e.sent.filter({ x => x.fate == .Lost }).len()
+    assert spared > 10_000 && lost > 500
+    // Without such times, each loss counts.
+    let q = Pipe.new(seed, RANGE, 200_000_000)
+    q.loss = 0.02
+    let _ = q.run(10_000_000)
+    assert q.e.spared().1 == 0
+}
+
+test "packets that waited for a path that stood still are not a queue" (seed: u64) {
+    for rate in [1_000_000u64, 2_000_000, 4_000_000, 10_000_000] {
+        let p = Pipe.new(seed, RateRange { min: 100_000, start: rate, max: rate }, 200_000_000)
+        p.still = 90_000
+        p.ahead = 7_000_000
+        assert p.run(20_000_000) > rate - rate / 100
+    }
+}
+
+test "a slow link that stands still now and then is not taken for a fast one" (seed: u64) {
+    let p = Pipe.new(seed, RANGE, 8_000_000)
+    p.still = 90_000
+    p.ahead = 7_000_000
+    p.trains = true
+    let _ = p.run(10_000_000)
+    let mean = p.run(20_000_000)
+    assert mean > 4_000_000 && mean < 8_500_000
+    assert p.longest_queue < 200_000
+}
+
+test "a long queue on a path that stands still now and then drains" {
+    for still in [0u64, 90_000] {
+        let p = Pipe.new(1, RateRange { min: 100_000, start: 8_000_000, max: 8_000_000 }, 20_000_000)
+        p.room = 1_500_000
+        p.still = still
+        let _ = p.run(5_000_000)
+        p.capacity = 1_000_000
+        let _ = p.run(4_000_000)
+        assert p.run(4_000_000) < 1_000_000
+        assert p.longest_queue < 300_000
+    }
+}
+
+test "feedback that gets lost does not tell of a path that stands still" {
+    let p = Pipe.new(1, RateRange { min: 100_000, start: 4_000_000, max: 4_000_000 }, 100_000_000)
+    p.unheard = 3
+    let _ = p.run(10_000_000)
+    assert p.messages > 100 && p.e.stop is .None && p.e.spared().1 == 0
+}
+
+test "the messages go on from number 255 to 0" {
+    let e = Estimator.new(RANGE)
+    for i in 0..600u64 {
+        // The path stands still for 100 ms before the message with number 0.
+        let sent = 1_000_000 + i * 2000
+        let at = (std.num.max(sent, if i < 512 { 0 } else { 2_124_000 }) + 20_000).to_i64()
+        let x = (e.sent(sent, 1000) & 0xffff).to_u16()
+        e.feedback(at.to_u64() + 20_000, TransportFeedback { sender: 1, media: 2, base: x, count: 1, reference: 0, number: (i & 0xff).to_u8(), arrivals: [Arrival { sequence: x, time: at }] })
+        assert (e.stop is .Some(_)) == (i >= 512)
+    }
+}
+
+test "a path that stands still most of the time cannot carry what it carries in between" (seed: u64) {
+    let p = Pipe.new(seed, RANGE, 200_000_000)
+    p.still = 350_000
+    p.trains = true
+    let _ = p.run(20_000_000)
+    assert p.run(10_000_000) < 10_000_000
+}
+
+test "one packet at a time on a very slow link is not a path that stands still" {
+    let e = Estimator.new(RANGE)
+    let now = 1_000_000u64
+    // 1000 bytes each 80 ms, which wait a little longer each time.
+    for i in 0..60u64 {
+        let x = (e.sent(now, 1000) & 0xffff).to_u16()
+        let at = (now + 20_000 + i * 6000).to_i64()
+        e.feedback(at.to_u64() + 20_000, TransportFeedback { sender: 1, media: 2, base: x, count: 1, reference: 0, number: (i & 0xff).to_u8(), arrivals: [Arrival { sequence: x, time: at }] })
+        now += 80_000
+    }
+    assert e.stop is .None
+    assert e.target() < 200_000
+}
+
+test "of the packets that get lost while the path stands still, one counts" {
+    let e = Estimator.new(RANGE)
+    e.stop = .Some(Stop { from: 1000, until: 5000, end: 9000, lost: 0 })
+    for at in [999i64, 1000, 2000, 4999, 5000] { spare(mut e, at) }
+    assert e.spared == 2
+    e.stop = .Some(Stop { from: 10_000, until: 12_000, end: 13_000, lost: 0 })
+    spare(mut e, 11_000)
+    assert e.spared == 2
 }

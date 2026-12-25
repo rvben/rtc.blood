@@ -13,6 +13,11 @@
 /// Growing by some percent a second takes long after a drop, and a sender with little to send learns
 /// nothing. So now and then a short train of packets goes out faster than the estimate. How far it is
 /// stretched on the way tells what the path carries.
+///
+/// A path can also stand still for a moment: the radio of a computer leaves its channel to look for
+/// others or to talk to them. Measured with a Mac on Wi-Fi: 90 ms, twice in a second. The access point
+/// keeps some of the packets of that time and drops the others. That is neither a queue nor too much
+/// traffic, so these packets tell nothing about what the path carries.
 namespace rtc.rtp
 
 @derive(Copy, Eq, Show)
@@ -58,8 +63,11 @@ priv const BASE_TIME: i64 = 10_000_000
 priv const DRAIN_TIME: u64 = 2_000_000
 /// A queue this long halves the rate while it drains, and a shorter one lowers it in proportion.
 priv const HALVING_QUEUE: f64 = 200_000.0
-/// Nothing arrived for more than this many pieces of 10 ms: the path stood still for a moment.
+/// Nothing arrived for more than this many pieces of 10 ms, although packets were on their way: the
+/// path stood still for a moment.
 priv const STILL: i64 = 4
+/// Some packets more than this have to be missing as well. On a slow path they come one by one.
+priv const STILL_PACKETS: f64 = 4.0
 
 /// How much faster than the estimate a train goes: while nothing is known of the path, and later.
 priv const FIRST_PROBE: f64 = 3.0
@@ -80,7 +88,15 @@ priv const PROBE_TRUST: f64 = 0.9
 priv enum Fate { Unknown, Arrived, Lost }
 
 @derive(Copy)
-priv struct SentPacket { sequence: u64, at: u64, size: u64, fate: Fate, window: u64, arrival: i64 }
+priv struct SentPacket {
+    sequence: u64
+    at: u64
+    size: u64
+    fate: Fate
+    /// The window for the loss that it counted in, or 0.
+    window: u64
+    arrival: i64
+}
 
 priv const NEVER_SENT: SentPacket = SentPacket { sequence: 0, at: 0, size: 0, fate: .Unknown, window: 0, arrival: 0 }
 
@@ -102,6 +118,11 @@ priv struct Point { at: f64, delay: f64 }
 @derive(Copy)
 priv struct Bucket { slot: i64, bytes: u64 }
 
+/// The path stood still: what was sent after `from` and before `until` was not to arrive in time. `end`
+/// is the first arrival after that. `lost` is how many of those packets never arrived.
+@derive(Copy)
+priv struct Stop { from: i64, until: i64, end: i64, lost: u64 }
+
 /// The packets of a train. `end` is set when the last one went out, at `at`.
 @derive(Copy)
 priv struct Train { first: u64, end: Option<u64>, at: u64 }
@@ -113,6 +134,8 @@ pub struct Estimator {
     /// The first packet whose fate no feedback has told.
     open: u64
     feedback_at: Option<u64>
+    /// The number that the next message has when none gets lost.
+    awaited: Option<u8>
     halved_at: u64
 
     group: Option<Group>
@@ -138,6 +161,11 @@ pub struct Estimator {
 
     buckets: std.VecDeque<Bucket>
     first_arrival: Option<i64>
+    /// The packet that arrived last, and when.
+    newest: Option<(u64, i64)>
+    stop: Option<Stop>
+    /// Packets that got lost while the path stood still, except one for each time.
+    spared: u64
     /// Turns the wrapping time of the feedback into one that goes on.
     raw_arrival: Option<i64>
     arrival_offset: i64
@@ -180,14 +208,14 @@ pub fn Estimator.new(range: RateRange) -> Estimator {
     Estimator {
         range: RateRange { min, start, max }
         // Full sequence numbers, so that none lies before the start.
-        sent: [], next: 0x1_0000, open: 0x1_0000, feedback_at: .None, halved_at: 0
+        sent: [], next: 0x1_0000, open: 0x1_0000, feedback_at: .None, awaited: .None, halved_at: 0
         group: .None, before: .None, points: std.VecDeque.new(), accumulated: 0.0, smoothed: 0.0, trend: 0.0
         threshold: THRESHOLD, threshold_at: .None, over_since: .None
         base: .None, base_now: .None, base_at: 0, standing: .None, queue: 0, draining: .None
-        buckets: std.VecDeque.new(), first_arrival: .None, raw_arrival: .None, arrival_offset: 0
+        buckets: std.VecDeque.new(), first_arrival: .None, newest: .None, stop: .None, spared: 0, raw_arrival: .None, arrival_offset: 0
         phase: .Increase, starting: true, by_delay: start.to_f64(), by_loss: max.to_f64(), cap: max.to_f64(), eased: .None
         link: .None, link_variance: 0.4, changed_at: .None, decreased_at: .None
-        window: 0, window_since: 0, window_packets: 0, window_lost: 0, counted: 0, loss: 0.0, rtt: 100_000
+        window: 1, window_since: 0, window_packets: 0, window_lost: 0, counted: 0, loss: 0.0, rtt: 100_000
         sent_bytes: std.VecDeque.new(), train: .None, probe_at: .None, probe_wait: PROBE_WAIT
     }
 }
@@ -322,20 +350,24 @@ pub fn Estimator.feedback(mut e: Estimator, now: u64, f: TransportFeedback) {
     if end > e.next { return }
     e.feedback_at = .Some(now)
     e.halved_at = now
+    // Packets that a lost message told of are not packets that did not arrive.
+    if e.awaited != .Some(f.number) { e.newest = .None }
+    e.awaited = .Some(if f.number == 255 { 0 } else { f.number + 1 })
     let state = 0i64
     let lowest: Option<i64> = .None
     for a in f.arrivals {
         let sequence = base + distance(a.sequence, f.base)
         let p = noted(e, sequence)
         if p.sequence != sequence || p.fate == .Arrived { continue }
-        if p.fate == .Lost && p.window == e.window && sequence >= e.counted && e.window_lost > 0 { e.window_lost -= 1 }
+        if p.fate == .Lost && p.window == e.window && e.window_lost > 0 { e.window_lost -= 1 }
         let at = arrival_time(mut e, a.time)
+        notice_stop(mut e, sequence, at)
         e.sent[sequence % SENT].fate = .Arrived
         e.sent[sequence % SENT].arrival = at
         if e.first_arrival is .None { e.first_arrival = .Some(at) }
         count_bytes(mut e.buckets, at, p.size)
         // A train makes a queue on purpose.
-        if in_train(e, sequence) { continue }
+        if in_train(e, sequence) || held(e, p.at.to_i64()) { continue }
         state = combine(state, arrive(mut e, p.at.to_i64(), at))
         let delay = at - p.at.to_i64()
         lowest = .Some(if lowest is .Some(l) { std.num.min(l, delay) } else { delay })
@@ -344,19 +376,65 @@ pub fn Estimator.feedback(mut e: Estimator, now: u64, f: TransportFeedback) {
     // Everything before the end of the message that has not arrived is lost, as far as we know.
     while e.open < end {
         let i = e.open % SENT
-        let counts = e.open >= e.counted
+        let counts = e.open >= e.counted && !held(e, e.sent[i].at.to_i64())
         if counts { e.window_packets += 1 }
         if e.sent[i].fate == .Unknown {
             e.sent[i].fate = .Lost
-            if counts { e.window_lost += 1 }
+            if counts { e.window_lost += 1 } else { spare(mut e, e.sent[i].at.to_i64()) }
         }
-        e.sent[i].window = e.window
+        e.sent[i].window = if counts { e.window } else { 0 }
         e.open += 1
     }
     by_delay(mut e, now, state)
     by_loss(mut e, now)
     if e.probe_at is .None { e.probe_at = .Some(now) }
     judge_train(mut e, now)
+}
+
+/// Sees from the arrival of a packet at `at` that the path stood still before that.
+priv fn notice_stop(mut e: Estimator, sequence: u64, at: i64) {
+    let .Some((last, before)) = e.newest else {
+        e.newest = .Some((sequence, at))
+        return
+    }
+    if at < before { return }
+    e.newest = .Some((sequence, at))
+    let gap = at - before
+    if gap <= STILL * BUCKET { return }
+    let .Some(usual) = lowest_delay(e) else { return }
+    // Nothing can arrive when nothing is sent.
+    let next = noted(e, last + 1)
+    if next.sequence != last + 1 { return }
+    let missed = std.num.min(gap, at - usual - next.at.to_i64())
+    let rate = std.f64.max(received_rate(e).unwrap_or(e.by_delay), 1.0)
+    let packets = STILL_PACKETS * next.size.to_f64() * 8_000_000.0 / rate
+    if missed <= STILL * BUCKET + packets.to_i64() { return }
+    // A path that stands still most of the time cannot carry more.
+    if e.stop is .Some(s) { if before - s.end < gap { return } }
+    e.stop = .Some(Stop { from: next.at.to_i64(), until: next.at.to_i64() + missed, end: at, lost: 0 })
+}
+
+/// Whether a packet that was sent at `sent` met the path when it stood still.
+priv fn held(e: Estimator, sent: i64) -> bool {
+    if e.stop is .Some(s) { sent >= s.from && sent < s.until } else { false }
+}
+
+/// Counts a lost packet that was sent at `sent`, when the path stood still.
+priv fn spare(mut e: Estimator, sent: i64) {
+    if !held(e, sent) { return }
+    let .Some(s) = e.stop else { return }
+    if s.lost > 0 { e.spared += 1 }
+    e.stop = .Some(Stop { lost: s.lost + 1, ..s })
+}
+
+/// How many packets went out in all, and how many of them got lost with others while the path stood
+/// still. For TCP, all packets that get lost at one time are one loss.
+pub fn Estimator.spared(e: Estimator) -> (u64, u64) { (e.next, e.spared) }
+
+/// The lowest delay of late. It contains the difference between the clocks.
+priv fn lowest_delay(e: Estimator) -> Option<i64> {
+    let now = e.base_now ?? e.base?
+    .Some(std.num.min(now, e.base.unwrap_or(now)))
 }
 
 /// The rate for a train of packets to send now, in bits per second. `.None` when there is nothing to
@@ -398,6 +476,12 @@ priv fn judge_train(mut e: Estimator, now: u64) {
     if e.open < end {
         if now < t.at + PROBE_PATIENCE { return }
         end_train(mut e, now, false)
+        return
+    }
+    if held(e, noted(e, t.first).at.to_i64()) || held(e, t.at.to_i64()) {
+        // It says nothing. The next one may go at once.
+        e.train = .None
+        e.probe_at = .Some(now)
         return
     }
     let .Some((sent, arrived)) = speeds(e, t.first, end) else {
