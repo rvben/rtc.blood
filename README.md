@@ -24,8 +24,8 @@ For an SFU, LiveKit, or a stack without native code, look at
 ## Use it
 
 ```sh
-blood pkg add github:rvben/rtc.blood@v0.1.0 --path rtc
-blood pkg add github:rvben/rtc.blood@v0.1.0 --path openssl --name rtc.openssl --allow-ffi
+blood pkg add github:rvben/rtc.blood@v0.1.1 --path rtc
+blood pkg add github:rvben/rtc.blood@v0.1.1 --path openssl --name rtc.openssl --allow-ffi
 ```
 
 `rtc` has no dependencies, capabilities or native code. It needs a provider of `rtc.crypto.Primitives`. The second
