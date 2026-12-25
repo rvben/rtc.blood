@@ -69,13 +69,23 @@ Signaling is yours, and so is its security: whoever can change the fingerprint i
 - TLS to a TURN server. You can carry the TURN messages over a TLS stream of your own.
 - Path MTU discovery. Datagrams are at most 1200 bytes.
 
+## Where it differs from RFC 8083
+
+The circuit breaker stops the video when it does harm or when nobody receives it. In these points it is not the letter
+of the standard:
+
+- It takes its loss rate from the transport feedback, not from the fraction lost in the reports. Packets that get lost
+  in one short pause of the path count as one loss, as TCP would see them. Without such feedback the fraction lost decides.
+- The rate at which it would act also limits the bandwidth estimate, at 70% of it, once the stream sends 30% of that rate.
+- The unusable media of section 4.4 is left to you.
+
 ## What was tested
 
 | Against | Result |
 |---|---|
 | str0m 0.26, both ICE roles and both DTLS roles (`make str0m`) | Passes on Linux x86-64: 60 frames and 4 messages there and back |
-| Chrome on macOS (`make chrome`) | Passes: 60 of 60 frames decoded, all messages came back |
-| Firefox (`make firefox`) | Passed with an earlier version |
+| Chrome on macOS (`make chrome`) | Passes: 60 of 60 frames decoded with 30 seconds of silence halfway, all messages came back |
+| Firefox on macOS (`make firefox`) | Passes, the same |
 | Safari (`make safari`) | Not run |
 | coturn 4.6 over UDP and TCP | Passed in the program that `rtc` comes from. Not part of this repository |
 
