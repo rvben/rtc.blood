@@ -1,9 +1,10 @@
 #!/bin/sh
-# Usage: browser.sh <interop> <clip> <chrome|firefox|safari>
+# Usage: browser.sh <interop> <clip> <chrome|firefox|safari> [seconds]
 # Connects our stack with a browser. Chrome and Firefox run without a window and with a profile of
-# their own. Safari can do neither: this opens a page in the Safari of whoever runs it.
+# their own. Safari can do neither: this opens a page in the Safari of whoever runs it. Halfway nothing
+# is sent for that many seconds.
 set -eu
-interop=$1 clip=$2 browser=$3
+interop=$1 clip=$2 browser=$3 still=${4:-0}
 page=$(dirname "$0")/../interop/page.html
 work=$(mktemp -d)
 browser_pid= interop_pid=
@@ -26,7 +27,7 @@ quit() {
 }
 trap quit EXIT
 
-"$interop" browser "$page" "$clip" >"$work/log" 2>&1 &
+"$interop" browser "$page" "$clip" "$still" >"$work/log" 2>&1 &
 interop_pid=$!
 tries=0
 while ! grep -q '^open ' "$work/log"; do

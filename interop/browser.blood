@@ -23,7 +23,8 @@ fn Clock.convert(c: Clock, theirs: u64) -> Option<u64> {
     .Some(theirs + c.ours - c.theirs)
 }
 
-fn with_browser(page: str, path: str) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, rtc.crypto.Primitives } fails { Failed, std.sys.IoError, std.os.Errno, rtc.crypto.Error, std.Malformed, std.Overflow, rtc.sctp.Refused, rtc.peer.Refusal } {
+/// `still` is how long nothing is sent halfway, like a screen on which nothing changes. In microseconds.
+fn with_browser(page: str, path: str, still: u64) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, rtc.crypto.Primitives } fails { Failed, std.sys.IoError, std.os.Errno, rtc.crypto.Error, std.Malformed, std.Overflow, rtc.sctp.Refused, rtc.peer.Refusal } {
     let clip = Clip.read(path)?
     let html = std.sys.Fs.read_regular_bounded(page, 1_048_576)?
     let (config, _) = identity(true)?
@@ -50,15 +51,20 @@ fn with_browser(page: str, path: str) needs { std.sys.Stdio, std.sys.Net, std.sy
     let waiting = false
     let times: Vec<u64> = []
     let first = 0u64
+    let rested = false
     let asked = false
     let report: Option<str> = .None
     while report is .None {
         let now = micros()
-        if now > start + LIMIT { fail Failed { why: "after 30 seconds ${times.len()} frames were sent and ${answered} messages came back; ${peer.stats()}" } }
+        if now > start + LIMIT + still { fail Failed { why: "after ${(LIMIT + still) / 1_000_000} seconds ${times.len()} frames were sent and ${answered} messages came back; ${peer.stats()}" } }
         let next = now + CLOCK_INTERVAL
         if peer.is_connected() {
             if first == 0 { first = now }
             let sent = times.len()
+            if sent == clip.frames.len() / 2 && !rested {
+                rested = true
+                first += still
+            }
             if sent < clip.frames.len() {
                 if now >= first + sent * FRAME_TIME {
                     if !peer.send_frame(now, stream, now, clip.frame(sent))? { fail Failed { why: "frame ${sent} was not taken" } }

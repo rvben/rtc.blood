@@ -56,9 +56,11 @@ str0m: interop-build
 	cargo build --release --locked --manifest-path interop/str0m/Cargo.toml -j $(JOBS)
 	./scripts/str0m.sh .build/interop interop/clip.h264 .build/rust/release/rtc-peer
 
-# On macOS, with the browser installed.
+# On macOS, with the browser installed. Halfway nothing is sent for so many seconds, longer than browsers
+# report on a silent stream and the circuit breaker waits.
+STILL ?= 30
 chrome firefox safari: interop-build
-	./scripts/browser.sh .build/interop interop/clip.h264 $@
+	./scripts/browser.sh .build/interop interop/clip.h264 $@ $(STILL)
 
 # The licenses of what the str0m program uses.
 deny:
