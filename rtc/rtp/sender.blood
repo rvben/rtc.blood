@@ -648,7 +648,7 @@ priv fn heard(mut s: Sender, now: u64, b: ReportBlock) {
     let verdict = s.streams[i].breaker.report(now, b, s.rtt.unwrap_or(0), Outlay { packets: stats.packets, octets: stats.octets, known, losses })
     if s.streams[i].config.codec != .Opus {
         // The breaker is for when this has failed.
-        s.estimator.set_cap(s.streams[i].breaker.limit().map({ move l => l * 8.0 * BREAKER_MARGIN }))
+        s.estimator.set_cap(cap_of(s))
     }
     match verdict {
         .Continue => {}
@@ -662,6 +662,21 @@ priv fn heard(mut s: Sender, now: u64, b: ReportBlock) {
         }
         .Stop(why) => stop(mut s, now, why)
     }
+}
+
+/// The rate for all video at which each stream stays below the limit of its breaker, as long as the others
+/// send what they do now. `.None` when no stream has a limit.
+priv fn cap_of(s: Sender) -> Option<f64> {
+    let total = 0.0
+    for x in s.streams { if x.config.codec != .Opus { total += x.breaker.rate() } }
+    let least: Option<f64> = .None
+    for x in s.streams {
+        if x.config.codec == .Opus { continue }
+        let .Some(l) = x.breaker.limit() else { continue }
+        let all = (total - x.breaker.rate() + l * BREAKER_MARGIN) * 8.0
+        least = .Some(std.f64.min(least ?? all, all))
+    }
+    least
 }
 
 priv fn drop_waiting(mut s: Sender, now: u64) {

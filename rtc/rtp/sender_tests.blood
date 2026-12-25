@@ -313,6 +313,47 @@ test "stops when the other side is gone, and starts again" {
     assert s.poll(now).len() > 0
 }
 
+/// What a receiver says of one stream, with 5% lost.
+priv fn lossy_report(ssrc: u32, highest: u32) -> Vec<Rtcp> {
+    [.ReceiverReport { ssrc: 0x3333, reports: [ReportBlock { ssrc, fraction_lost: 13, lost: 0, highest, jitter: 0, last_sender_report: 0, delay: 0 }] }]
+}
+
+/// Sends one stream of 16 Mbit/s and one with `other` bytes in each frame, until the first one gets a limit. Gives the
+/// cap on the estimate then: after the report of the first stream, and after that of the second.
+priv fn caps_of_two(other: u64) -> (f64, f64) {
+    let s = Sender.new(0, sender_config(RateRange { min: 100_000, start: 40_000_000, max: 40_000_000 }))
+    let _ = s.add_stream(video_config())
+    let second = video_config()
+    second.ssrc = 0x5555
+    second.rtx = .None
+    let _ = s.add_stream(second)
+    s.set_rtt(50_000)
+    for n in 0..200u64 {
+        let now = n * 50_000
+        assert s.send_frame(now, 0, now, encoded(n, n == 0, 100_000)) && s.send_frame(now, 1, now, encoded(n, n == 0, other))
+        for i in 0..50u64 { let _ = s.poll(now + i * 1000) }
+        if n % 20 == 19 {
+            s.receive_rtcp(now + 49_500, lossy_report(VIDEO, n.to_u32()))
+            let first = s.estimator.cap
+            s.receive_rtcp(now + 49_600, lossy_report(0x5555, n.to_u32()))
+            if first < 40_000_000.0 { return (first, s.estimator.cap) }
+        }
+    }
+    (0.0, 0.0)
+}
+
+test "a stream that sends little does not undo the limit of another" {
+    let (first, both) = caps_of_two(200)
+    assert first > 0.0 && both > first * 0.95 && both < first * 1.05
+}
+
+test "the limit of one stream leaves room for what the others send" {
+    let (alone, _) = caps_of_two(200)
+    let (_, both) = caps_of_two(100_000)
+    // The other one sends 16 Mbit/s as well.
+    assert both > alone + 15_000_000.0 && both < alone + 18_000_000.0
+}
+
 priv fn only_video(sent: Vec<Outgoing>) -> Vec<Vec<u8>> {
     let out: Vec<Vec<u8>> = []
     for o in sent { if !o.rtcp { out.push(o.bytes.clone()) } }
