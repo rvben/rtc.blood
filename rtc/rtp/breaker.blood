@@ -4,7 +4,7 @@ namespace rtc.rtp
 
 @derive(Copy, Eq, Show)
 pub enum StopReason {
-    /// No reports have come for 15 seconds (section 4.1).
+    /// Packets went out for 15 seconds and no report came (section 4.1).
     NoReports
     /// Reports come, but say that nothing arrives (section 4.2).
     NothingArrives
@@ -49,6 +49,9 @@ priv struct Heard { at: u64, loss: f64, rate: f64, packets: u64 }
 pub struct Breaker {
     /// The time of the first packet or the last report.
     since: Option<u64>
+    /// The time of the first packet after the last report. Receivers may leave a stream out of their reports
+    /// when nothing comes, so silence counts only while something is sent.
+    unheard: Option<u64>
     highest: Option<u32>
     stalled: u32
     sent: Outlay
@@ -68,14 +71,17 @@ pub struct Breaker {
 }
 
 pub fn Breaker.new() -> Breaker {
-    Breaker { since: .None, highest: .None, stalled: 0, sent: Outlay { packets: 0, octets: 0, known: 0, losses: 0 }, reports: std.VecDeque.new(), heard: 0, eased: false, rounds: 0.0, trips: 0.0, over: false, limit: .None }
+    Breaker { since: .None, unheard: .None, highest: .None, stalled: 0, sent: Outlay { packets: 0, octets: 0, known: 0, losses: 0 }, reports: std.VecDeque.new(), heard: 0, eased: false, rounds: 0.0, trips: 0.0, over: false, limit: .None }
 }
 
 /// Tells that a packet went out.
-pub fn Breaker.sending(mut b: Breaker, now: u64) { if b.since is .None { b.since = .Some(now) } }
+pub fn Breaker.sending(mut b: Breaker, now: u64) {
+    if b.since is .None { b.since = .Some(now) }
+    if b.unheard is .None { b.unheard = .Some(now) }
+}
 
 pub fn Breaker.deadline(b: Breaker) -> Option<u64> {
-    let at = b.since?
+    let at = b.unheard?
     .Some(at + REPORT_TIMEOUT)
 }
 
@@ -86,6 +92,7 @@ pub fn Breaker.tick(b: Breaker, now: u64) -> Option<StopReason> {
 
 /// Takes in a report. `rtt` is the round trip that it shows, in microseconds, or 0 when none is known.
 pub fn Breaker.report(mut b: Breaker, now: u64, block: ReportBlock, rtt: u64, out: Outlay) -> Verdict {
+    b.unheard = .None
     let last = b.since.unwrap_or(now)
     let interval = now - std.num.min(last, now)
     // Reports that come close together are one in the eyes of the rules.

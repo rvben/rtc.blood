@@ -15,7 +15,18 @@ test "stops when no report comes for 15 seconds" {
     assert b.tick(15_000_999) is .None
     assert b.tick(15_001_000) == .Some(.NoReports)
     assert b.report(15_000_000, block(1, 0), 50_000, out(10, 10_000)) == .Continue
+    b.sending(15_000_000)
     assert b.tick(29_999_999) is .None && b.tick(30_000_000) == .Some(.NoReports)
+}
+
+test "a stream that sends nothing needs no reports" {
+    let b = Breaker.new()
+    b.sending(0)
+    assert b.report(1_000_000, block(1, 0), 50_000, out(10, 10_000)) == .Continue
+    assert b.deadline() is .None && b.tick(3_600_000_000) is .None
+    // From the first packet on, the receiver has its time again.
+    b.sending(3_600_000_000)
+    assert b.tick(3_614_999_999) is .None && b.tick(3_615_000_000) == .Some(.NoReports)
 }
 
 test "stops when five reports show that nothing arrives" {
