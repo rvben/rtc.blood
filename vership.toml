@@ -1,0 +1,11 @@
+# Settings of the release tool, https://github.com/rvben/vership
+
+[checks]
+lint_command = "make pure lint"
+test_command = "make test example"
+
+# The commands in the README that add the packages.
+[[version_files]]
+glob = "README.md"
+search = "@v{prev}"
+replace = "@v{version}"
