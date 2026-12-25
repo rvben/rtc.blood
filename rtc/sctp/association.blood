@@ -1,0 +1,773 @@
+/// One SCTP association over DTLS (RFC 9260 as profiled by RFC 8261 and RFC 8831), as a state
+/// machine without I/O or clock. This file holds the setup, the shutdown and the dispatch of packets;
+/// `sender.blood` and `receiver.blood` hold the data transfer, `channels.blood` the data channels.
+///
+/// The caller gives each decrypted DTLS record to `handle_packet`. After every call it takes all packets
+/// from `poll_transmit` and all events from `poll_event`, and then asks `deadline` when to call
+/// `handle_timeout`. Times are microseconds of any clock that does not go back.
+namespace rtc.sctp
+
+pub struct Config {
+    /// The SCTP port of both sides, from `a=sctp-port` (RFC 8841).
+    pub port: u16 = 5000
+    /// The largest SCTP packet to send. There is no path MTU discovery. 1200 leaves room for DTLS, TURN,
+    /// UDP and IPv6 within 1280 bytes.
+    pub mtu: u64 = 1200
+    /// The bytes of received messages to hold, counting those that `poll_event` has not handed over yet.
+    pub receive_buffer: u64 = 1_048_576
+    /// `send` refuses a message when more than this would wait to be sent, over all channels.
+    pub send_buffer: u64 = 16_777_216
+    /// The most data to have on the way, whatever window the peer offers.
+    pub send_window: u64 = 1_048_576
+    /// The largest message to accept: what to announce as `a=max-message-size`. A larger one ends the association.
+    pub max_message: u64 = 262_144
+    /// What the peer announced as `a=max-message-size`. 65536 applies when it did not (RFC 8841 section 6.1), and 0 means no limit.
+    pub peer_max_message: u64 = 65_536
+    /// Channels that the peer may have open at a time.
+    pub max_channels: u64 = 1024
+    /// How long an acknowledgement can wait for a second packet.
+    pub ack_delay: u64 = 200_000
+    /// Bounds of the retransmission timeout. RFC 9260 section 16 suggests these values.
+    pub min_rto: u64 = 1_000_000
+    pub max_rto: u64 = 60_000_000
+    /// The first TSN, for tests. It must otherwise stay unpredictable, so leave it out.
+    pub first_tsn: Option<u32> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Reason {
+    /// Either side called `shutdown`, and all data arrived.
+    Finished
+    /// The peer aborted.
+    Aborted
+    /// This side called `abort`.
+    Cancelled
+    /// The peer does not answer.
+    TimedOut
+    /// The peer broke the protocol, or sent a message larger than `max_message`.
+    Violation
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Text, Binary }
+
+pub enum Event {
+    /// The association is up. Channels can be opened and used before it.
+    Connected
+    /// The peer started over. All channels are closed.
+    Restarted
+    /// The peer knows a channel that this side opened.
+    Opened { channel: u16 }
+    /// The peer opened a channel.
+    Incoming { channel: u16, settings: Settings }
+    Message { channel: u16, kind: Kind, data: Vec<u8> }
+    /// `buffered` fell to the threshold of `set_low` or below it.
+    Low { channel: u16 }
+    /// Both directions are closed. The number can serve a new channel.
+    Closed { channel: u16 }
+    /// The association is over. No event follows.
+    Ended { reason: Reason }
+}
+
+@derive(Copy, Eq, Show)
+enum State { Closed, CookieWait, CookieEchoed, Established, ShutdownPending, ShutdownSent, ShutdownReceived, ShutdownAckSent }
+
+/// A chunk that goes out with the next packet.
+struct Control { kind: u8, flags: u8, value: Vec<u8> }
+
+pub struct Association {
+    config: Config
+    client: bool
+    random: rtc.wire.Random
+    /// Authenticates state cookies.
+    secret: [u8; 32]
+    state: State
+    ended: bool
+    out: std.VecDeque<Vec<u8>>
+    control: Vec<Control>
+    events: std.VecDeque<Event>
+
+    my_tag: u32
+    my_first: u32
+    /// 0 until the peer's tag is known.
+    peer_tag: u32
+    peer_first: u32
+    peer_forward: bool
+    peer_reset: bool
+    /// Streams that this side may send on.
+    streams_out: u16
+    cookie: Vec<u8>
+    /// T1 for INIT and COOKIE ECHO, T2 for SHUTDOWN and SHUTDOWN ACK, and the tries of either.
+    setup: Option<u64>
+    closing: Option<u64>
+    tries: u32
+    wait: u64
+    setup_began: u64
+    /// T5: the end of a shutdown that makes no progress.
+    guard: Option<u64>
+
+    /// Every TSN after `acked` up to `next_tsn`, without holes.
+    sent: Vec<Outgoing>
+    acked: u32
+    next_tsn: u32
+    peer_window: u64
+    /// User data on the way, and the number of chunks to send again.
+    flight: u64
+    lost: u64
+    cwnd: u64
+    ssthresh: u64
+    partial: u64
+    /// The TSN whose acknowledgement ends Fast Recovery.
+    recovery: Option<u32>
+    /// A fast retransmission may ignore the congestion window for one packet.
+    rescue: bool
+    /// Packets with new data that may still go out before the next input.
+    burst: u64
+    retransmit: Option<u64>
+    rto: u64
+    srtt: Option<u64>
+    rttvar: u64
+    timing: Option<Timing>
+    /// Timeouts since the peer last acknowledged something.
+    errors: u32
+    last_send: u64
+    probe: Option<u64>
+    probe_now: bool
+    /// RFC 3758 "Advanced.Peer.Ack.Point", and whether to tell the peer.
+    advance: u32
+    forward_now: bool
+    forward_at: u64
+    current: Vec<Current>
+    message_id: u64
+    turn: u64
+    /// User data that waits to be sent for the first time, over all channels.
+    queued: u64
+
+    /// The last TSN received without a hole before it, and what arrived beyond it.
+    cum: u32
+    ranges: Vec<Range>
+    duplicates: Vec<u32>
+    held: Vec<Held>
+    /// Bytes and pieces in `held`, in `waiting` of the streams and in `events`.
+    used: u64
+    pieces: u64
+    advertised: u64
+    ack_due: Option<u64>
+    ack_now: bool
+    /// Packets with DATA since the last acknowledgement.
+    unacked: u64
+    data_seen: bool
+
+    /// Sorted by id. A stream is absent while no channel uses it and it saw no data.
+    streams: Vec<Stream>
+    /// The number of the next own reset request, and of the next one from the peer.
+    my_request: u32
+    peer_request: u32
+    peer_result: u32
+    request: Vec<ResetRequest>
+    reset_timer: Option<u64>
+    reset_wait: u64
+    /// The peer said "in progress", so that silence is not an error.
+    reset_quiet: bool
+    deferred: Vec<Deferred>
+}
+
+const HOUR: u64 = 3_600_000_000
+priv const INITIAL_RTO: u64 = 1_000_000
+priv const MAX_INIT_TRIES: u32 = 8
+const MAX_ERRORS: u32 = 10
+priv const COOKIE_LIFE: u64 = 60_000_000
+/// Max.Burst of RFC 9260 section 16.
+const BURST: u64 = 4
+/// The largest DATA_CHANNEL_OPEN: 12 bytes, a label and a protocol (RFC 8832 section 5.1).
+const LARGEST_OPEN: u64 = 131_082
+/// Packets outside the transfer of data that can wait to be sent.
+const MAX_ALONE: u64 = 64
+
+/// `client` is whether this side is the DTLS client, which decides who uses even stream ids (RFC 8832
+/// section 6). `seed` must come from the operating system and serve this association only.
+pub fn Association.new(client: bool, seed: [u8; 32], move config: Config) -> Association needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } requires config.mtu >= 512 && config.mtu <= 65535 && config.receive_buffer <= 0x4000_0000 && config.min_rto >= 1000 && config.min_rto <= config.max_rto && config.max_rto <= 3_600_000_000 {
+    // One message must fit, with room for others to arrive out of order around it.
+    config.receive_buffer = std.num.max(config.receive_buffer, 2 * std.num.max(config.max_message, LARGEST_OPEN))
+    let random = rtc.wire.Random.new(seed)
+    let secret = random.block()?
+    let tag = fresh_tag(mut random)?
+    let drawn = random.u64()?
+    let first = config.first_tsn ?? (drawn >> 32).to_u32()
+    let initial_rto = std.num.clamp(INITIAL_RTO, config.min_rto, config.max_rto)
+    Association {
+        config, client, random, secret, state: .Closed, ended: false
+        out: std.VecDeque.new<Vec<u8>>(), control: [], events: std.VecDeque.new<Event>()
+        my_tag: tag, my_first: first, peer_tag: 0, peer_first: 0, peer_forward: false, peer_reset: false
+        streams_out: MAX_STREAMS, cookie: [], setup: .None, closing: .None, tries: 0, wait: initial_rto, setup_began: 0, guard: .None
+        sent: [], acked: 0, next_tsn: 0, peer_window: 0, flight: 0, lost: 0, cwnd: 0, ssthresh: 0, partial: 0
+        recovery: .None, rescue: false, burst: BURST, retransmit: .None, rto: initial_rto, srtt: .None, rttvar: 0, timing: .None
+        errors: 0, last_send: 0, probe: .None, probe_now: false, advance: 0, forward_now: false, forward_at: 0
+        current: [], message_id: 0, turn: 0, queued: 0
+        cum: 0, ranges: [], duplicates: [], held: [], used: 0, pieces: 0, advertised: 0, ack_due: .None, ack_now: false, unacked: 0, data_seen: false
+        streams: [], my_request: 0, peer_request: 0, peer_result: 0, request: [], reset_timer: .None, reset_wait: 0, reset_quiet: false, deferred: []
+    }
+}
+
+priv fn fresh_tag(mut random: rtc.wire.Random) -> u32 needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let tag = (random.u64()? >> 32).to_u32()
+    if tag == 0 { 1u32 } else { tag }
+}
+
+/// Starts the association. Both sides may do so, at the same time or not (RFC 8831 section 6.1).
+pub fn Association.connect(mut a: Association, now: u64) {
+    if a.ended || a.state != .Closed { return }
+    a.state = .CookieWait
+    a.send_init(now)
+}
+
+pub fn Association.is_connected(a: Association) -> bool { a.state == .Established }
+
+pub fn Association.is_ended(a: Association) -> bool { a.ended }
+
+/// The smoothed round trip time, once measured.
+pub fn Association.rtt(a: Association) -> Option<u64> { a.srtt }
+
+pub fn Association.poll_event(mut a: Association) -> Option<Event> {
+    let e = a.events.pop_front() ?? return .None
+    if e is .Message { channel: _, kind: _, data } { a.release(data.len(), 1) }
+    .Some(e)
+}
+
+/// When to call `handle_timeout`, if nothing happens before. Ask after `poll_transmit` returned `.None`.
+pub fn Association.deadline(a: Association) -> Option<u64> {
+    let t = sooner(sooner(a.setup, a.closing), sooner(a.guard, a.retransmit))
+    sooner(t, sooner(sooner(a.ack_due, a.probe), a.reset_timer))
+}
+
+priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y))
+        (.Some(x), .None) => .Some(x)
+        (.None, y) => y
+    }
+}
+
+fn is_due(t: Option<u64>, now: u64) -> bool {
+    match t { .Some(x) => x <= now, .None => false }
+}
+
+pub fn Association.handle_timeout(mut a: Association, now: u64) {
+    if a.ended { return }
+    a.burst = BURST
+    if is_due(a.guard, now) {
+        a.fail_with(.TimedOut, CAUSE_USER)
+        return
+    }
+    if is_due(a.setup, now) {
+        a.tries += 1
+        a.wait = std.num.min(a.wait * 2, a.config.max_rto)
+        if a.tries > MAX_INIT_TRIES {
+            a.fail_with(.TimedOut, CAUSE_USER)
+            return
+        }
+        if a.state == .CookieWait { a.send_init(now) } else { a.send_cookie(now) }
+    }
+    if is_due(a.closing, now) {
+        a.tries += 1
+        a.wait = std.num.min(a.wait * 2, a.config.max_rto)
+        if a.tries > MAX_ERRORS {
+            a.fail_with(.TimedOut, CAUSE_USER)
+            return
+        }
+        a.send_shutdown(now)
+    }
+    if is_due(a.ack_due, now) {
+        a.ack_due = .None
+        a.ack_now = true
+    }
+    if is_due(a.probe, now) {
+        a.probe = .None
+        a.probe_now = true
+    }
+    if is_due(a.retransmit, now) { a.handle_retransmit_timeout(now) }
+    if is_due(a.reset_timer, now) { a.handle_reset_timeout(now) }
+    if !a.ended { a.progress(now) }
+}
+
+/// Ends the association in order: everything sent so far still arrives. Messages of the peer
+/// arrive until it has finished too. `Event.Ended` follows.
+pub fn Association.shutdown(mut a: Association, now: u64) {
+    if a.ended { return }
+    match a.state {
+        .Closed | .CookieWait | .CookieEchoed => a.end(.Finished)
+        .Established => {
+            a.state = .ShutdownPending
+            a.guard = .Some(now + 5 * a.config.max_rto)
+            a.progress(now)
+        }
+        _ => {}
+    }
+}
+
+/// Ends the association at once.
+pub fn Association.abort(mut a: Association) {
+    if !a.ended { a.fail_with(.Cancelled, CAUSE_USER) }
+}
+
+/// Tells the peer with an ABORT, and ends.
+fn Association.fail_with(mut a: Association, reason: Reason, cause: u16) {
+    let tag = a.peer_tag
+    a.out.clear()
+    a.end(reason)
+    if tag != 0 { a.reply_abort(tag, 0, cause) }
+}
+
+fn Association.end(mut a: Association, reason: Reason) {
+    a.ended = true
+    a.state = .Closed
+    a.setup = .None
+    a.closing = .None
+    a.guard = .None
+    a.clear_transfer()
+    for id in a.streams.map({ s => s.id }) { a.forget(id) }
+    a.events.push_back(.Ended { reason })
+}
+
+/// Drops everything that belongs to the transfer of data, but keeps the streams.
+priv fn Association.clear_transfer(mut a: Association) {
+    a.control.clear()
+    a.sent.clear()
+    a.current.clear()
+    a.flight = 0
+    a.lost = 0
+    a.partial = 0
+    a.recovery = .None
+    a.rescue = false
+    a.retransmit = .None
+    a.timing = .None
+    a.errors = 0
+    a.probe = .None
+    a.probe_now = false
+    a.forward_now = false
+    a.ranges.clear()
+    a.duplicates.clear()
+    let bytes = 0u64
+    for h in a.held { bytes += h.bytes.len() }
+    let pieces = a.held.len()
+    a.held.clear()
+    a.release(bytes, pieces)
+    a.ack_due = .None
+    a.ack_now = false
+    a.unacked = 0
+    a.data_seen = false
+    a.request.clear()
+    a.reset_timer = .None
+    a.deferred.clear()
+}
+
+/// Whether new messages are accepted: it is up, and neither side is ending it.
+fn Association.is_established(a: Association) -> bool { a.state == .Established }
+
+/// Whether data can go either way.
+fn Association.is_up(a: Association) -> bool {
+    a.state != .Closed && a.state != .CookieWait && a.state != .CookieEchoed
+}
+
+// Setup (RFC 9260 section 5)
+
+priv fn Association.own_init(a: Association, tag: u32, tsn: u32) -> Init {
+    Init {
+        tag, window: a.config.receive_buffer.to_u32(), outbound: MAX_STREAMS, inbound: MAX_STREAMS, tsn
+        cookie: [], forward: true, reset: true, host_name: false, unrecognized: []
+    }
+}
+
+priv fn Association.send_alone(mut a: Association, tag: u32, kind: u8, flags: u8, value: [u8]) requires value.len() <= 65531 {
+    // The peer can ask for more while nobody can send. It repeats what stays without an answer.
+    if a.out.len() >= MAX_ALONE { return }
+    let p = start(a.config.port, a.config.port, tag)
+    put_chunk(mut p, kind, flags, value)
+    seal(mut p)
+    a.out.push_back(p)
+}
+
+priv fn Association.send_init(mut a: Association, now: u64) {
+    a.setup_began = now
+    a.setup = .Some(now + a.wait)
+    a.send_alone(0, INIT, 0, encode_init(a.own_init(a.my_tag, a.my_first)))
+}
+
+priv fn Association.send_cookie(mut a: Association, now: u64) {
+    a.setup = .Some(now + a.wait)
+    let cookie = a.cookie.clone()
+    if cookie.len() <= 65531 { a.send_alone(a.peer_tag, COOKIE_ECHO, 0, cookie) }
+}
+
+/// An ABORT with one cause. `flags` says whose tag it carries.
+priv fn Association.reply_abort(mut a: Association, tag: u32, flags: u8, cause: u16) {
+    let value: Vec<u8> = []
+    put_parameter(mut value, cause, [])
+    a.send_alone(tag, ABORT, flags, value)
+}
+
+/// What a state cookie remembers, so that an INIT leaves nothing behind (section 5.1.3).
+@derive(Copy)
+priv struct Cookie {
+    created: u64
+    mine: u32
+    peer: u32
+    tie_mine: u32
+    tie_peer: u32
+    my_first: u32
+    peer_first: u32
+    window: u32
+    streams_out: u16
+    forward: bool
+    reset: bool
+}
+
+priv const COOKIE_LEN: u64 = 72
+
+priv fn Association.bake(a: Association, c: Cookie) -> Vec<u8> needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let out: Vec<u8> = []
+    out.push_u64_be(c.created)
+    out.push_u32_be(c.mine)
+    out.push_u32_be(c.peer)
+    out.push_u32_be(c.tie_mine)
+    out.push_u32_be(c.tie_peer)
+    out.push_u32_be(c.my_first)
+    out.push_u32_be(c.peer_first)
+    out.push_u32_be(c.window)
+    out.push_u16_be(c.streams_out)
+    out.push_byte(if c.forward { 1u8 } else { 0u8 })
+    out.push_byte(if c.reset { 1u8 } else { 0u8 })
+    let mac = rtc.crypto.Primitives.hmac_sha256(a.secret, out)?
+    out.push_bytes(mac)
+    out
+}
+
+/// `.None` when this side did not make the cookie.
+priv fn Association.open_cookie(a: Association, b: [u8]) -> Option<Cookie> needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    if b.len() != COOKIE_LEN { return .None }
+    let mac = rtc.crypto.Primitives.hmac_sha256(a.secret, b[0..40])?
+    if !rtc.crypto.same(mac, b[40..72]) { return .None }
+    .Some(Cookie {
+        created: (u32_at(b, 0).to_u64() << 32) | u32_at(b, 4).to_u64()
+        mine: u32_at(b, 8), peer: u32_at(b, 12), tie_mine: u32_at(b, 16), tie_peer: u32_at(b, 20)
+        my_first: u32_at(b, 24), peer_first: u32_at(b, 28), window: u32_at(b, 32), streams_out: u16_at(b, 36)
+        forward: b[38] == 1, reset: b[39] == 1
+    })
+}
+
+priv fn Association.handle_init(mut a: Association, now: u64, value: [u8]) -> bool needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let i = decode_init(value) ?? return false
+    if i.tag == 0 || a.ended { return false }
+    if i.host_name {
+        a.reply_abort(i.tag, 0, CAUSE_ADDRESS)
+        return false
+    }
+    if i.window < 1500 || i.outbound == 0 || i.inbound == 0 {
+        a.reply_abort(i.tag, 0, CAUSE_PARAMETER)
+        return false
+    }
+    if a.state == .ShutdownAckSent {
+        a.push_control(SHUTDOWN_ACK, 0, [])
+        return true
+    }
+    // Before the association is up, the answer repeats the tag of the own INIT (section 5.2.1). After
+    // that the peer may be starting over, which only its cookie can prove (section 5.2.2).
+    let (tag, tsn) = if a.is_up() {
+        (fresh_tag(mut a.random)?, (a.random.u64()? >> 32).to_u32())
+    } else {
+        (a.my_tag, a.my_first)
+    }
+    let known = a.peer_tag != 0
+    let answer = a.own_init(tag, tsn)
+    answer.cookie = a.bake(Cookie {
+        created: now, mine: tag, peer: i.tag
+        tie_mine: if known { a.my_tag } else { 0u32 }, tie_peer: a.peer_tag
+        my_first: tsn, peer_first: i.tsn, window: i.window, streams_out: std.num.min(i.inbound, MAX_STREAMS)
+        forward: i.forward, reset: i.reset
+    })?
+    answer.unrecognized = i.unrecognized.clone()
+    a.send_alone(i.tag, INIT_ACK, 0, encode_init(answer))
+    true
+}
+
+priv fn Association.handle_init_ack(mut a: Association, now: u64, value: [u8]) {
+    if a.state != .CookieWait { return }
+    let i = decode_init(value) ?? return
+    if i.tag == 0 { return }
+    a.peer_tag = i.tag
+    if i.host_name {
+        a.fail_with(.Violation, CAUSE_ADDRESS)
+        return
+    }
+    if i.window < 1500 || i.outbound == 0 || i.inbound == 0 || i.cookie.is_empty() {
+        a.fail_with(.Violation, CAUSE_PARAMETER)
+        return
+    }
+    if a.tries == 0 && now >= a.setup_began { a.measure(now - a.setup_began) }
+    a.peer_first = i.tsn
+    a.peer_window = i.window.to_u64()
+    a.peer_forward = i.forward
+    a.peer_reset = i.reset
+    a.streams_out = std.num.min(i.inbound, MAX_STREAMS)
+    a.cookie = i.cookie.clone()
+    a.state = .CookieEchoed
+    a.tries = 0
+    a.wait = a.rto
+    a.send_cookie(now)
+}
+
+/// Section 5.1.5 for the first cookie and section 5.2.4 for one that meets an existing association.
+priv fn Association.handle_cookie(mut a: Association, now: u64, tag: u32, value: [u8]) -> bool needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    if a.ended { return false }
+    let c = a.open_cookie(value)? ?? return false
+    if c.mine != tag { return false }
+    let mine = c.mine == a.my_tag
+    let peer = c.peer == a.peer_tag
+    if now > c.created && now - c.created > COOKIE_LIFE && !(mine && peer) {
+        let cause: Vec<u8> = []
+        let staleness: Vec<u8> = []
+        staleness.push_u32_be(std.num.min(now - c.created - COOKIE_LIFE, 0xffff_ffff).to_u32())
+        put_parameter(mut cause, CAUSE_STALE_COOKIE, staleness)
+        a.send_alone(c.peer, ERROR, 0, cause)
+        return false
+    }
+    if a.state == .Closed || (a.state == .CookieWait || a.state == .CookieEchoed) && mine && !peer {
+        a.adopt(c)
+        a.establish(now)
+    } else if mine && peer {
+        if a.state == .CookieEchoed { a.establish(now) }
+    } else if !mine && !peer && a.peer_tag != 0 && c.tie_mine == a.my_tag && c.tie_peer == a.peer_tag {
+        if a.state == .ShutdownAckSent {
+            a.push_control(SHUTDOWN_ACK, 0, [])
+            let cause: Vec<u8> = []
+            put_parameter(mut cause, CAUSE_SHUTTING_DOWN, [])
+            a.push_control(ERROR, 0, cause)
+            return true
+        }
+        a.clear_transfer()
+        a.closing = .None
+        a.guard = .None
+        for id in a.streams.map({ s => s.id }) { a.forget(id) }
+        a.adopt(c)
+        a.events.push_back(.Restarted)
+        a.establish(now)
+    } else {
+        return false
+    }
+    if a.is_up() { a.push_control(COOKIE_ACK, 0, []) }
+    true
+}
+
+priv fn Association.adopt(mut a: Association, c: Cookie) {
+    a.my_tag = c.mine
+    a.my_first = c.my_first
+    a.peer_tag = c.peer
+    a.peer_first = c.peer_first
+    a.peer_window = c.window.to_u64()
+    a.peer_forward = c.forward
+    a.peer_reset = c.reset
+    a.streams_out = c.streams_out
+}
+
+priv fn Association.establish(mut a: Association, now: u64) {
+    a.state = .Established
+    a.setup = .None
+    a.tries = 0
+    a.next_tsn = a.my_first
+    a.acked = plus(a.my_first, 0xffff_ffff)
+    a.advance = a.acked
+    a.cum = plus(a.peer_first, 0xffff_ffff)
+    a.my_request = a.my_first
+    a.peer_request = a.peer_first
+    a.peer_result = RESET_NOTHING
+    a.advertised = a.window()
+    let piece = a.config.mtu - HEADER
+    a.cwnd = std.num.min(4 * piece, std.num.max(2 * piece, 4404))
+    a.ssthresh = 0xffff_ffff
+    a.last_send = now
+    a.events.push_back(.Connected)
+    a.announce_channels()
+}
+
+// Packets
+
+/// Handles one decrypted DTLS record. Returns whether it was a packet of this association.
+/// Fails only when the cryptography does.
+pub fn Association.handle_packet(mut a: Association, now: u64, packet: [u8]) -> bool needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let .Ok(p) = try decode(packet) else { return false }
+    if p.source != a.config.port || p.destination != a.config.port { return false }
+    a.burst = BURST
+    let first = p.chunks[0]
+    if first.kind == INIT {
+        if p.tag != 0 || p.chunks.len() != 1 { return false }
+        return a.handle_init(now, packet[first.from..first.to])?
+    }
+    // Section 8.5.1: an ABORT and a SHUTDOWN COMPLETE can carry either tag.
+    for c in p.chunks {
+        if c.kind == ABORT {
+            if !a.owns(p.tag, c.flags) { return false }
+            // In the last step of a shutdown all data has arrived both ways. A peer that has finished
+            // answers a late packet with an ABORT, which can overtake its SHUTDOWN COMPLETE.
+            a.end(if a.state == .ShutdownAckSent { Reason.Finished } else { Reason.Aborted })
+            return true
+        }
+    }
+    if first.kind == SHUTDOWN_COMPLETE {
+        if a.state != .ShutdownAckSent || !a.owns(p.tag, first.flags) { return false }
+        a.end(.Finished)
+        return true
+    }
+    let begin = 0u64
+    if first.kind == COOKIE_ECHO {
+        if !a.handle_cookie(now, p.tag, packet[first.from..first.to])? { return false }
+        begin = 1
+    }
+    if a.state == .Closed {
+        a.answer_stray(p)
+        return false
+    }
+    if first.kind == SHUTDOWN_ACK && !a.is_up() {
+        a.send_alone(p.tag, SHUTDOWN_COMPLETE, REFLECTED, [])
+        return false
+    }
+    if p.tag != a.my_tag { return false }
+    let data = false
+    for i in begin..p.chunks.len() {
+        if a.ended { return true }
+        let c = p.chunks[i]
+        if c.kind == DATA || c.kind == FORWARD_TSN { data = true }
+        if !a.handle_chunk(now, c, packet[c.from..c.to]) { break }
+    }
+    if a.ended { return true }
+    if data && a.is_up() { a.schedule_ack(now) }
+    a.progress(now)
+    true
+}
+
+/// Whether an ABORT or SHUTDOWN COMPLETE with this tag is for this association.
+priv fn Association.owns(a: Association, tag: u32, flags: u8) -> bool {
+    if a.state == .Closed { return false }
+    if flags & REFLECTED != 0 { a.peer_tag != 0 && tag == a.peer_tag } else { tag == a.my_tag }
+}
+
+/// Section 8.4, for a packet that no association expects.
+priv fn Association.answer_stray(mut a: Association, p: Packet) {
+    for c in p.chunks {
+        if c.kind == ABORT || c.kind == SHUTDOWN_COMPLETE || c.kind == COOKIE_ACK || c.kind == ERROR || c.kind == INIT { return }
+    }
+    if p.chunks[0].kind == SHUTDOWN_ACK {
+        a.send_alone(p.tag, SHUTDOWN_COMPLETE, REFLECTED, [])
+    } else {
+        a.reply_abort(p.tag, REFLECTED, CAUSE_PROTOCOL)
+    }
+}
+
+/// Returns whether to go on with the next chunk of the packet.
+priv fn Association.handle_chunk(mut a: Association, now: u64, c: Chunk, value: [u8]) -> bool {
+    if c.kind == INIT || c.kind == COOKIE_ECHO || c.kind == SHUTDOWN_COMPLETE { return false }
+    if c.kind == INIT_ACK {
+        a.handle_init_ack(now, value)
+        return false
+    }
+    if c.kind == COOKIE_ACK {
+        if a.state == .CookieEchoed { a.establish(now) }
+        return true
+    }
+    if c.kind == ERROR {
+        // A stale cookie: start over with a new INIT (section 5.2.6). Other errors are for information.
+        let causes = parameters(value) ?? return true
+        if a.state == .CookieEchoed && causes.find_index({ e => e.kind == CAUSE_STALE_COOKIE }) is .Some(_) {
+            a.state = .CookieWait
+            a.peer_tag = 0
+            a.send_init(now)
+            return false
+        }
+        return true
+    }
+    if !a.is_up() { return false }
+    if c.kind == DATA {
+        a.handle_data(now, c.flags, value)
+    } else if c.kind == SACK {
+        if decode_sack(value) is .Some(s) { a.handle_sack(now, s) }
+    } else if c.kind == HEARTBEAT {
+        if value.len() + 16 <= a.config.mtu { a.push_control(HEARTBEAT_ACK, 0, value) }
+    } else if c.kind == FORWARD_TSN {
+        if decode_forward(value) is .Some(f) { a.handle_forward(now, f) }
+    } else if c.kind == RE_CONFIG {
+        a.handle_reconfig(now, value)
+    } else if c.kind == SHUTDOWN {
+        a.handle_shutdown(now, value)
+    } else if c.kind == SHUTDOWN_ACK {
+        if a.state == .ShutdownSent || a.state == .ShutdownAckSent {
+            let tag = a.peer_tag
+            a.end(.Finished)
+            a.send_alone(tag, SHUTDOWN_COMPLETE, 0, [])
+        }
+    } else if c.kind != HEARTBEAT_ACK {
+        // Section 3.2: the second highest bit asks for a report, the highest to continue.
+        if c.kind & 0x40 != 0 {
+            let cause: Vec<u8> = []
+            let whole: Vec<u8> = []
+            put_chunk(mut whole, c.kind, c.flags, value[0..std.num.min(value.len(), 256)])
+            put_parameter(mut cause, CAUSE_CHUNK, whole)
+            a.push_control(ERROR, 0, cause)
+        }
+        return c.kind & 0x80 != 0
+    }
+    true
+}
+
+/// Queues a chunk for the next packet. A peer that asks for more answers than fit gets fewer.
+fn Association.push_control(mut a: Association, kind: u8, flags: u8, value: [u8]) {
+    if a.control.len() >= 32 { return }
+    if kind == COOKIE_ACK {
+        // It must come first in its packet (section 5.1).
+        let _ = try a.control.insert(0, Control { kind, flags, value: value.to_vec() })
+    } else {
+        a.control.push(Control { kind, flags, value: value.to_vec() })
+    }
+}
+
+// Shutdown (section 9.2)
+
+priv fn Association.handle_shutdown(mut a: Association, now: u64, value: [u8]) {
+    if value.len() < 4 { return }
+    if a.state == .ShutdownAckSent { return }
+    a.handle_ack_point(now, u32_at(value, 0))
+    if a.ended { return }
+    if a.state == .ShutdownSent {
+        a.state = .ShutdownAckSent
+        a.tries = 0
+        a.wait = a.rto
+        a.send_shutdown(now)
+    } else if a.state != .ShutdownReceived {
+        a.state = .ShutdownReceived
+        a.guard = .Some(now + 5 * a.config.max_rto)
+    }
+}
+
+/// SHUTDOWN or SHUTDOWN ACK, whichever the state calls for, with T2.
+fn Association.send_shutdown(mut a: Association, now: u64) {
+    a.closing = .Some(now + a.wait)
+    if a.state == .ShutdownSent {
+        let value: Vec<u8> = []
+        value.push_u32_be(a.cum)
+        a.push_control(SHUTDOWN, 0, value)
+    } else {
+        a.push_control(SHUTDOWN_ACK, 0, [])
+    }
+}
+
+/// Takes the steps that wait for others to finish: the shutdown for the data, a reset for the messages before it.
+fn Association.progress(mut a: Association, now: u64) {
+    if a.state == .Established {
+        a.start_reset(now)
+        return
+    }
+    if a.state != .ShutdownPending && a.state != .ShutdownReceived { return }
+    if !a.sent.is_empty() || !a.current.is_empty() || a.has_queue() { return }
+    a.state = if a.state == .ShutdownPending { State.ShutdownSent } else { State.ShutdownAckSent }
+    a.tries = 0
+    a.wait = a.rto
+    a.send_shutdown(now)
+}

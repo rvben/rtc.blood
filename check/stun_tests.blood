@@ -1,0 +1,116 @@
+/// The packets are the test vectors of RFC 5769.
+namespace check
+
+priv const PASSWORD: [u8] = b"VOkJxbRl1RmTxUk/WvJxBt"
+
+priv fn packet(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in hex.split(" ") { assert (try out.push_hex_decoded(part)) is .Ok(_) }
+    out
+}
+
+priv fn request() -> Vec<u8> {
+    packet("00010058 2112a442 b7e7a701 bc34d686 fa87dfae 80220010 5354554e 20746573 7420636c 69656e74 00240004 6e0001ff 80290008 932ff9b1 51263b36 00060009 6576746a 3a683676 59202020 00080014 9aeaa70c bfd8cb56 781ef2b5 b2d3f249 c1b571a2 80280004 e57a3bcf")
+}
+
+priv fn response_v4() -> Vec<u8> {
+    packet("0101003c 2112a442 b7e7a701 bc34d686 fa87dfae 8022000b 74657374 20766563 746f7220 00200008 0001a147 e112a643 00080014 2b91f599 fd9e90c3 8c7489f9 2af9ba53 f06be7d7 80280004 c07d4c96")
+}
+
+priv fn response_v6() -> Vec<u8> {
+    packet("01010048 2112a442 b7e7a701 bc34d686 fa87dfae 8022000b 74657374 20766563 746f7220 00200014 0002a147 0113a9fa a5d3f179 bc25f4b5 bed2b9d9 00080014 a382954e 4be67bf1 1784c97c 8292c275 bfe3ed41 80280004 c8fb0b4c")
+}
+
+test "STUN: decodes the RFC 5769 request" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let p = request()
+        let m = rtc.stun.decode(p)?
+        assert m.class == rtc.stun.Class.Request && m.method == rtc.stun.BINDING
+        assert m.find(p, rtc.stun.USERNAME) is .Some(name) && rtc.crypto.same(name, b"evtj:h6vY")
+        assert m.u32_of(p, rtc.stun.PRIORITY) == .Some(0x6e00_01ff)
+        assert m.u64_of(p, rtc.stun.ICE_CONTROLLED) == .Some(0x932f_f9b1_5126_3b36)
+        assert m.u64_of(p, rtc.stun.ICE_CONTROLLING) is .None
+        assert m.unknown().is_empty()
+        m.check_fingerprint(p)?
+        m.check_integrity(p, PASSWORD)?
+        assert (try m.check_integrity(p, b"wrong")) is .Err(.Unauthentic)
+    }
+}
+
+test "STUN: decodes the RFC 5769 responses" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let cases = [
+            (response_v4(), std.sys.SocketAddr.parse("192.0.2.1:32853")?),
+            (response_v6(), std.sys.SocketAddr.parse("[2001:db8:1234:5678:11:2233:4455:6677]:32853")?),
+        ]
+        for (p, want) in cases {
+            let m = rtc.stun.decode(p)?
+            assert m.class == rtc.stun.Class.Success && m.method == rtc.stun.BINDING
+            assert m.address(p, rtc.stun.XOR_MAPPED_ADDRESS) == .Some(want)
+            m.check_fingerprint(p)?
+            m.check_integrity(p, PASSWORD)?
+        }
+    }
+}
+
+test "every changed bit of a protected message is noticed" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let good = request()
+        for bit in 0..good.len() * 8 {
+            let p = good.clone()
+            p[bit / 8] = p[bit / 8] ^ (1u8 << (bit % 8).to_u8())
+            let .Ok(m) = try rtc.stun.decode(p) else { continue }
+            assert (try m.check_fingerprint(p)) is .Err(.Unauthentic)
+        }
+    }
+}
+
+test "writes what it reads" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let id: [u8; 12] = [7u8; 12]
+        for text in ["198.51.100.7:4000", "[2001:db8::7]:4000"] {
+            let addr = std.sys.SocketAddr.parse(text)?
+            let w = rtc.stun.Writer.new(rtc.stun.Class.Failure, rtc.stun.CHANNEL_BIND, id)
+            w.address(rtc.stun.XOR_PEER_ADDRESS, addr)
+            w.error(487, "Role Conflict")
+            w.flag(rtc.stun.USE_CANDIDATE)
+            w.u64(rtc.stun.ICE_CONTROLLING, 42)
+            w.authenticate(PASSWORD)?
+            let p = w.finish()
+            let m = rtc.stun.decode(p)?
+            assert m.class == rtc.stun.Class.Failure && m.method == rtc.stun.CHANNEL_BIND && m.transaction == id
+            assert m.address(p, rtc.stun.XOR_PEER_ADDRESS) == .Some(addr)
+            assert m.error_code(p) == .Some(487)
+            assert m.has(rtc.stun.USE_CANDIDATE) && !m.has(rtc.stun.PRIORITY)
+            assert m.u64_of(p, rtc.stun.ICE_CONTROLLING) == .Some(42)
+            m.check_fingerprint(p)?
+            m.check_integrity(p, PASSWORD)?
+        }
+    }
+}
+
+test "attributes after the integrity are not trusted" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = rtc.stun.Writer.new(rtc.stun.Class.Request, rtc.stun.BINDING, [1u8; 12])
+        w.authenticate(PASSWORD)?
+        w.flag(rtc.stun.USE_CANDIDATE)
+        let p = w.finish()
+        let m = rtc.stun.decode(p)?
+        m.check_integrity(p, PASSWORD)?
+        assert !m.has(rtc.stun.USE_CANDIDATE)
+    }
+}
+
+// The request of RFC 8489 appendix B.1. As printed there, its header gives 20 bytes too many and its
+// integrity was made with another key than the text describes, so this is the same request with the
+// length of its attributes and the integrity that Python's hmac and hashlib give for its parameters.
+test "STUN: verifies a long-term request with SHA-256 integrity" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let p = packet("00010088 2112a442 78ad3433 c6ad72c0 29da412e 001e0020 4a3cf38f ef6992bd a952c678 0417da0f 24819415 569e60b2 05c46e41 407f1704 00150029 6f624d61 744a6f73 32414141 43662f2f 3439396b 39353464 364f4c33 346f4c39 46535476 79363473 41000000 0014000b 6578616d 706c652e 6f726700 001c0020 fd8c2738 60d2e18e bca4c89b 6973befa 7ee8ecc6 9e9642db 326fab65 a0b955ba")
+        let m = rtc.stun.decode(p)?
+        // The name is six katakana letters. The password is as it is after OpaqueString.
+        let key = rtc.crypto.Primitives.md5(b"\xe3\x83\x9e\xe3\x83\x88\xe3\x83\xaa\xe3\x83\x83\xe3\x82\xaf\xe3\x82\xb9:example.org:TheMatrIX")?
+        m.check_integrity_sha256(p, key)?
+        assert (try m.check_integrity_sha256(p, b"wrong")) is .Err(.Unauthentic)
+    }
+}

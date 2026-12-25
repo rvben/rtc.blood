@@ -1,0 +1,355 @@
+/// Two DTLS connections over a simulated network that loses, delays and repeats datagrams from a
+/// seed.
+namespace check
+
+priv struct Side { key: rtc.crypto.Key, certificate: Vec<u8>, fingerprint: [u8; 32] }
+
+priv fn Side.new(serial: u8) -> Side needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let key = rtc.crypto.Primitives.p256_generate()?
+    let certificate = rtc.dtls.certificate(key, [serial; 8])?
+    let fingerprint = rtc.crypto.Primitives.sha256(certificate)?
+    Side { key, certificate, fingerprint }
+}
+
+priv struct Datagram { at: u64, to_server: bool, packet: Vec<u8> }
+
+priv struct Pipe {
+    client: rtc.dtls.Connection
+    server: rtc.dtls.Connection
+    now: u64
+    seed: u64
+    loss: u64
+    /// Repeated datagrams out of 100.
+    repeats: u64
+    /// Datagrams with a changed bit out of 100.
+    damage: u64
+    delay: u64
+    jitter: u64
+    air: Vec<Datagram>
+    sent: u64
+    client_events: Vec<rtc.dtls.Event>
+    server_events: Vec<rtc.dtls.Event>
+}
+
+priv const BOTH: [u16; 2] = [rtc.dtls.SRTP_AEAD_AES_128_GCM, rtc.dtls.SRTP_AES128_CM_SHA1_80]
+
+priv fn Pipe.new(seed: u64, client_profiles: [u16], server_profiles: [u16]) -> Pipe needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let c = Side.new(1)?
+    let s = Side.new(2)?
+    Pipe.of(seed, c, s, c.fingerprint, s.fingerprint, client_profiles, server_profiles)?
+}
+
+priv fn Pipe.of(seed: u64, c: Side, s: Side, client_print: [u8; 32], server_print: [u8; 32], client_profiles: [u16], server_profiles: [u16]) -> Pipe needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let retry = 100_000u64
+    Pipe {
+        client: rtc.dtls.Connection.new(.Client, c.key, c.certificate, server_print, client_profiles, seed_of(seed, 1), retry)?
+        server: rtc.dtls.Connection.new(.Server, s.key, s.certificate, client_print, server_profiles, seed_of(seed, 2), retry)?
+        now: 5 * SECOND, seed: seed % 0x7fff_ffff, loss: 0, repeats: 0, damage: 0, delay: 10_000, jitter: 0, air: [], sent: 0
+        client_events: [], server_events: []
+    }
+}
+
+priv fn Pipe.chance(mut p: Pipe, n: u64) -> u64 {
+    p.seed = (p.seed * 1_103_515_245 + 12_345) % 0x8000_0000
+    (p.seed >> 8) % n
+}
+
+priv fn Pipe.launch(mut p: Pipe, to_server: bool, packet: Vec<u8>) {
+    p.sent += 1
+    assert packet.len() <= rtc.dtls.MTU
+    // The range that RFC 7983 gives DTLS on a shared port.
+    assert packet[0] >= 20 && packet[0] <= 63
+    let copies = if p.chance(100) < p.repeats { 2u64 } else { 1u64 }
+    for _ in 0..copies {
+        if p.chance(100) < p.loss { continue }
+        let copy = packet.clone()
+        if p.chance(100) < p.damage {
+            let i = p.chance(copy.len())
+            let bit = p.chance(8).to_u8()
+            copy[i] = copy[i] ^ (1u8 << bit)
+        }
+        let at = p.now + p.delay + (if p.jitter > 0 { p.chance(p.jitter) } else { 0u64 })
+        p.air.push(Datagram { at, to_server, packet: copy })
+    }
+}
+
+priv fn Pipe.collect(mut p: Pipe) {
+    while p.client.poll_transmit() is .Some(d) { p.launch(true, d) }
+    while p.server.poll_transmit() is .Some(d) { p.launch(false, d) }
+    while p.client.poll_event() is .Some(e) { p.client_events.push(e) }
+    while p.server.poll_event() is .Some(e) { p.server_events.push(e) }
+}
+
+/// Runs both sides until `end`, or until nothing is left to happen.
+priv fn Pipe.run(mut p: Pipe, end: u64) needs { rtc.crypto.Primitives } {
+    p.collect()
+    let steps = 0u64
+    loop {
+        steps += 1
+        assert steps < 100_000
+        let next = end + 1
+        for d in p.air { next = std.num.min(next, d.at) }
+        if p.client.deadline() is .Some(t) { next = std.num.min(next, t) }
+        if p.server.deadline() is .Some(t) { next = std.num.min(next, t) }
+        if next > end { break }
+        p.now = std.num.max(p.now, next)
+        let now = p.now
+        let due = p.air.filter(|d| d.at <= now)
+        p.air.retain(|d| d.at > now)
+        for d in due {
+            if d.to_server { p.server.handle_packet(now, d.packet) } else { p.client.handle_packet(now, d.packet) }
+        }
+        p.client.handle_timeout(now)
+        p.server.handle_timeout(now)
+        p.collect()
+    }
+    p.now = end
+}
+
+priv fn Pipe.start(mut p: Pipe) needs { rtc.crypto.Primitives } {
+    p.server.start(p.now)
+    p.client.start(p.now)
+}
+
+priv fn Pipe.connect(mut p: Pipe, limit: u64) needs { rtc.crypto.Primitives } {
+    p.start()
+    p.run(p.now + limit)
+    assert p.client_events == [rtc.dtls.Event.Connected]
+    assert p.server_events == [rtc.dtls.Event.Connected]
+}
+
+priv fn Pipe.exchange(mut p: Pipe) needs { rtc.crypto.Primitives } {
+    assert (try p.client.send(b"from the client")) is .Ok(_)
+    assert (try p.server.send(b"from the server")) is .Ok(_)
+    p.run(p.now + SECOND)
+    assert p.server.poll_data() is .Some(d) && rtc.crypto.same(d, b"from the client")
+    assert p.client.poll_data() is .Some(d) && rtc.crypto.same(d, b"from the server")
+}
+
+test "DTLS: the pseudorandom function gives the output of OpenSSL" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let out = rtc.dtls.prf(packet("9bbe436ba940f017b17652849a71db35"), "test label", packet("a0ba9f936cda311827a6f796ffd5198c"), 100)?
+        assert rtc.crypto.same(out, packet("e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a6b301791e90d35c9c9a46b4e14baf9af0fa022f7077def17abfd3797c0564bab4fbc91666e9def9b97fce34f796789baa48082d122ee42c5a72e5a5110fff70187347b66"))
+    }
+}
+
+test "DTLS: a certificate carries its key and has a fingerprint" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let s = Side.new(0)?
+        let point = rtc.crypto.Primitives.p256_public(s.key)?
+        assert rtc.dtls.public_point(s.certificate) is .Some(p) && rtc.crypto.same(p, point)
+        let text = rtc.dtls.fingerprint_text(s.fingerprint)
+        assert text.len() == 8 + 95
+        assert rtc.dtls.parse_fingerprint(text) == .Some(s.fingerprint)
+        assert rtc.dtls.parse_fingerprint(text[0..text.len() - 1].clone()) is .None
+        assert rtc.dtls.parse_fingerprint("sha-1 AB") is .None
+        // Every shorter piece is refused.
+        for n in 0..s.certificate.len() { assert rtc.dtls.public_point(s.certificate[0..n]) is .None }
+    }
+}
+
+test "DTLS: connects in two round trips and carries data both ways" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let p = Pipe.new(1, BOTH, BOTH)?
+        p.start()
+        p.run(p.now + 39_999)
+        assert p.server_events == [rtc.dtls.Event.Connected]
+        assert p.client_events.is_empty()
+        p.run(p.now + 1)
+        assert p.client_events == [rtc.dtls.Event.Connected]
+        p.exchange()
+        assert p.client.deadline() is .None && p.server.deadline() is .None
+        let big = Vec.zeroed_u8(rtc.dtls.MTU - rtc.dtls.OVERHEAD)
+        p.client.send(big)?
+        big.push_byte(0)
+        assert (try p.client.send(big)) is .Err(.TooLarge)
+    }
+}
+
+test "DTLS: both sides get the same SRTP keys, for the first profile in common" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let gcm128 = rtc.dtls.SRTP_AEAD_AES_128_GCM
+        let gcm256 = rtc.dtls.SRTP_AEAD_AES_256_GCM
+        let cm = rtc.dtls.SRTP_AES128_CM_SHA1_80
+        let cases: Vec<(Vec<u16>, Vec<u16>, u16, u64, u64)> = [
+            ([gcm128, cm], [gcm128, cm], gcm128, 16, 12)
+            ([cm, gcm128], [gcm128, cm], gcm128, 16, 12)
+            ([cm], [gcm256, cm], cm, 16, 14)
+            ([gcm256, cm], [gcm256], gcm256, 32, 12)
+        ]
+        for (theirs, ours, want, key, salt) in cases {
+            let p = Pipe.new(1, theirs, ours)?
+            p.connect(SECOND)
+            let .Some(c) = p.client.srtp_keys() else {
+                std.test.fail_msg("no client keys")
+                return
+            }
+            let .Some(s) = p.server.srtp_keys() else {
+                std.test.fail_msg("no server keys")
+                return
+            }
+            assert c.profile == want && s.profile == want
+            assert c.local_key.len() == key && c.local_salt.len() == salt
+            assert c.local_key == s.remote_key && c.local_salt == s.remote_salt
+            assert c.remote_key == s.local_key && c.remote_salt == s.local_salt
+            assert c.local_key != c.remote_key
+        }
+        let p = Pipe.new(1, [cm], [gcm128])?
+        p.connect(SECOND)
+        assert p.client.srtp_keys() is .None && p.server.srtp_keys() is .None
+    }
+}
+
+test "DTLS: connects over a network that loses, repeats and reorders" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        for n in 0..10u64 {
+            let p = Pipe.new(seed % 1_000_000 + n, BOTH, BOTH)?
+            p.loss = 25
+            p.repeats = 20
+            p.jitter = 60_000
+            p.connect(25 * SECOND)
+            p.loss = 0
+            p.repeats = 0
+            p.exchange()
+        }
+    }
+}
+
+test "DTLS: damaged datagrams never connect to a stranger, and never trap" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        for n in 0..20u64 {
+            let p = Pipe.new(seed % 1_000_000 + n, BOTH, BOTH)?
+            p.damage = 30
+            p.start()
+            p.run(p.now + 40 * SECOND)
+            assert p.client.deadline() is .None && p.server.deadline() is .None
+            if p.client.is_connected() && p.server.is_connected() {
+                p.damage = 0
+                p.exchange()
+            }
+        }
+    }
+}
+
+test "DTLS: either side refuses another certificate" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let c = Side.new(1)?
+        let s = Side.new(2)?
+        let other = Side.new(3)?
+        let wrong = rtc.dtls.Event.Failed(.WrongCertificate)
+        let refused = rtc.dtls.Event.Failed(.Refused(42))
+        let p = Pipe.of(1, c, s, c.fingerprint, other.fingerprint, BOTH, BOTH)?
+        p.start()
+        p.run(p.now + 5 * SECOND)
+        assert p.client_events == [wrong] && p.server_events == [refused]
+        let q = Pipe.of(1, c, s, other.fingerprint, s.fingerprint, BOTH, BOTH)?
+        q.start()
+        q.run(q.now + 5 * SECOND)
+        assert q.server_events == [wrong] && q.client_events == [refused]
+    }
+}
+
+test "DTLS: a side without the key of its certificate is refused" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let c = Side.new(1)?
+        let s = Side.new(2)?
+        let thief = Side.new(3)?
+        let bad = rtc.dtls.Event.Failed(.Violation(51))
+        // Shows the right certificate, but signs with another key.
+        let p = Pipe.of(1, c, Side { key: thief.key, certificate: s.certificate.clone(), fingerprint: s.fingerprint }, c.fingerprint, s.fingerprint, BOTH, BOTH)?
+        p.start()
+        p.run(p.now + 5 * SECOND)
+        assert p.client_events == [bad]
+        let q = Pipe.of(1, Side { key: thief.key, certificate: c.certificate.clone(), fingerprint: c.fingerprint }, s, c.fingerprint, s.fingerprint, BOTH, BOTH)?
+        q.start()
+        q.run(q.now + 5 * SECOND)
+        assert q.server_events == [bad] && !q.client.is_connected()
+    }
+}
+
+test "DTLS: a forged alert does not end a handshake" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let p = Pipe.new(1, BOTH, BOTH)?
+        p.start()
+        let forged = packet("15 fefd 0000000000000009 0002 0228")
+        p.client.handle_packet(p.now, forged)
+        p.server.handle_packet(p.now, forged)
+        p.run(p.now + SECOND)
+        assert p.client_events == [rtc.dtls.Event.Connected]
+        assert p.server_events == [rtc.dtls.Event.Connected]
+    }
+}
+
+test "DTLS: gives up after 30 seconds without an answer" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let p = Pipe.new(1, BOTH, BOTH)?
+        p.loss = 100
+        let begin = p.now
+        p.start()
+        p.run(begin + 29_999_999)
+        assert p.client_events.is_empty()
+        assert p.sent > 5 && p.sent < 20
+        p.run(begin + 30 * SECOND)
+        assert p.client_events == [rtc.dtls.Event.Failed(.Timeout)]
+        assert p.server_events == [rtc.dtls.Event.Failed(.Timeout)]
+    }
+}
+
+test "DTLS: drops repeated and changed records" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let p = Pipe.new(1, BOTH, BOTH)?
+        p.connect(SECOND)
+        let records: Vec<Vec<u8>> = []
+        for i in 0..100u64 {
+            p.client.send([i.to_u8()])?
+            while p.client.poll_transmit() is .Some(d) { records.push(d) }
+        }
+        assert records.len() == 100
+        let first = records[0].clone()
+        for bit in 0..first.len() * 8 {
+            let bad = first.clone()
+            bad[bit / 8] = bad[bit / 8] ^ (1u8 << (bit % 8).to_u8())
+            p.server.handle_packet(p.now, bad)
+            assert p.server.poll_data() is .None
+        }
+        // Out of order within the window, each is delivered once.
+        for i in [1u64, 0, 40, 39, 2, 40, 0, 1] { p.server.handle_packet(p.now, records[i]) }
+        let got: Vec<u8> = []
+        while p.server.poll_data() is .Some(d) { got.push_bytes(d) }
+        assert got == [1u8, 0, 40, 39, 2]
+        // Anything 64 or more behind the newest is too old to tell.
+        p.server.handle_packet(p.now, records[99])
+        assert p.server.poll_data() is .Some(_)
+        p.server.handle_packet(p.now, records[35])
+        assert p.server.poll_data() is .None
+        p.server.handle_packet(p.now, records[36])
+        assert p.server.poll_data() is .Some(_)
+    }
+}
+
+test "DTLS: closing tells the other side, and nothing is sent afterwards" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let p = Pipe.new(1, BOTH, BOTH)?
+        p.connect(SECOND)
+        p.client.close()
+        p.run(p.now + SECOND)
+        assert p.server_events == [rtc.dtls.Event.Connected, rtc.dtls.Event.Closed]
+        assert p.client_events == [rtc.dtls.Event.Connected]
+        assert (try p.client.send(b"x")) is .Err(.NotConnected)
+        assert (try p.server.send(b"x")) is .Err(.NotConnected)
+        assert p.server.srtp_keys() is .None
+    }
+}
+
+test "DTLS: the first wait follows the round-trip time" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let key = rtc.crypto.Primitives.p256_generate()?
+        let certificate = rtc.dtls.certificate(key, [1, 2, 3, 4, 5, 6, 7, 8])?
+        for (rtt, wait) in [(0u64, 50_000u64), (1000, 50_000), (60_000, 120_000), (5_000_000, 250_000), (0xffff_ffff_ffff_ffff, 250_000)] {
+            let c = rtc.dtls.Connection.new(.Client, key, certificate, [0u8; 32], [], [0u8; 32], 250_000)?
+            c.set_rtt(rtt)
+            c.start(1000)
+            assert c.deadline() == .Some(1000 + wait)
+        }
+    }
+}

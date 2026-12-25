@@ -1,0 +1,16 @@
+namespace rtc.wire
+
+test "checksums match the catalogued check values" {
+    // The value of the ASCII digits 1 to 9 is the published check value of each algorithm.
+    assert crc32(b"123456789") == 0xcbf4_3926
+    assert crc32c(b"123456789") == 0xe306_9283
+    assert crc32(b"") == 0
+}
+
+test "SCTP checksum reads its own field as zero" {
+    let packet = [0x5au8; 40]
+    let with_zero = packet
+    for i in 8..12u64 { with_zero[i] = 0 }
+    assert crc32c_sctp(packet) == crc32c(with_zero)
+    assert crc32c_sctp(packet) != crc32c(packet)
+}

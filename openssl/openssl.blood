@@ -1,0 +1,125 @@
+namespace rtc.openssl
+
+/// The functions of `shim.c`. Each returns 0 or an error code; see `outcome`.
+pub shareable extern service Native {
+    fn sha256(data: [u8], mut out: [u8]) -> i32 = "blood_rtc_sha256";
+    fn hmac_sha256(key: [u8], data: [u8], mut out: [u8]) -> i32 = "blood_rtc_hmac_sha256";
+    fn hmac_sha1(key: [u8], data: [u8], mut out: [u8]) -> i32 = "blood_rtc_hmac_sha1";
+    fn md5(data: [u8], mut out: [u8]) -> i32 = "blood_rtc_md5";
+    fn gcm_key(key: [u8], mut id: u64) -> i32 = "blood_rtc_gcm_key";
+    fn gcm_seal(id: u64, nonce: [u8], aad: [u8], mut body: [u8]) -> i32 = "blood_rtc_gcm_seal";
+    fn gcm_open(id: u64, nonce: [u8], aad: [u8], mut body: [u8]) -> i32 = "blood_rtc_gcm_open";
+    fn gcm_seal_packet(id: u64, nonce: [u8], mut packet: [u8], aad_len: u64) -> i32 = "blood_rtc_gcm_seal_packet";
+    fn gcm_open_packet(id: u64, nonce: [u8], mut packet: [u8], aad_len: u64) -> i32 = "blood_rtc_gcm_open_packet";
+    fn ctr_key(key: [u8], mut id: u64) -> i32 = "blood_rtc_ctr_key";
+    fn ctr_xor(id: u64, iv: [u8], mut data: [u8]) -> i32 = "blood_rtc_ctr_xor";
+    fn mac_key(key: [u8], mut id: u64) -> i32 = "blood_rtc_mac_key";
+    fn mac_sha1(id: u64, head: [u8], tail: [u8], mut out: [u8]) -> i32 = "blood_rtc_mac_sha1";
+    fn p256_generate(mut id: u64) -> i32 = "blood_rtc_p256_generate";
+    fn p256_import(secret: [u8], mut id: u64) -> i32 = "blood_rtc_p256_import";
+    fn p256_public(id: u64, mut out: [u8]) -> i32 = "blood_rtc_p256_public";
+    fn p256_agree(id: u64, peer: [u8], mut out: [u8]) -> i32 = "blood_rtc_p256_agree";
+    fn p256_sign(id: u64, message: [u8], mut out: [u8], mut written: u64) -> i32 = "blood_rtc_p256_sign";
+    fn p256_verify(public: [u8], message: [u8], signature: [u8]) -> i32 = "blood_rtc_p256_verify";
+    fn release(id: u64) = "blood_rtc_release";
+}
+
+/// Longest DER encoding of a P-256 signature.
+priv const MAX_SIGNATURE: u64 = 72
+
+priv fn outcome(code: i32) fails { rtc.crypto.Error } {
+    if code == 0 { return }
+    if code == 1 { fail rtc.crypto.Error.Rejected }
+    if code == 2 { fail rtc.crypto.Error.BadInput }
+    fail rtc.crypto.Error.Internal
+}
+
+/// `rtc.crypto.Primitives` on OpenSSL.
+pub layer OpenSsl: rtc.crypto.Primitives needs { Native } {
+    fn sha256(data: [u8]) -> [u8; 32] fails { rtc.crypto.Error } {
+        let out: [u8; 32] = [0u8; 32]
+        outcome(Native.sha256(data, mut out))?
+        out
+    }
+    fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] fails { rtc.crypto.Error } {
+        let out: [u8; 32] = [0u8; 32]
+        outcome(Native.hmac_sha256(key, data, mut out))?
+        out
+    }
+    fn hmac_sha1(key: [u8], data: [u8]) -> [u8; 20] fails { rtc.crypto.Error } {
+        let out: [u8; 20] = [0u8; 20]
+        outcome(Native.hmac_sha1(key, data, mut out))?
+        out
+    }
+    fn md5(data: [u8]) -> [u8; 16] fails { rtc.crypto.Error } {
+        let out: [u8; 16] = [0u8; 16]
+        outcome(Native.md5(data, mut out))?
+        out
+    }
+    fn gcm_key(key: [u8]) -> rtc.crypto.Key fails { rtc.crypto.Error } {
+        let id: u64 = 0
+        outcome(Native.gcm_key(key, mut id))?
+        rtc.crypto.Key { id }
+    }
+    fn gcm_seal(key: rtc.crypto.Key, nonce: [u8], aad: [u8], mut body: [u8]) fails { rtc.crypto.Error } {
+        outcome(Native.gcm_seal(key.id, nonce, aad, mut body))?
+    }
+    fn gcm_open(key: rtc.crypto.Key, nonce: [u8], aad: [u8], mut body: [u8]) fails { rtc.crypto.Error } {
+        outcome(Native.gcm_open(key.id, nonce, aad, mut body))?
+    }
+    fn gcm_seal_packet(key: rtc.crypto.Key, nonce: [u8], mut packet: [u8], aad_len: u64) fails { rtc.crypto.Error } {
+        outcome(Native.gcm_seal_packet(key.id, nonce, mut packet, aad_len))?
+    }
+    fn gcm_open_packet(key: rtc.crypto.Key, nonce: [u8], mut packet: [u8], aad_len: u64) fails { rtc.crypto.Error } {
+        outcome(Native.gcm_open_packet(key.id, nonce, mut packet, aad_len))?
+    }
+    fn ctr_key(key: [u8]) -> rtc.crypto.Key fails { rtc.crypto.Error } {
+        let id: u64 = 0
+        outcome(Native.ctr_key(key, mut id))?
+        rtc.crypto.Key { id }
+    }
+    fn ctr_xor(key: rtc.crypto.Key, iv: [u8], mut data: [u8]) fails { rtc.crypto.Error } {
+        outcome(Native.ctr_xor(key.id, iv, mut data))?
+    }
+    fn mac_key(key: [u8]) -> rtc.crypto.Key fails { rtc.crypto.Error } {
+        let id: u64 = 0
+        outcome(Native.mac_key(key, mut id))?
+        rtc.crypto.Key { id }
+    }
+    fn mac_sha1(key: rtc.crypto.Key, head: [u8], tail: [u8]) -> [u8; 20] fails { rtc.crypto.Error } {
+        let out: [u8; 20] = [0u8; 20]
+        outcome(Native.mac_sha1(key.id, head, tail, mut out))?
+        out
+    }
+    fn p256_generate() -> rtc.crypto.Key fails { rtc.crypto.Error } {
+        let id: u64 = 0
+        outcome(Native.p256_generate(mut id))?
+        rtc.crypto.Key { id }
+    }
+    fn p256_import(secret: [u8]) -> rtc.crypto.Key fails { rtc.crypto.Error } {
+        let id: u64 = 0
+        outcome(Native.p256_import(secret, mut id))?
+        rtc.crypto.Key { id }
+    }
+    fn p256_public(key: rtc.crypto.Key) -> [u8; 65] fails { rtc.crypto.Error } {
+        let out: [u8; 65] = [0u8; 65]
+        outcome(Native.p256_public(key.id, mut out))?
+        out
+    }
+    fn p256_agree(key: rtc.crypto.Key, peer: [u8]) -> [u8; 32] fails { rtc.crypto.Error } {
+        let out: [u8; 32] = [0u8; 32]
+        outcome(Native.p256_agree(key.id, peer, mut out))?
+        out
+    }
+    fn p256_sign(key: rtc.crypto.Key, message: [u8]) -> Vec<u8> fails { rtc.crypto.Error } {
+        let out: [u8; 72] = [0u8; 72]
+        let written: u64 = 0
+        outcome(Native.p256_sign(key.id, message, mut out, mut written))?
+        if written > MAX_SIGNATURE { fail rtc.crypto.Error.Internal }
+        out[0..written].to_vec()
+    }
+    fn p256_verify(public: [u8], message: [u8], signature: [u8]) fails { rtc.crypto.Error } {
+        outcome(Native.p256_verify(public, message, signature))?
+    }
+    fn release(key: rtc.crypto.Key) { Native.release(key.id) }
+}

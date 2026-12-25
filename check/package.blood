@@ -1,0 +1,11 @@
+/// `check`: tests of `rtc` that need real cryptography. They live outside `rtc` so that `rtc`
+/// itself has no access to native code, not even in its tests.
+Package {
+    name: "check"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "rtc" }
+        Dep { name: "rtc.openssl", allow_ffi: true }
+    ]
+}

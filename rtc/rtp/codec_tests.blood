@@ -1,0 +1,182 @@
+namespace rtc.rtp
+
+/// A NAL unit of `len` bytes without zeros, so that it holds no start code.
+priv fn unit(first: str, len: u64) -> Vec<u8> {
+    let out = packet(first)
+    while out.len() < len { out.push_byte((out.len() % 255).to_u8() + 1) }
+    out
+}
+
+priv fn stream(units: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for u in units {
+        out.push_u32_be(1)
+        out.push_bytes(u)
+    }
+    out
+}
+
+priv fn assemble(codec: Codec, payloads: Vec<Vec<u8>>) -> Assembled fails { Error } {
+    let a = Assembler.new(codec)
+    for p in payloads { a.push(p)? }
+    a.finish()?
+}
+
+test "finds NAL units after short and long start codes" {
+    let s = packet("0000 0001 6742 0000 01 68ce 0000 0000 01 65 0000 03 01 00 00")
+    let found = nal_units(s)
+    assert found.len() == 3
+    assert found[0].of(s).to_vec() == packet("6742")
+    assert found[1].of(s).to_vec() == packet("68ce")
+    assert found[2].of(s).to_vec() == packet("65000003 01")
+    assert nal_units(packet("0000")).is_empty()
+    assert nal_units(packet("000001")).is_empty()
+    assert nal_units(packet("65888484")).is_empty()
+}
+
+test "H.264: aggregates the parameter sets and fragments the slice" {
+    // The delimiter has importance 0, the parameter sets have 3.
+    let frame = stream([packet("09f0"), packet("6742c01f"), packet("68ce3c80aa"), unit("65", 200)])
+    let p = packetize(.H264, frame, 100)
+    assert p.len() == 4
+    assert p[0] == packet("78 0002 09f0 0004 6742c01f 0005 68ce3c80aa")
+    assert p[1][0..2].to_vec() == packet("7c85")
+    assert p[2][0..2].to_vec() == packet("7c05")
+    assert p[3][0..2].to_vec() == packet("7c45")
+    for one in p { assert one.len() <= 100 }
+    assert assemble(.H264, p)? == Assembled { data: frame, keyframe: true, has_parameters: true }
+    assert starts_keyframe(.H264, p[0])
+    assert !starts_keyframe(.H264, p[1])
+}
+
+test "H.265: aggregates the parameter sets and fragments the slice" {
+    // VPS, SPS and PPS with temporal id 1, then an IDR slice (type 19).
+    let frame = stream([packet("40010c"), packet("420101"), packet("4401c1"), unit("2601", 200)])
+    let p = packetize(.H265, frame, 100)
+    assert p.len() == 4
+    assert p[0] == packet("6001 0003 40010c 0003 420101 0003 4401c1")
+    assert p[1][0..3].to_vec() == packet("620193")
+    assert p[2][0..3].to_vec() == packet("620113")
+    assert p[3][0..3].to_vec() == packet("620153")
+    for one in p { assert one.len() <= 100 }
+    assert assemble(.H265, p)? == Assembled { data: frame, keyframe: true, has_parameters: true }
+    assert starts_keyframe(.H265, p[0])
+    assert !starts_keyframe(.H265, p[1])
+}
+
+test "H.265: a PACI packet is read as the packet inside" {
+    // Type 50, inner type 19, an extension of 3 bytes.
+    let p = packet("6401 2630 aabbcc 112233")
+    assert assemble(.H265, [p])?.data == packet("00000001 2601 112233")
+    assert (try assemble(.H265, [packet("6401 6400 112233")])) is .Err(_)
+    assert (try assemble(.H265, [packet("6401 2630 aabb")])) is .Err(_)
+}
+
+test "a delta frame is no keyframe" {
+    assert !assemble(.H264, [unit("41", 20)])?.keyframe
+    assert !assemble(.H265, [unit("0201", 20)])?.keyframe
+    assert !assemble(.H264, [unit("65", 20)])?.has_parameters
+}
+
+test "refuses fragments out of order and payloads of other modes" {
+    let bad: Vec<(Codec, Vec<str>)> = [
+        (.H264, [""]), (.H264, ["00"]), (.H264, ["7c05aa"]), (.H264, ["7c85aa"]), (.H264, ["7cc5aa"]), (.H264, ["7c"])
+        (.H264, ["7c85aa", "7c85aa"]), (.H264, ["7c85aa", "7c41aa"]), (.H264, ["7c85aa", "41aa", "7c45aa"])
+        (.H264, ["78"]), (.H264, ["780000"]), (.H264, ["78000341aa"]), (.H264, ["7800017c"]), (.H264, ["19aa"]), (.H264, ["1daa"])
+        (.H265, ["26"]), (.H265, ["2600aa"]), (.H265, ["620113aa"]), (.H265, ["620193aa"]), (.H265, ["6201d3aa"]), (.H265, ["620193"])
+        (.H265, ["620193aa", "2601aa", "620153aa"]), (.H265, ["60010001aa"]), (.H265, ["60010003aabb"]), (.H265, ["6601aa"])
+        (.Opus, [""]), (.Opus, ["aa", "bb"])
+    ]
+    for (codec, hexes) in bad {
+        let payloads: Vec<Vec<u8>> = []
+        for h in hexes { payloads.push(packet(h)) }
+        assert (try assemble(codec, payloads)) is .Err(_)
+    }
+}
+
+test "Opus passes through" {
+    assert packetize(.Opus, packet("fc112233"), 1200) == [packet("fc112233")]
+    assert packetize(.Opus, packet(""), 1200).is_empty()
+    assert assemble(.Opus, [packet("fc112233")])? == Assembled { data: packet("fc112233"), keyframe: true, has_parameters: true }
+}
+
+test "units of every size around the limit survive" {
+    for codec in [Codec.H264, Codec.H265] {
+        let first = if codec == .H264 { "41" } else { "0201" }
+        for size in 60..200u64 {
+            let frame = stream([unit(first, 5), unit(first, size), unit(first, size), unit(first, 7)])
+            let p = packetize(codec, frame, 64)
+            for one in p { assert one.len() <= 64 }
+            assert assemble(codec, p)?.data == frame
+        }
+    }
+}
+
+test "any frame comes back from its payloads" (seed: u64, mut t: std.Tape) {
+    let h264 = t.bool()
+    let units: Vec<Vec<u8>> = []
+    for _ in 0..1 + t.pick(6) {
+        let u: Vec<u8> = if h264 { [(1 + t.pick(23)).to_u8() | 0x60] } else { [(t.pick(48) * 2).to_u8(), 1] }
+        for b in t.bytes(150) { u.push_byte(b | 1) }
+        units.push(u)
+    }
+    let codec = if h264 { Codec.H264 } else { Codec.H265 }
+    let frame = stream(units)
+    let p = packetize(codec, frame, 64 + t.pick(60))
+    assert assemble(codec, p)?.data == frame
+}
+
+test "a frame never grows past the limit" {
+    let a = Assembler.new(.H264)
+    // Halves of what is left, then units of one byte, which grow the most by their start code.
+    let full = false
+    while !full {
+        let rest = MAX_FRAME - a.data.len()
+        let n = if rest > 100 { rest / 2 - 8 } else { 1 }
+        if (try a.push(unit("41", n))) is .Err(_) { full = true }
+        assert a.data.len() <= MAX_FRAME
+    }
+    assert a.data.len() + 10 > MAX_FRAME
+}
+
+/// Payloads that are valid at first, then damaged.
+priv fn damaged(codec: Codec, first: str, mut t: std.Tape) -> bool {
+    let a = Assembler.new(codec)
+    let payloads = packetize(codec, stream([unit(first, 5), unit(first, 9), unit(first, 150)]), 64)
+    if t.bool() {
+        payloads.clear()
+        payloads.push(t.bytes(60))
+        payloads.push(t.bytes(60))
+    }
+    let ok = true
+    let size = 0u64
+    for p in payloads {
+        let q = p.clone()
+        damage(mut q, mut t, 4)
+        // A start code, and at most twice the bytes: an aggregate has 2 bytes of length per unit.
+        size += 4 + q.len() * 2
+        let _ = starts_keyframe(codec, q)
+        if (try a.push(q)) is .Err(_) { ok = false }
+    }
+    let done = try a.finish()
+    if done is .Ok(f) { f.data.len() <= size && (ok || f.data.len() > 0) } else { true }
+}
+
+test "arbitrary H.264 payloads never trap" (seed: u64, mut t: std.Tape) {
+    assert damaged(.H264, "65", mut t)
+}
+
+test "arbitrary H.265 payloads never trap" (seed: u64, mut t: std.Tape) {
+    assert damaged(.H265, "2601", mut t)
+}
+
+test "arbitrary Annex B streams never trap" (seed: u64, mut t: std.Tape) {
+    let s = t.bytes(300)
+    // Many zeros and ones, for many start codes.
+    for b in mut s { if t.bool() { b = b & 1 } }
+    let bounded = true
+    for codec in [Codec.H264, Codec.H265] {
+        for p in packetize(codec, s, 64) { if p.len() > 64 || p.len() == 0 { bounded = false } }
+    }
+    assert bounded
+}

@@ -1,0 +1,190 @@
+/// Connecting with a browser: `Peer.offer` makes the description of what this side sends, and
+/// `Peer.accept` takes the answer. Two of our own programs use `connect` instead.
+namespace rtc.peer
+
+/// A way to encode video, as a browser names it.
+@derive(Copy, Eq, Show)
+pub enum VideoFormat { H265Main, H264High, H264ConstrainedHigh, H264Baseline }
+
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// The answer is not a valid description, or not an answer to our offer.
+    BadAnswer
+    /// The browser can show none of the formats that we offered.
+    NoFormat
+    /// The connection is over, has not made an offer, or the certificate is not the one from before.
+    NotPossible
+}
+
+/// What came out of the first answer.
+@derive(Copy, Eq, Show, Default)
+pub struct Accepted {
+    /// The format that the browser likes best among those that it can show.
+    pub format: Option<VideoFormat>
+    /// The numbers of the streams for `send_frame`.
+    pub video: Option<u64>
+    pub audio: Option<u64>
+}
+
+priv const MID: str = "urn:ietf:params:rtp-hdrext:sdes:mid"
+priv const TRANSPORT_SEQUENCE: str = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"
+priv const PLAYOUT_DELAY: str = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"
+
+priv const OPUS_PAYLOAD: u8 = 111
+
+/// The payload type of a format. The next number is for its retransmissions.
+priv fn payload_of(f: VideoFormat) -> u8 {
+    match f { .H264High => 96, .H264ConstrainedHigh => 98, .H264Baseline => 100, .H265Main => 102 }
+}
+
+/// All of H.264 is at level 5.2 and H.265 at level 6: enough for 4096x2160 at 60 frames per second.
+priv fn parameters_of(f: VideoFormat) -> str {
+    match f {
+        .H264High => "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640034"
+        .H264ConstrainedHigh => "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c34"
+        .H264Baseline => "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e034"
+        .H265Main => "level-id=180;profile-id=1;tier-flag=0;tx-mode=SRST"
+    }
+}
+
+/// The text of an offer, with the candidates that are known by now. The first call sets what is
+/// offered: one video in one of these formats, best first, sound if `audio`, and data channels. A
+/// later call, after `restart`, repeats the same with the new credentials.
+pub fn Peer.offer(mut p: Peer, formats: [VideoFormat], audio: bool) -> str needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    if p.offered.is_empty() {
+        p.offered.push(p.offer_video(formats)?)
+        if audio { p.offered.push(p.offer_audio()?) }
+        let data = rtc.sdp.Section.new(.Data, "data", .SendReceive)
+        data.max_message = p.config.max_message
+        p.offered.push(data)
+    }
+    p.offers += 1
+    let candidates: Vec<rtc.ice.Candidate> = []
+    for c in p.agent.local_candidates() { candidates.push(c) }
+    let d = rtc.sdp.Description {
+        credentials: p.credentials(), fingerprint: rtc.crypto.Primitives.sha256(p.config.certificate)?, setup: .Either
+        sections: p.offered.clone(), candidates
+    }
+    // The number of the session names the first stream too, which is random and stays the same.
+    d.text((p.ssrc >> 1).to_u64(), p.offers)
+}
+
+priv fn Peer.extensions(p: Peer, all: bool) -> Vec<rtc.sdp.Extension> {
+    let ids = p.config.extensions
+    let out: Vec<rtc.sdp.Extension> = []
+    if ids.mid is .Some(id) { out.push(rtc.sdp.Extension { id, uri: MID.clone() }) }
+    if ids.transport_sequence is .Some(id) { out.push(rtc.sdp.Extension { id, uri: TRANSPORT_SEQUENCE.clone() }) }
+    if all { if ids.playout_delay is .Some(id) { out.push(rtc.sdp.Extension { id, uri: PLAYOUT_DELAY.clone() }) } }
+    out
+}
+
+priv fn Peer.offer_video(mut p: Peer, formats: [VideoFormat]) -> rtc.sdp.Section needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let s = rtc.sdp.Section.new(.Video, "video", .SendOnly)
+    s.extensions = p.extensions(true)
+    s.ssrc = .Some(p.random_u32()?)
+    s.rtx_ssrc = .Some(p.random_u32()?)
+    s.cname = p.cname.clone()
+    for f in formats {
+        let payload = payload_of(f)
+        let name = if f == VideoFormat.H265Main { "H265" } else { "H264" }
+        s.codecs.push(rtc.sdp.Codec {
+            payload, name: name.clone(), clock: 90_000, channels: 1, parameters: parameters_of(f)
+            feedback: ["nack", "nack pli", "ccm fir", "transport-cc"]
+        })
+        s.codecs.push(rtc.sdp.Codec { payload: payload + 1, name: "rtx", clock: 90_000, channels: 1, parameters: "apt=${payload}", feedback: [] })
+    }
+    s
+}
+
+priv fn Peer.offer_audio(mut p: Peer) -> rtc.sdp.Section needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let s = rtc.sdp.Section.new(.Audio, "audio", .SendOnly)
+    s.extensions = p.extensions(false)
+    s.ssrc = .Some(p.random_u32()?)
+    s.cname = p.cname.clone()
+    s.codecs.push(rtc.sdp.Codec {
+        payload: OPUS_PAYLOAD, name: "opus", clock: 48_000, channels: 2, parameters: "minptime=10;stereo=1;sprop-stereo=1;useinbandfec=1"
+        feedback: ["transport-cc"]
+    })
+    s
+}
+
+/// Takes the browser's answer to the last offer. The first one starts the connection and gives the
+/// streams. After a restart it only says where to look for the new path.
+pub fn Peer.accept(mut p: Peer, now: u64, answer: str) -> Accepted needs { rtc.crypto.Primitives } fails { rtc.crypto.Error, Refusal } {
+    if p.over || p.offered.is_empty() { fail Refusal.NotPossible }
+    let d = rtc.sdp.parse(answer) ?? fail Refusal.BadAnswer
+    // An answer keeps the order of the offer (RFC 3264 section 6).
+    if d.sections.len() != p.offered.len() { fail Refusal.BadAnswer }
+    for i in 0..d.sections.len() {
+        if d.sections[i].kind != p.offered[i].kind || d.sections[i].mid != p.offered[i].mid { fail Refusal.BadAnswer }
+    }
+    let accepted = Accepted { format: .None, video: .None, audio: .None }
+    if p.remote is .Some(before) {
+        if before.fingerprint != d.fingerprint { fail Refusal.NotPossible }
+        if !p.reconnect(now, d.credentials.clone())? { fail Refusal.BadAnswer }
+        for c in d.candidates { p.add_remote(c) }
+        return accepted
+    }
+    let role = match d.setup { .Active => rtc.dtls.Role.Server, .Passive => rtc.dtls.Role.Client, .Either => fail Refusal.BadAnswer }
+    let video = d.sections[0].clone()
+    let format = chosen(video, p.offered[0]) ?? fail Refusal.NoFormat
+
+    let ids = p.config.extensions
+    if video.extension(MID) is .None { ids.mid = .None }
+    if video.extension(TRANSPORT_SEQUENCE) is .None { ids.transport_sequence = .None }
+    if video.extension(PLAYOUT_DELAY) is .None { ids.playout_delay = .None }
+    p.config.extensions = ids
+    p.sender = rtc.rtp.Sender.new(now, sender_config(p.config, p.cname))
+
+    let data = d.sections[d.sections.len() - 1].clone()
+    let started = p.connect(now, Remote {
+        credentials: d.credentials.clone(), fingerprint: d.fingerprint, role, sctp_port: data.sctp_port, max_message: data.max_message
+    })?
+    if !started { fail Refusal.BadAnswer }
+    for c in d.candidates { p.add_remote(c) }
+
+    let payload = payload_of(format)
+    let rtx: Option<rtc.rtp.Rtx> = .None
+    if video.codec(payload + 1) is .Some(r) && r.is("rtx") && p.offered[0].rtx_ssrc is .Some(ssrc) {
+        rtx = .Some(rtc.rtp.Rtx { ssrc, payload_type: payload + 1 })
+    }
+    let codec = if format == VideoFormat.H265Main { rtc.rtp.Codec.H265 } else { rtc.rtp.Codec.H264 }
+    accepted.format = .Some(format)
+    accepted.video = p.accept_stream(0, codec, payload, 90_000, rtx)?
+    if d.sections.len() == 3 {
+        let audio = d.sections[1].clone()
+        if hears(audio) && audio.codec(OPUS_PAYLOAD) is .Some(c) && c.is("opus") {
+            accepted.audio = p.accept_stream(1, .Opus, OPUS_PAYLOAD, 48_000, .None)?
+        }
+    }
+    accepted
+}
+
+/// Whether the other side takes what a section offers to send.
+priv fn hears(s: rtc.sdp.Section) -> bool {
+    !s.rejected && (s.direction == rtc.sdp.Direction.ReceiveOnly || s.direction == rtc.sdp.Direction.SendReceive)
+}
+
+/// The first format of the answer that was offered under the same number.
+priv fn chosen(answer: rtc.sdp.Section, offer: rtc.sdp.Section) -> Option<VideoFormat> {
+    if !hears(answer) { return .None }
+    for c in answer.codecs {
+        let known = offer.codec(c.payload) ?? continue
+        if !c.is(known.name) { continue }
+        for f in [VideoFormat.H265Main, VideoFormat.H264High, VideoFormat.H264ConstrainedHigh, VideoFormat.H264Baseline] {
+            if payload_of(f) == c.payload { return .Some(f) }
+        }
+    }
+    .None
+}
+
+priv fn Peer.accept_stream(mut p: Peer, section: u64, codec: rtc.rtp.Codec, payload_type: u8, clock_rate: u32, rtx: Option<rtc.rtp.Rtx>) -> Option<u64> needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let ssrc = p.offered[section].ssrc ?? return .None
+    let first = p.random_u32()?
+    let mid = std.bytes.of_str(p.offered[section].mid)
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(mid)
+    p.send_stream(rtc.rtp.StreamConfig {
+        codec, payload_type, clock_rate, ssrc, rtx, mid: bytes, first_sequence: (first & 0x7fff).to_u16(), first_timestamp: p.random_u32()?
+    })
+}

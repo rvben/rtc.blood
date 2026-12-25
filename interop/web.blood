@@ -1,0 +1,73 @@
+/// The page that a browser opens, over HTTP on this machine only. It takes our offer and brings back
+/// the answer. Everything after that goes over the connection under test.
+namespace interop
+
+/// A connection without a request for this long is one that the browser opened ahead of need.
+priv const PATIENCE: u64 = 500_000_000
+priv const MAX_REQUEST: u64 = 262_144
+
+/// Serves the page until the browser answers. Gives the text of its answer.
+fn exchange_with_page(page: str, offer: str, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { Failed, std.sys.IoError, std.Malformed } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    say("open http://127.0.0.1:${std.sys.Net.local_port(listener)?}/")?
+    while micros() < deadline {
+        if !readable(listener, PATIENCE)? { continue }
+        let fd = std.sys.Net.accept_nonblocking(listener) ?? continue
+        defer std.sys.Net.close_quiet(move fd)
+        let request = read_request(fd) ?? continue
+        let text = request.to_str() ?? continue
+        if text.starts_with("GET / ") { respond(fd, "text/html; charset=utf-8", page) ?? () }
+        else if text.starts_with("GET /offer ") { respond(fd, "text/plain", offer) ?? () }
+        else if text.starts_with("POST /answer ") {
+            respond(fd, "text/plain", "taken")?
+            let body = std.text.find(text, "\r\n\r\n") ?? continue
+            let answer = text[body + 4..text.len()].clone()
+            if answer.starts_with("error ") { fail Failed { why: "the page said: ${answer}" } }
+            return answer
+        }
+        else { respond(fd, "text/plain", "") ?? () }
+    }
+    fail Failed { why: "no browser opened the page" }
+}
+
+/// Waits until there is something to read or accept.
+fn readable(fd: std.os.Fd, limit: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut poller, mut ready, .Some(limit))? > 0
+}
+
+/// Reads one request with its body, or nothing if it does not come whole.
+priv fn read_request(fd: std.os.Fd) -> Option<std.bytes.Bytes> needs { std.sys.Net, std.sys.Poll } {
+    let buffer = std.bytes.Bytes.new()
+    while buffer.len() < MAX_REQUEST {
+        let ready = readable(fd, PATIENCE) ?? return .None
+        if !ready { return .None }
+        let n = std.sys.Net.recv(fd, mut buffer) ?? return .None
+        if n == 0 { return .None }
+        let text = buffer.to_str() ?? continue
+        let end = std.text.find(text, "\r\n\r\n") ?? continue
+        if buffer.len() >= end + 4 + body_length(text[0..end]) { return .Some(buffer) }
+    }
+    .None
+}
+
+priv fn body_length(head: str) -> u64 {
+    for line in head.split("\r\n") {
+        // Browsers write it in one of these two ways.
+        for name in ["Content-Length:", "content-length:"] {
+            if line.starts_with(name) { return std.text.parse_u64(line[name.len()..line.len()].trim()) ?? 0 }
+        }
+    }
+    0
+}
+
+priv fn respond(fd: std.os.Fd, kind: str, body: str) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, false)?
+    std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: ${kind}\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n${body}"))?
+    std.sys.Net.shutdown_write(fd)?
+}

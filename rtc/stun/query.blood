@@ -1,0 +1,55 @@
+/// Asks a STUN server which address it sees us at (RFC 8489 section 2), for the server-reflexive
+/// candidate of ICE.
+namespace rtc.stun
+
+/// One binding request to one server. It does no I/O: the caller sends what `poll_transmit` returns
+/// to the server, passes what comes from there to `receive`, and calls `handle_timeout` at
+/// `deadline`. All times are microseconds.
+pub struct Query {
+    transaction: [u8; 12]
+    sent: u64
+    next: u64
+    done: bool
+    out: Option<Vec<u8>>
+}
+
+priv const QUERY_RTO: u64 = 500_000
+priv const QUERY_COPIES: u64 = 7
+priv const QUERY_LAST_WAIT: u64 = 16
+
+/// `transaction` must be unpredictable: it is all that ties the answer to the request.
+pub fn Query.new(now: u64, transaction: [u8; 12]) -> Query {
+    Query { transaction, sent: 1, next: now + QUERY_RTO, done: false, out: .Some(binding_request(transaction)) }
+}
+
+priv fn binding_request(transaction: [u8; 12]) -> Vec<u8> { Writer.new(Class.Request, BINDING, transaction).finish() }
+
+pub fn Query.poll_transmit(mut q: Query) -> Option<Vec<u8>> { std.mem.replace(mut q.out, .None) }
+
+pub fn Query.deadline(q: Query) -> Option<u64> { if q.done { .None } else { .Some(q.next) } }
+
+pub fn Query.is_done(q: Query) -> bool { q.done }
+
+pub fn Query.handle_timeout(mut q: Query, now: u64) {
+    if q.done || now < q.next { return }
+    if q.sent >= QUERY_COPIES {
+        q.done = true
+        return
+    }
+    q.sent += 1
+    q.next = now + (if q.sent == QUERY_COPIES { QUERY_RTO * QUERY_LAST_WAIT } else { QUERY_RTO << (q.sent - 1) })
+    q.out = .Some(binding_request(q.transaction))
+}
+
+/// The address that the server saw, when `packet` is its answer. The query is then done, also for an
+/// answer that refuses.
+pub fn Query.receive(mut q: Query, packet: [u8]) -> Option<std.sys.SocketAddr> {
+    if q.done { return .None }
+    let .Ok(m) = try decode(packet) else { return .None }
+    if m.method != BINDING || m.transaction != q.transaction { return .None }
+    if m.class != Class.Success && m.class != Class.Failure { return .None }
+    q.done = true
+    q.out = .None
+    if m.class == Class.Failure { return .None }
+    m.address(packet, XOR_MAPPED_ADDRESS)
+}

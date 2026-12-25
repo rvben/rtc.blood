@@ -1,0 +1,87 @@
+namespace rtc.rtp
+
+priv fn block(highest: u32, fraction: u8) -> ReportBlock {
+    ReportBlock { ssrc: VIDEO, fraction_lost: fraction, lost: 0, highest, jitter: 0, last_sender_report: 0, delay: 0 }
+}
+
+test "stops when no report comes for 15 seconds" {
+    let b = Breaker.new()
+    assert b.deadline() is .None && b.tick(1_000_000_000) is .None
+    b.sending(1000)
+    b.sending(9_000_000)
+    assert b.deadline() == .Some(15_001_000)
+    assert b.tick(15_000_999) is .None
+    assert b.tick(15_001_000) == .Some(.NoReports)
+    assert b.report(15_000_000, block(1, 0), 50_000, 10, 10_000) == .Continue
+    assert b.tick(29_999_999) is .None && b.tick(30_000_000) == .Some(.NoReports)
+}
+
+test "stops when five reports show that nothing arrives" {
+    let b = Breaker.new()
+    b.sending(0)
+    assert b.report(1_000_000, block(7, 0), 50_000, 100, 100_000) == .Continue
+    for i in 2..6u64 { assert b.report(i * 1_000_000, block(7, 255), 0, i * 100, i * 100_000) == .Continue }
+    assert b.report(6_000_000, block(7, 255), 0, 600, 600_000) == .Stop(.NothingArrives)
+    // A sender that is silent is not stopped for it.
+    let idle = Breaker.new()
+    for i in 1..20u64 { assert idle.report(i * 1_000_000, block(7, 0), 50_000, 100, 100_000) == .Continue }
+}
+
+/// The reports at which the breaker slows and stops a stream that stays at `bitrate`.
+priv fn stops_at(bitrate: u64, fraction: u8, rtt: u64) -> Option<(u64, u64)> {
+    let b = Breaker.new()
+    let eased: Option<u64> = .None
+    b.sending(0)
+    for i in 1..41u64 {
+        let packets = i * bitrate / 8000
+        let v = b.report(i * 1_000_000, block(i.to_u32(), fraction), rtt, packets, packets * 1000)
+        if v == .Ease {
+            assert eased is .None
+            eased = .Some(i)
+        } else if v != .Continue {
+            assert v == .Stop(.Congestion)
+            return .Some((eased.unwrap_or(0), i))
+        }
+    }
+    .None
+}
+
+test "stops far above the rate of TCP, and not below ten times that rate" {
+    // With 1000 bytes, 100 ms and a quarter lost, TCP reaches 1000 / (0.1 * 0.408) = 24.5 kB/s.
+    assert stops_at(2_500_000, 64, 100_000) == .Some((5, 9))
+    assert stops_at(1_800_000, 64, 100_000) is .None
+    assert stops_at(100_000_000, 0, 100_000) is .None
+    // Without a round-trip time there is nothing to compare with.
+    assert stops_at(100_000_000, 128, 0) is .None
+}
+
+test "a stream that slowed down before the report came is left alone" {
+    let b = Breaker.new()
+    b.sending(0)
+    let packets = 0u64
+    for i in 1..20u64 {
+        // The line gets slow during the seventh interval. From the eighth on, less is sent than `limit` allows.
+        packets += if i < 8 { 2000 } else { 200 }
+        let lost: u8 = if i == 7 { 64 } else { 0 }
+        assert b.report(i * 1_000_000, block(i.to_u32(), lost), 200_000, packets, packets * 1000) == .Continue
+        if i == 7 { assert b.limit() is .Some(most) && most < 1_000_000.0 && most > 200_000.0 }
+    }
+}
+
+test "a stream that slows down when told goes on" {
+    let b = Breaker.new()
+    b.sending(0)
+    let packets = 0u64
+    let rate = 1000u64
+    let eased = 0u64
+    for i in 1..30u64 {
+        packets += rate
+        let v = b.report(i * 1_000_000, block(i.to_u32(), 64), 100_000, packets, packets * 1000)
+        assert v == .Continue || v == .Ease
+        if v == .Ease {
+            eased += 1
+            rate = 100
+        }
+    }
+    assert eased == 1
+}

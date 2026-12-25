@@ -1,0 +1,211 @@
+/// A TURN server for tests: enough of RFC 8656 and of the long-term credentials of RFC 8489 to hold
+/// a client to them. It refuses what a real server refuses.
+namespace check
+
+priv const RELAY_SECOND: u64 = 1_000_000
+
+priv fn relay_address(text: str) -> std.sys.SocketAddr {
+    let parsed = try std.sys.SocketAddr.parse(text)
+    match parsed { .Ok(a) => a, .Err(_) => std.sys.SocketAddr.localhost(1) }
+}
+
+priv struct Allocation {
+    client: std.sys.SocketAddr
+    relayed: std.sys.SocketAddr
+    expires: u64
+    /// Addresses that may send here, each with the time when that ends.
+    permitted: Vec<FakePermission>
+    channels: Vec<FakeChannel>
+}
+
+priv struct FakePermission { ip: std.sys.IpAddr, until: u64 }
+
+priv struct FakeChannel { number: u16, peer: std.sys.SocketAddr, until: u64 }
+
+/// A datagram that the server sends.
+struct Sent { from: std.sys.SocketAddr, to: std.sys.SocketAddr, packet: Vec<u8> }
+
+struct FakeRelay {
+    addr: std.sys.SocketAddr
+    username: str
+    password: str
+    /// How long a nonce holds.
+    nonce_life: u64
+    allocations: Vec<Allocation>
+    next_port: u16
+    stale_answers: u64
+    refreshes: u64
+    indications: u64
+    channel_messages: u64
+}
+
+priv const REALM: str = "example.org"
+priv const PERMISSION_LIFE: u64 = 300_000_000
+priv const CHANNEL_LIFE: u64 = 600_000_000
+
+fn FakeRelay.new() -> FakeRelay {
+    FakeRelay {
+        addr: relay_address("203.0.113.10:3478"), username: "viewer", password: "secret", nonce_life: 3600 * RELAY_SECOND, allocations: [], next_port: 50000
+        stale_answers: 0, refreshes: 0, indications: 0, channel_messages: 0
+    }
+}
+
+priv fn FakeRelay.nonce(r: FakeRelay, now: u64) -> str { "nonce-${now / r.nonce_life}" }
+
+priv fn FakeRelay.of_client(r: FakeRelay, client: std.sys.SocketAddr) -> Option<u64> {
+    for i in 0..r.allocations.len() { if r.allocations[i].client == client { return .Some(i) } }
+    .None
+}
+
+priv fn Allocation.permits(a: Allocation, now: u64, ip: std.sys.IpAddr) -> bool { a.permitted.any({ p => p.ip == ip && p.until > now }) }
+
+/// Takes in a message from a client.
+fn FakeRelay.receive(mut r: FakeRelay, now: u64, client: std.sys.SocketAddr, packet: [u8], mut out: Vec<Sent>) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    r.allocations.retain({ a => a.expires > now })
+    if packet.len() >= 4 && packet[0] >= 0x40 && packet[0] <= 0x4f {
+        r.channel(now, client, packet, mut out)
+        return
+    }
+    let .Ok(m) = try rtc.stun.decode(packet) else { return }
+    if m.method == rtc.stun.BINDING && m.class == rtc.stun.Class.Request {
+        // It sees the client behind a NAT, at another address than the client has itself.
+        let w = rtc.stun.Writer.new(rtc.stun.Class.Success, rtc.stun.BINDING, m.transaction)
+        w.address(rtc.stun.XOR_MAPPED_ADDRESS, mapped_of(client))
+        out.push(Sent { from: r.addr, to: client, packet: w.finish() })
+        return
+    }
+    if m.class == rtc.stun.Class.Indication {
+        r.indication(now, client, m, packet, mut out)
+        return
+    }
+    if m.class != rtc.stun.Class.Request { return }
+    let key = rtc.crypto.Primitives.md5(std.bytes.of_str("${r.username}:${REALM}:${r.password}"))?
+    if !(m.find(packet, rtc.stun.USERNAME) is .Some(name) && rtc.crypto.same(name, std.bytes.of_str(r.username))) || (try m.check_integrity(packet, key)) is .Err(_) {
+        r.challenge(now, client, m, 401, mut out)
+        return
+    }
+    let nonce = r.nonce(now)
+    if !(m.find(packet, rtc.stun.NONCE) is .Some(n) && rtc.crypto.same(n, std.bytes.of_str(nonce))) {
+        r.stale_answers += 1
+        r.challenge(now, client, m, 438, mut out)
+        return
+    }
+    r.request(now, client, m, packet, key, mut out)?
+}
+
+/// The address that the outside world sees for a client.
+fn mapped_of(client: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    relay_address(if client.port() == 5000 && client == relay_address("192.0.2.1:5000") { "198.51.100.1:6000" } else { "198.51.100.2:6000" })
+}
+
+priv fn FakeRelay.challenge(r: FakeRelay, now: u64, client: std.sys.SocketAddr, m: rtc.stun.Message, code: u16, mut out: Vec<Sent>) {
+    let w = rtc.stun.Writer.new(rtc.stun.Class.Failure, m.method, m.transaction)
+    w.error(code, "")
+    w.bytes(rtc.stun.REALM, std.bytes.of_str(REALM))
+    let nonce = r.nonce(now)
+    w.bytes(rtc.stun.NONCE, std.bytes.of_str(nonce))
+    out.push(Sent { from: r.addr, to: client, packet: w.finish() })
+}
+
+priv fn FakeRelay.request(mut r: FakeRelay, now: u64, client: std.sys.SocketAddr, m: rtc.stun.Message, packet: [u8], key: [u8; 16], mut out: Vec<Sent>) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let refusal: u16 = 0
+    let relayed: Option<std.sys.SocketAddr> = .None
+    let lifetime: Option<u32> = .None
+    let at = r.of_client(client)
+    if m.method == rtc.stun.ALLOCATE {
+        // A request that is repeated because its answer got lost gets the same allocation.
+        if at is .Some(i) {
+            relayed = .Some(r.allocations[i].relayed)
+        } else {
+            let addr = std.sys.SocketAddr.from_ip(r.addr.ip(), r.next_port)
+            r.next_port += 1
+            r.allocations.push(Allocation { client, relayed: addr, expires: now + 600 * RELAY_SECOND, permitted: [], channels: [] })
+            relayed = .Some(addr)
+        }
+        lifetime = .Some(600)
+    } else if at is .None {
+        refusal = 437
+    } else {
+        let .Some(i) = at else { return }
+        if m.method == rtc.stun.REFRESH {
+            let seconds = m.u32_of(packet, rtc.stun.LIFETIME) ?? 600u32
+            r.refreshes += 1
+            lifetime = .Some(seconds)
+            if seconds == 0 { let _ = try r.allocations.remove(i) } else { r.allocations[i].expires = now + seconds.to_u64() * RELAY_SECOND }
+        } else if m.method == rtc.stun.CREATE_PERMISSION {
+            if m.address(packet, rtc.stun.XOR_PEER_ADDRESS) is .Some(peer) { r.allocations[i].permit(now, peer.ip()) } else { refusal = 400 }
+        } else if m.method == rtc.stun.CHANNEL_BIND {
+            let number = m.u32_of(packet, rtc.stun.CHANNEL_NUMBER)
+            let peer = m.address(packet, rtc.stun.XOR_PEER_ADDRESS)
+            if number is .Some(n) && peer is .Some(p) && (n >> 16) >= 0x4000 && (n >> 16) <= 0x4fff {
+                let channel = FakeChannel { number: (n >> 16).to_u16(), peer: p, until: now + CHANNEL_LIFE }
+                r.allocations[i].channels.retain({ c => c.number != channel.number })
+                r.allocations[i].channels.push(channel)
+                r.allocations[i].permit(now, p.ip())
+            } else {
+                refusal = 400
+            }
+        } else {
+            refusal = 400
+        }
+    }
+    let class = if refusal == 0 { rtc.stun.Class.Success } else { rtc.stun.Class.Failure }
+    let w = rtc.stun.Writer.new(class, m.method, m.transaction)
+    if refusal != 0 { w.error(refusal, "") }
+    if relayed is .Some(a) {
+        w.address(rtc.stun.XOR_RELAYED_ADDRESS, a)
+        w.address(rtc.stun.XOR_MAPPED_ADDRESS, mapped_of(client))
+    }
+    if lifetime is .Some(seconds) { w.u32(rtc.stun.LIFETIME, seconds) }
+    w.authenticate(key)?
+    out.push(Sent { from: r.addr, to: client, packet: w.finish() })
+}
+
+priv fn Allocation.permit(mut a: Allocation, now: u64, ip: std.sys.IpAddr) {
+    a.permitted.retain({ p => p.ip != ip })
+    a.permitted.push(FakePermission { ip, until: now + PERMISSION_LIFE })
+}
+
+priv fn FakeRelay.indication(mut r: FakeRelay, now: u64, client: std.sys.SocketAddr, m: rtc.stun.Message, packet: [u8], mut out: Vec<Sent>) {
+    if m.method != rtc.stun.SEND { return }
+    let .Some(i) = r.of_client(client) else { return }
+    let .Some(peer) = m.address(packet, rtc.stun.XOR_PEER_ADDRESS) else { return }
+    let .Some(data) = m.find(packet, rtc.stun.DATA) else { return }
+    if !r.allocations[i].permits(now, peer.ip()) { return }
+    r.indications += 1
+    out.push(Sent { from: r.allocations[i].relayed, to: peer, packet: data.to_vec() })
+}
+
+priv fn FakeRelay.channel(mut r: FakeRelay, now: u64, client: std.sys.SocketAddr, packet: [u8], mut out: Vec<Sent>) {
+    let .Some(i) = r.of_client(client) else { return }
+    let number = (packet[0].to_u16() << 8) | packet[1].to_u16()
+    let size = (packet[2].to_u64() << 8) | packet[3].to_u64()
+    if 4 + size > packet.len() { return }
+    for c in r.allocations[i].channels {
+        if c.number != number || c.until <= now || !r.allocations[i].permits(now, c.peer.ip()) { continue }
+        r.channel_messages += 1
+        out.push(Sent { from: r.allocations[i].relayed, to: c.peer, packet: packet[4..4 + size].to_vec() })
+        return
+    }
+}
+
+/// Takes in a datagram that arrived at a relayed address, and passes it to the client.
+fn FakeRelay.from_peer(mut r: FakeRelay, now: u64, relayed: std.sys.SocketAddr, peer: std.sys.SocketAddr, packet: [u8], mut out: Vec<Sent>) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    for a in r.allocations {
+        if a.relayed != relayed || a.expires <= now || !a.permits(now, peer.ip()) { continue }
+        for c in a.channels {
+            if c.peer != peer || c.until <= now { continue }
+            let m: Vec<u8> = []
+            m.push_u16_be(c.number)
+            m.push_u16_be(packet.len().to_u16())
+            m.push_bytes(packet)
+            out.push(Sent { from: r.addr, to: a.client, packet: m })
+            return
+        }
+        let id = [7u8; 12]
+        let w = rtc.stun.Writer.new(rtc.stun.Class.Indication, rtc.stun.DATA_INDICATION, id)
+        w.address(rtc.stun.XOR_PEER_ADDRESS, peer)
+        w.bytes(rtc.stun.DATA, packet)
+        out.push(Sent { from: r.addr, to: a.client, packet: w.finish() })
+    }
+}

@@ -1,0 +1,177 @@
+/// Turns encoded frames into RTP payloads and back.
+///
+/// Video goes in and comes out as an Annex B byte stream, with a start code before each NAL unit.
+namespace rtc.rtp
+
+@derive(Copy, Eq, Show)
+pub enum Codec { H264, H265, Opus }
+
+/// The largest frame that is put together. Even at 1 Gbit/s, one frame is far smaller.
+pub const MAX_FRAME: u64 = 16_777_216
+
+/// Payloads shorter than this leave no room for the fragment headers and some content.
+pub const MIN_PAYLOAD: u64 = 64
+priv const MAX_PAYLOAD: u64 = 60_000
+
+/// Splits one frame into payloads of at most `max` bytes. The last one gets the RTP marker. A limit
+/// outside 64 to 60000 is moved to the nearest of the two. An Opus frame is never split.
+pub fn packetize(codec: Codec, frame: [u8], max: u64) -> Vec<Vec<u8>> {
+    let limit = std.num.clamp(max, MIN_PAYLOAD, MAX_PAYLOAD)
+    match codec {
+        .H264 => packetize_h264(frame, limit)
+        .H265 => packetize_h265(frame, limit)
+        .Opus => if frame.len() == 0 { [] } else { [frame.to_vec()] }
+    }
+}
+
+/// Whether a payload begins with what an encoder puts in front of a keyframe: a parameter set or an
+/// access unit delimiter. After a loss this shows that no earlier part of the frame is missing.
+pub fn starts_keyframe(codec: Codec, payload: [u8]) -> bool {
+    match codec {
+        .H264 => {
+            if payload.len() == 0 { return false }
+            let kind = payload[0] & 0x1f
+            let first = if kind == STAP_A && payload.len() > 3 { payload[3] & 0x1f } else { kind }
+            first == 7 || first == 9
+        }
+        .H265 => {
+            if payload.len() < 2 { return false }
+            let kind = (payload[0] >> 1) & 0x3f
+            let first = if kind == AP && payload.len() > 4 { (payload[4] >> 1) & 0x3f } else { kind }
+            first == 32 || first == 35
+        }
+        .Opus => true
+    }
+}
+
+/// A whole frame.
+@derive(Eq, Show)
+pub struct Assembled {
+    pub data: Vec<u8>
+    /// Decoding can start here, given the parameter sets.
+    pub keyframe: bool
+    /// The frame brings all parameter sets that the codec has.
+    pub has_parameters: bool
+}
+
+/// Puts the payloads of one frame together. Give it all payloads in order, then call `finish`.
+pub struct Assembler {
+    codec: Codec
+    data: Vec<u8>
+    /// The type of the NAL unit whose fragments are coming in.
+    open: Option<u8>
+    keyframe: bool
+    /// One bit for each kind of parameter set that was seen.
+    parameters: u8
+}
+
+pub fn Assembler.new(codec: Codec) -> Assembler {
+    Assembler { codec, data: [], open: .None, keyframe: false, parameters: 0 }
+}
+
+/// Adds the next payload. After a failure the frame is of no use.
+pub fn Assembler.push(mut a: Assembler, payload: [u8]) fails { Error } {
+    // A start code, and at most twice the bytes.
+    if a.data.len() + 4 + payload.len() * 2 > MAX_FRAME { fail Error.Malformed }
+    match a.codec {
+        .H264 => push_h264(mut a, payload)?
+        .H265 => push_h265(mut a, payload)?
+        .Opus => {
+            if payload.len() == 0 || a.data.len() > 0 { fail Error.Malformed }
+            a.data.push_bytes(payload)
+            a.keyframe = true
+        }
+    }
+}
+
+/// The frame, when its last NAL unit is complete.
+pub fn Assembler.finish(move a: Assembler) -> Assembled fails { Error } {
+    if a.open is .Some(_) || a.data.is_empty() { fail Error.Malformed }
+    let all: u8 = match a.codec {
+        .H264 => 3
+        .H265 => 7
+        .Opus => 0
+    }
+    Assembled { keyframe: a.keyframe, has_parameters: a.parameters & all == all, data: a.data }
+}
+
+/// Notes what a NAL unit of this type means for the frame.
+priv fn note(mut a: Assembler, kind: u8) {
+    match a.codec {
+        .H264 => match kind {
+            5 => { a.keyframe = true }
+            7 => { a.parameters |= 1 }
+            8 => { a.parameters |= 2 }
+            _ => {}
+        }
+        // Types 16 to 23 are the random access pictures (H.265 table 7-1).
+        .H265 => match kind {
+            x if x >= 16 && x <= 23 => { a.keyframe = true }
+            33 => { a.parameters |= 1 }
+            34 => { a.parameters |= 2 }
+            32 => { a.parameters |= 4 }
+            _ => {}
+        }
+        .Opus => {}
+    }
+}
+
+priv fn start_code(mut a: Assembler) { a.data.push_u32_be(1) }
+
+/// The NAL units of an Annex B byte stream, without start codes and trailing zeros.
+pub fn nal_units(stream: [u8]) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let start: Option<u64> = .None
+    let i = 0u64
+    let n = stream.len()
+    while i + 2 < n {
+        // A start code is 0, 0, 1. A third byte above 1 rules out the next three places.
+        let third = stream[i + 2]
+        if third > 1 {
+            i += 3
+        } else if third == 1 && stream[i] == 0 && stream[i + 1] == 0 {
+            if start is .Some(s) { add_unit(mut out, stream, s, i) }
+            i += 3
+            start = .Some(i)
+        } else {
+            i += 1
+        }
+    }
+    if start is .Some(s) { add_unit(mut out, stream, s, n) }
+    out
+}
+
+priv fn add_unit(mut out: Vec<Span>, stream: [u8], start: u64, stop: u64) {
+    let end = stop
+    while end > start && stream[end - 1] == 0 { end -= 1 }
+    if end > start { out.push(Span { start, end }) }
+}
+
+/// Which of the units go together in one payload, and which have to be split.
+priv enum Step {
+    /// The units `from..to`, each of which fits.
+    Together { from: u64, to: u64 }
+    Split(u64)
+}
+
+/// Groups small neighbours as long as `head`, and 2 bytes of length and the content for each, fit.
+priv fn plan(units: Vec<Span>, limit: u64, head: u64) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let i = 0u64
+    while i < units.len() {
+        if units[i].len() > limit {
+            out.push(.Split(i))
+            i += 1
+            continue
+        }
+        let from = i
+        let size = head + 2 + units[i].len()
+        i += 1
+        while i < units.len() && size + 2 + units[i].len() <= limit {
+            size += 2 + units[i].len()
+            i += 1
+        }
+        out.push(.Together { from, to: i })
+    }
+    out
+}

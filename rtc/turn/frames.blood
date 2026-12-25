@@ -1,0 +1,39 @@
+/// Finds the messages of a TURN server in a byte stream (RFC 8656 section 12.5). STUN messages carry
+/// their length, and so does channel data, which is padded to a multiple of 4 bytes.
+namespace rtc.turn
+
+/// The stream holds something that is no message. Nothing after it can be found.
+@derive(Copy, Eq, Show)
+pub enum FrameError { Malformed }
+
+pub struct Frames { buffer: Vec<u8>, at: u64 }
+
+pub fn Frames.new() -> Frames { Frames { buffer: [], at: 0 } }
+
+/// Adds bytes of the stream. Call `next` until it gives `.None` before adding more, so that no more
+/// than one message and one read wait here.
+pub fn Frames.push(mut f: Frames, bytes: [u8]) {
+    if f.at > 0 {
+        f.buffer = f.buffer[f.at..f.buffer.len()].to_vec()
+        f.at = 0
+    }
+    f.buffer.push_bytes(bytes)
+}
+
+/// The next whole message, or `.None` until more has come.
+pub fn Frames.next(mut f: Frames) -> Option<Vec<u8>> fails { FrameError } {
+    let left = f.buffer.len() - f.at
+    if left < 4 { return .None }
+    let first = f.buffer[f.at]
+    let size = (f.buffer[f.at + 2].to_u64() << 8) | f.buffer[f.at + 3].to_u64()
+    let (message, whole) = if first >= 0x40 && first <= 0x4f {
+        (4 + size, 4 + (size + 3) / 4 * 4)
+    } else {
+        if first > 3 || size % 4 != 0 { fail FrameError.Malformed }
+        (20 + size, 20 + size)
+    }
+    if left < whole { return .None }
+    let out = f.buffer[f.at..f.at + message].to_vec()
+    f.at += whole
+    .Some(out)
+}

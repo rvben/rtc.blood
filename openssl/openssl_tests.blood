@@ -1,0 +1,163 @@
+namespace rtc.openssl
+
+priv fn hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let bytes = std.bytes.of_str(s)
+    let high: Option<u8> = .None
+    for b in bytes {
+        let digit: Option<u8> = if b >= '0' && b <= '9' { .Some(b - '0') }
+            else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
+            else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
+            else { .None }
+        let .Some(d) = digit else { continue }
+        if high is .Some(h) {
+            out.push(h * 16 + d)
+            high = .None
+        } else {
+            high = .Some(d)
+        }
+    }
+    assert high is .None
+    out
+}
+
+test "SHA-256 of abc matches FIPS 180-4" {
+    provide { Native, OpenSsl } {
+        assert rtc.crypto.Primitives.sha256(b"abc")?.to_vec() == hex("ba7816bf 8f01cfea 414140de 5dae2223 b00361a3 96177a9c b410ff61 f20015ad")
+    }
+}
+
+test "MD5 matches the vectors of RFC 1321" {
+    provide { Native, OpenSsl } {
+        assert rtc.crypto.Primitives.md5(b"")?.to_vec() == hex("d41d8cd98f00b204e9800998ecf8427e")
+        assert rtc.crypto.Primitives.md5(b"message digest")?.to_vec() == hex("f96b697d7cb7938d525a2f31aaf161d0")
+    }
+}
+
+test "HMAC matches RFC 4231 and RFC 2202" {
+    provide { Native, OpenSsl } {
+        let key = hex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")
+        assert rtc.crypto.Primitives.hmac_sha256(key, b"Hi There")?.to_vec() == hex("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+        assert rtc.crypto.Primitives.hmac_sha1(key, b"Hi There")?.to_vec() == hex("b617318655057264e28bc0b6fb378c8ef146be00")
+        let mac = rtc.crypto.Primitives.mac_key(key)?
+        defer rtc.crypto.Primitives.release(mac)
+        // The same key twice: a context that is not reset would give a second, different value.
+        assert rtc.crypto.Primitives.mac_sha1(mac, b"Hi ", b"There")?.to_vec() == hex("b617318655057264e28bc0b6fb378c8ef146be00")
+        assert rtc.crypto.Primitives.mac_sha1(mac, b"Hi There", b"")?.to_vec() == hex("b617318655057264e28bc0b6fb378c8ef146be00")
+    }
+}
+
+/// AES-GCM test case 4 of the GCM specification by McGrew and Viega.
+test "AES-128-GCM matches the published vector and refuses changes" {
+    provide { Native, OpenSsl } {
+        let key = rtc.crypto.Primitives.gcm_key(hex("feffe9928665731c6d6a8f9467308308"))?
+        defer rtc.crypto.Primitives.release(key)
+        let nonce = hex("cafebabefacedbaddecaf888")
+        let aad = hex("feedfacedeadbeeffeedfacedeadbeefabaddad2")
+        let plain = hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")
+        let want = hex("42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091 5bc94fbc3221a5db94fae95ae7121a47")
+        let body = plain.clone()
+        body.push_bytes([0u8; 16])
+        rtc.crypto.Primitives.gcm_seal(key, nonce, aad, mut body)?
+        assert body == want
+
+        let packet = aad.clone()
+        packet.append_copy(plain)
+        packet.push_bytes([0u8; 16])
+        rtc.crypto.Primitives.gcm_seal_packet(key, nonce, mut packet, aad.len())?
+        assert packet[aad.len()..].to_vec() == want
+        rtc.crypto.Primitives.gcm_open_packet(key, nonce, mut packet, aad.len())?
+        assert packet[aad.len()..aad.len() + plain.len()].to_vec() == plain
+
+        for at in 0..want.len() {
+            let bad = want.clone()
+            bad[at] = bad[at] ^ 1
+            assert (try rtc.crypto.Primitives.gcm_open(key, nonce, aad, mut bad)) is .Err(.Rejected)
+        }
+        assert (try rtc.crypto.Primitives.gcm_open(key, nonce, aad, mut body)) is .Ok(_)
+    }
+}
+
+/// NIST SP 800-38A, F.5.1.
+test "AES-128-CTR matches the published vector" {
+    provide { Native, OpenSsl } {
+        let key = rtc.crypto.Primitives.ctr_key(hex("2b7e151628aed2a6abf7158809cf4f3c"))?
+        defer rtc.crypto.Primitives.release(key)
+        let data = hex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51")
+        rtc.crypto.Primitives.ctr_xor(key, hex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"), mut data)?
+        assert data == hex("874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff")
+    }
+}
+
+/// RFC 5903, section 8.1.
+test "P-256 key agreement matches RFC 5903" {
+    provide { Native, OpenSsl } {
+        let i = rtc.crypto.Primitives.p256_import(hex("C88F01F510D9AC3F70A292DAA2316DE544E9AAB8AFE84049C62A9C57862D1433"))?
+        defer rtc.crypto.Primitives.release(i)
+        let r = rtc.crypto.Primitives.p256_import(hex("C6EF9C5D78AE012A011164ACB397CE2088685D8F06BF9BE0B283AB46476BEE53"))?
+        defer rtc.crypto.Primitives.release(r)
+        let want = hex("D6840F6B42F6EDAFD13116E0E12565202FEF8E9ECE7DCE03812464D04B9442DE")
+        let i_public = rtc.crypto.Primitives.p256_public(i)?
+        let r_public = rtc.crypto.Primitives.p256_public(r)?
+        assert i_public[1..33].to_vec() == hex("DAD0B65394221CF9B051E1FECA5787D098DFE637FC90B9EF945D0C3772581180")
+        assert rtc.crypto.Primitives.p256_agree(i, r_public)?.to_vec() == want
+        assert rtc.crypto.Primitives.p256_agree(r, i_public)?.to_vec() == want
+    }
+}
+
+test "P-256 refuses points off the curve, bad lengths and bad scalars" {
+    provide { Native, OpenSsl } {
+        let key = rtc.crypto.Primitives.p256_generate()?
+        defer rtc.crypto.Primitives.release(key)
+        let point = rtc.crypto.Primitives.p256_public(key)?.to_vec()
+        assert (try rtc.crypto.Primitives.p256_agree(key, point)) is .Ok(_)
+        let off = point.clone()
+        off[64] = off[64] ^ 1
+        assert (try rtc.crypto.Primitives.p256_agree(key, off)) is .Err(.Rejected)
+        assert (try rtc.crypto.Primitives.p256_agree(key, point[0..64])) is .Err(.Rejected)
+        assert (try rtc.crypto.Primitives.p256_agree(key, b"")) is .Err(.Rejected)
+        let zero: Vec<u8> = [0u8 for _ in 0..32u64]
+        assert (try rtc.crypto.Primitives.p256_import(zero)) is .Err(.BadInput)
+        let ones: Vec<u8> = [255u8 for _ in 0..32u64]
+        assert (try rtc.crypto.Primitives.p256_import(ones)) is .Err(.BadInput)
+    }
+}
+
+test "ECDSA accepts its own signature and refuses any change" {
+    provide { Native, OpenSsl } {
+        let key = rtc.crypto.Primitives.p256_generate()?
+        defer rtc.crypto.Primitives.release(key)
+        let point = rtc.crypto.Primitives.p256_public(key)?
+        let sig = rtc.crypto.Primitives.p256_sign(key, b"message")?
+        rtc.crypto.Primitives.p256_verify(point, b"message", sig)?
+        assert (try rtc.crypto.Primitives.p256_verify(point, b"massage", sig)) is .Err(.Rejected)
+        assert (try rtc.crypto.Primitives.p256_verify(point, b"message", b"")) is .Err(.Rejected)
+        let bad = sig.clone()
+        let last = bad.len() - 1
+        bad[last] = bad[last] ^ 1
+        assert (try rtc.crypto.Primitives.p256_verify(point, b"message", bad)) is .Err(.Rejected)
+        let other = rtc.crypto.Primitives.p256_generate()?
+        defer rtc.crypto.Primitives.release(other)
+        assert (try rtc.crypto.Primitives.p256_verify(rtc.crypto.Primitives.p256_public(other)?, b"message", sig)) is .Err(.Rejected)
+    }
+}
+
+test "a released key is refused, also when its slot is used again" {
+    provide { Native, OpenSsl } {
+        let secret = hex("feffe9928665731c6d6a8f9467308308")
+        let old = rtc.crypto.Primitives.ctr_key(secret)?
+        let iv = hex("00000000000000000000000000000000")
+        let data: Vec<u8> = [1, 2, 3]
+        rtc.crypto.Primitives.ctr_xor(old, iv, mut data)?
+        rtc.crypto.Primitives.release(old)
+        assert (try rtc.crypto.Primitives.ctr_xor(old, iv, mut data)) is .Err(.BadInput)
+        let new = rtc.crypto.Primitives.ctr_key(secret)?
+        assert (try rtc.crypto.Primitives.ctr_xor(old, iv, mut data)) is .Err(.BadInput)
+        // Releasing the old handle again must not touch the new key.
+        rtc.crypto.Primitives.release(old)
+        rtc.crypto.Primitives.ctr_xor(new, iv, mut data)?
+        // A key of one kind is not usable as another kind.
+        assert (try rtc.crypto.Primitives.mac_sha1(new, b"", b"")) is .Err(.BadInput)
+        rtc.crypto.Primitives.release(new)
+    }
+}

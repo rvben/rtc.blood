@@ -1,0 +1,42 @@
+namespace rtc.stun
+
+priv fn packet(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in hex.split(" ") { assert (try out.push_hex_decoded(part)) is .Ok(_) }
+    out
+}
+
+/// The request of RFC 5769 section 2.1.
+priv fn request() -> Vec<u8> {
+    packet("00010058 2112a442 b7e7a701 bc34d686 fa87dfae 80220010 5354554e 20746573 7420636c 69656e74 00240004 6e0001ff 80290008 932ff9b1 51263b36 00060009 6576746a 3a683676 59202020 00080014 9aeaa70c bfd8cb56 781ef2b5 b2d3f249 c1b571a2 80280004 e57a3bcf")
+}
+
+test "STUN: refuses types that another protocol owns on a shared port" {
+    let p = request()
+    assert (try decode(p)) is .Ok(_)
+    p[0] = 3
+    assert looks_like(p) && (try decode(p)) is .Ok(_)
+    p[0] = 4
+    assert !looks_like(p) && (try decode(p)) is .Err(.Malformed)
+}
+
+test "arbitrary bytes never trap" (seed: u64, mut t: std.Tape) {
+    // Half of the cases start from a valid message, so that the attribute loop is reached.
+    let p = if t.bool() { t.bytes(200) } else { request() }
+    if p.len() > 0 {
+        for _ in 0..t.pick(6) { p[t.pick(p.len())] = t.pick(256).to_u8() }
+    }
+    let decoded = try decode(p)
+    // Everything that decodes must also reach the decoder when the socket is shared.
+    assert looks_like(p) || !(decoded is .Ok(_))
+    if decoded is .Ok(m) {
+        let _ = m.unknown()
+        let _ = m.error_code(p)
+        for a in m.attributes {
+            let _ = m.address(p, a.kind)
+            let _ = m.u32_of(p, a.kind)
+            let _ = m.u64_of(p, a.kind)
+        }
+        let _ = try m.check_fingerprint(p)
+    }
+}

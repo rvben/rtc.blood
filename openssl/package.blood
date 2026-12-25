@@ -1,0 +1,23 @@
+/// `rtc.openssl`: `rtc.crypto.Primitives` on libcrypto of an installed OpenSSL, for macOS and Linux.
+///
+/// On macOS it uses the OpenSSL that Homebrew links into its prefix, for Apple silicon. Blood accepts
+/// only the common system directories for headers and libraries outside a package.
+Package {
+    name: "rtc.openssl"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "rtc" }]
+    ffi: Ffi {
+        symbols: ["blood_rtc_*"]
+        common: Link {
+            c_sources: ["shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["crypto"]
+        }
+        macos: Link {
+            c_flags: ["-I/opt/homebrew/include"]
+            ld_flags: ["-L/opt/homebrew/lib"]
+        }
+    }
+}

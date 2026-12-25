@@ -1,0 +1,49 @@
+namespace rtc.turn
+
+priv fn stream() -> Vec<u8> {
+    // A STUN message without attributes, then channel data of five bytes with its padding, then another.
+    let out: Vec<u8> = rtc.stun.Writer.new(rtc.stun.Class.Indication, rtc.stun.BINDING, [3u8; 12]).finish()
+    out.push_bytes([0x40, 0, 0, 5, 1, 2, 3, 4, 5, 0, 0, 0])
+    out.push_bytes([0x40, 1, 0, 0])
+    out
+}
+
+test "TURN frames: a stream cut anywhere gives the same messages" {
+    let bytes = stream()
+    for cut in 0..bytes.len() {
+        let f = Frames.new()
+        let lengths: Vec<u64> = []
+        for part in [bytes[0..cut], bytes[cut..bytes.len()]] {
+            f.push(part)
+            while f.next()? is .Some(m) { lengths.push(m.len()) }
+        }
+        assert lengths.len() == 3 && lengths[0] == 28 && lengths[1] == 9 && lengths[2] == 4
+    }
+}
+
+test "TURN frames: what is no message ends the stream" {
+    for bad in [[0x80u8, 0, 0, 0], [0x50u8, 0, 0, 0], [0x00u8, 0, 0, 3]] {
+        let f = Frames.new()
+        f.push(bad)
+        assert (try f.next()) is .Err(.Malformed)
+    }
+}
+
+test "TURN frames: arbitrary bytes never trap" (seed: u64, mut t: std.Tape) {
+    let f = Frames.new()
+    let pushed = 0u64
+    let found = 0u64
+    for _i in 0..6 {
+        let bytes: Vec<u8> = []
+        for _k in 0..t.pick(60) { bytes.push_byte(t.pick(80).to_u8()) }
+        pushed += bytes.len()
+        f.push(bytes)
+        loop {
+            let .Ok(next) = try f.next() else { return }
+            if next is .None { break }
+            found += 1
+        }
+    }
+    // Each message takes at least its header.
+    assert found * 4 <= pushed
+}

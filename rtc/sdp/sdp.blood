@@ -1,0 +1,354 @@
+/// Session descriptions (RFC 8866) as far as a connection with a browser needs them. We always make
+/// the offer; the browser answers. All media share one transport (BUNDLE, RFC 9143). Two of our own
+/// programs do not need this: they exchange the same facts in their own messages.
+namespace rtc.sdp
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Audio, Video, Data }
+
+@derive(Copy, Eq, Show)
+pub enum Direction { SendReceive, SendOnly, ReceiveOnly, Inactive }
+
+/// Which side opens the DTLS connection (RFC 8842 section 5).
+@derive(Copy, Eq, Show)
+pub enum Setup { Either, Active, Passive }
+
+@derive(Eq, Show)
+pub struct Codec {
+    /// The RTP payload type.
+    pub payload: u8
+    /// The name in `rtpmap`, such as `H264` or `rtx`. Upper and lower case mean the same.
+    pub name: str
+    pub clock: u32
+    /// Audio channels. 1 when the description names none.
+    pub channels: u8
+    /// The format parameters, such as `apt=96`. Empty without any.
+    pub parameters: str
+    /// Kinds of feedback, such as `nack pli`.
+    pub feedback: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct Extension { pub id: u8, pub uri: str }
+
+/// One media section, or the section for data channels.
+@derive(Eq, Show)
+pub struct Section {
+    pub kind: Kind
+    pub mid: str
+    /// The other side does not want this section.
+    pub rejected: bool
+    pub direction: Direction
+    pub codecs: Vec<Codec>
+    pub extensions: Vec<Extension>
+    /// The stream that the sender will use, and the one for its retransmissions.
+    pub ssrc: Option<u32>
+    pub rtx_ssrc: Option<u32>
+    /// The canonical name of the sender (RFC 3550 section 6.5.1), the same as in its reports. Empty
+    /// when the description names none.
+    pub cname: str
+    /// The SCTP port and the largest message that the sender takes, for data.
+    pub sctp_port: u16
+    pub max_message: u64
+}
+
+pub struct Description {
+    pub credentials: rtc.ice.Credentials
+    pub fingerprint: [u8; 32]
+    pub setup: Setup
+    pub sections: Vec<Section>
+    pub candidates: Vec<rtc.ice.Candidate>
+}
+
+/// The port that all WebRTC implementations use for SCTP (RFC 8841 section 5).
+pub const SCTP_PORT: u16 = 5000
+/// The limit that holds when a description names none (RFC 8841 section 6.1).
+priv const DEFAULT_MAX_MESSAGE: u64 = 65_536
+
+priv const ANY_SIZE: u64 = 0xffff_ffff_ffff
+
+priv const MAX_TEXT: u64 = 65_536
+priv const MAX_SECTIONS: u64 = 16
+priv const MAX_CODECS: u64 = 64
+priv const MAX_CANDIDATES: u64 = 50
+
+/// A section without content.
+pub fn Section.new(kind: Kind, mid: str, direction: Direction) -> Section {
+    Section {
+        kind, mid: mid.clone(), rejected: false, direction, codecs: [], extensions: [], ssrc: .None, rtx_ssrc: .None, cname: ""
+        sctp_port: SCTP_PORT, max_message: DEFAULT_MAX_MESSAGE
+    }
+}
+
+pub fn Section.codec(s: Section, payload: u8) -> Option<Codec> {
+    for c in s.codecs { if c.payload == payload { return .Some(c.clone()) } }
+    .None
+}
+
+/// The number that stands for a header extension in packets of this section.
+pub fn Section.extension(s: Section, uri: str) -> Option<u8> {
+    for e in s.extensions { if e.uri == uri { return .Some(e.id) } }
+    .None
+}
+
+/// Whether the codec has this name, in any mix of upper and lower case.
+pub fn Codec.is(c: Codec, name: str) -> bool { equal(c.name, name) }
+
+/// The value of a format parameter: `H264` has `packetization-mode=1` for example.
+pub fn Codec.parameter(c: Codec, key: str) -> Option<str> {
+    for part in c.parameters.split(";") {
+        let p = part.trim()
+        if p.len() > key.len() && p.starts_with(key) && std.bytes.of_str(p)[key.len()] == '=' {
+            return .Some(p[key.len() + 1..p.len()].clone())
+        }
+    }
+    .None
+}
+
+priv fn equal(a: str, b: str) -> bool {
+    a.len() == b.len() && std.bytes.eq_ignore_ascii_case(std.bytes.of_str(a), 0, a.len(), b)
+}
+
+/// The text of a description. `session` is the same for all descriptions of one connection, and
+/// `version` counts them.
+pub fn Description.text(d: Description, session: u64, version: u64) -> str {
+    let mids = ""
+    for s in d.sections { if !s.rejected { mids = "${mids} ${s.mid}" } }
+    let out = "v=0\r\no=- ${session} ${version} IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=ice-options:trickle ice2\r\na=ice-pacing:${d.credentials.pacing}\r\na=group:BUNDLE${mids}\r\n"
+    let setup = match d.setup { .Either => "actpass", .Active => "active", .Passive => "passive" }
+    let transport = "c=IN IP4 0.0.0.0\r\na=ice-ufrag:${d.credentials.ufrag}\r\na=ice-pwd:${d.credentials.pwd}\r\na=fingerprint:${rtc.dtls.fingerprint_text(d.fingerprint)}\r\na=setup:${setup}\r\n"
+    let first = true
+    for s in d.sections {
+        // Port 9 stands for "candidates follow" (RFC 8840 section 4.1.1).
+        let port = if s.rejected { 0u16 } else { 9u16 }
+        if s.kind == Kind.Data {
+            out = "${out}m=application ${port} UDP/DTLS/SCTP webrtc-datachannel\r\n${transport}a=mid:${s.mid}\r\na=sctp-port:${s.sctp_port}\r\na=max-message-size:${s.max_message}\r\n"
+        } else {
+            let payloads = ""
+            for c in s.codecs { payloads = "${payloads} ${c.payload}" }
+            out = "${out}m=${if s.kind == Kind.Audio { "audio" } else { "video" }} ${port} UDP/TLS/RTP/SAVPF${payloads}\r\n${transport}a=mid:${s.mid}\r\n"
+            out = "${out}a=${direction_text(s.direction)}\r\na=rtcp-mux\r\na=rtcp-mux-only\r\na=rtcp-rsize\r\n${media_text(s)}"
+        }
+        if first {
+            for c in d.candidates { out = "${out}a=${c.text()}\r\n" }
+            first = false
+        }
+    }
+    out
+}
+
+priv fn direction_text(d: Direction) -> str {
+    match d { .SendReceive => "sendrecv", .SendOnly => "sendonly", .ReceiveOnly => "recvonly", .Inactive => "inactive" }
+}
+
+priv fn media_text(s: Section) -> str {
+    let out = ""
+    for e in s.extensions { out = "${out}a=extmap:${e.id} ${e.uri}\r\n" }
+    for c in s.codecs {
+        let channels = if c.channels > 1 { "/${c.channels}" } else { "" }
+        // A fixed payload type may come without a name (RFC 3551 section 6).
+        if c.name == "" { continue }
+        out = "${out}a=rtpmap:${c.payload} ${c.name}/${c.clock}${channels}\r\n"
+        if c.parameters != "" { out = "${out}a=fmtp:${c.payload} ${c.parameters}\r\n" }
+        for f in c.feedback { out = "${out}a=rtcp-fb:${c.payload} ${f}\r\n" }
+    }
+    if s.ssrc is .Some(ssrc) {
+        out = "${out}a=msid:screen ${s.mid}\r\n"
+        if s.rtx_ssrc is .Some(rtx) { out = "${out}a=ssrc-group:FID ${ssrc} ${rtx}\r\n" }
+        out = "${out}a=ssrc:${ssrc} cname:${s.cname}\r\n"
+        if s.rtx_ssrc is .Some(rtx) { out = "${out}a=ssrc:${rtx} cname:${s.cname}\r\n" }
+    }
+    out
+}
+
+/// What the transport lines say, for the session or for one section.
+priv struct Transport { ufrag: Option<str>, pwd: Option<str>, fingerprint: Option<[u8; 32]>, setup: Option<Setup> }
+
+/// Reads a description. `.None` when it is not valid, or when its media do not share one transport.
+/// Lines that mean nothing to us are skipped, as RFC 8866 section 5 asks.
+pub fn parse(text: str) -> Option<Description> {
+    if text.len() > MAX_TEXT || !text.starts_with("v=0") { return .None }
+    let session = Transport { ufrag: .None, pwd: .None, fingerprint: .None, setup: .None }
+    let pacing = rtc.ice.DEFAULT_PACING
+    let bundle: Vec<str> = []
+    let sections: Vec<Section> = []
+    // Of the section that carries the transport for all: the first in the bundle.
+    let transports: Vec<Transport> = []
+    let candidates: Vec<rtc.ice.Candidate> = []
+    for raw in text.split("\n") {
+        let line = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        if line.starts_with("m=") {
+            if sections.len() >= MAX_SECTIONS { return .None }
+            sections.push(parse_section(line[2..line.len()].clone())?)
+            transports.push(Transport { ufrag: .None, pwd: .None, fingerprint: .None, setup: .None })
+            continue
+        }
+        if !line.starts_with("a=") { continue }
+        let body = line[2..line.len()].clone()
+        let (name, value) = halves(body, ":")
+        if name == "candidate" {
+            if candidates.len() < MAX_CANDIDATES && rtc.ice.Candidate.parse(body) is .Some(c) { candidates.push(c) }
+            continue
+        }
+        if sections.is_empty() {
+            if name == "group" && value.starts_with("BUNDLE ") && bundle.is_empty() {
+                let (_semantics, mids) = halves(value, " ")
+                let words = mids.split(" ")
+                for i in 0..words.len() { if words[i] != "" { bundle.push(words[i].clone()) } }
+            } else if name == "ice-pacing" {
+                pacing = number(value, 0xffff)?.to_u16()
+            } else if !session.read(name, value) {
+                return .None
+            }
+            continue
+        }
+        let last = sections.len() - 1
+        if !transports[last].read(name, value) { return .None }
+        if !sections[last].read(name, value) { return .None }
+    }
+    if bundle.is_empty() { return .None }
+    let leader: Option<u64> = .None
+    for i in 0..sections.len() {
+        for j in 0..i { if sections[i].mid == sections[j].mid { return .None } }
+        if sections[i].mid == bundle[0] { leader = .Some(i) }
+        if !sections[i].rejected && !bundle.contains(sections[i].mid) { return .None }
+    }
+    let t = transports[leader?].or(session)
+    let credentials = rtc.ice.Credentials { ufrag: t.ufrag?, pwd: t.pwd?, pacing }
+    if !credentials.is_valid() { return .None }
+    .Some(Description { credentials, fingerprint: t.fingerprint?, setup: t.setup ?? Setup.Either, sections, candidates })
+}
+
+/// Splits at the first `mark`. The second half is empty when there is none.
+priv fn halves(text: str, mark: str) -> (str, str) {
+    if (try text.find(mark)) is .Ok(at) { return (text[0..at].clone(), text[at + mark.len()..text.len()].clone()) }
+    (text.clone(), "")
+}
+
+priv fn Transport.or(t: Transport, other: Transport) -> Transport {
+    Transport {
+        ufrag: if t.ufrag is .Some(_) { t.ufrag.clone() } else { other.ufrag.clone() }
+        pwd: if t.pwd is .Some(_) { t.pwd.clone() } else { other.pwd.clone() }
+        fingerprint: if t.fingerprint is .Some(_) { t.fingerprint } else { other.fingerprint }
+        setup: if t.setup is .Some(_) { t.setup } else { other.setup }
+    }
+}
+
+/// Takes one attribute if it is about the transport. Returns whether its value is acceptable.
+priv fn Transport.read(mut t: Transport, name: str, value: str) -> bool {
+    if name == "ice-ufrag" {
+        t.ufrag = .Some(value.clone())
+    } else if name == "ice-pwd" {
+        t.pwd = .Some(value.clone())
+    } else if name == "fingerprint" {
+        // A side may give several, with other hash functions (RFC 8122 section 5).
+        if rtc.dtls.parse_fingerprint(value) is .Some(f) { t.fingerprint = .Some(f) }
+    } else if name == "setup" {
+        t.setup = .Some(match value { "actpass" => Setup.Either, "active" => Setup.Active, "passive" => Setup.Passive, _ => return false })
+    }
+    true
+}
+
+priv fn number(text: str, max: u64) -> Option<u64> {
+    let n = std.text.parse_u64(text) ?? return .None
+    if n > max { return .None }
+    .Some(n)
+}
+
+priv fn parse_section(value: str) -> Option<Section> {
+    let words = value.split(" ")
+    if words.len() < 4 { return .None }
+    let port = number(words[1], 0xffff)?
+    let kind = match words[0] { "audio" => Kind.Audio, "video" => Kind.Video, "application" => Kind.Data, _ => return .None }
+    let s = Section.new(kind, "", Direction.SendReceive)
+    s.rejected = port == 0
+    if kind == Kind.Data {
+        if words[2] != "UDP/DTLS/SCTP" || words[3] != "webrtc-datachannel" { return .None }
+        return .Some(s)
+    }
+    if words[2] != "UDP/TLS/RTP/SAVPF" || words.len() > 3 + MAX_CODECS { return .None }
+    for i in 3..words.len() {
+        let payload = number(words[i], 127)?.to_u8()
+        if s.codec(payload) is .Some(_) { return .None }
+        s.codecs.push(Codec { payload, name: "", clock: 0, channels: 1, parameters: "", feedback: [] })
+    }
+    .Some(s)
+}
+
+/// Takes one attribute if it is about this section. Returns whether its value is acceptable.
+priv fn Section.read(mut s: Section, name: str, value: str) -> bool {
+    match name {
+        "sendrecv" => s.direction = Direction.SendReceive
+        "sendonly" => s.direction = Direction.SendOnly
+        "recvonly" => s.direction = Direction.ReceiveOnly
+        "inactive" => s.direction = Direction.Inactive
+        "mid" => {
+            if value == "" || value.len() > 32 { return false }
+            s.mid = value.clone()
+        }
+        // An offer keeps port 0 for sections that only work inside the bundle.
+        "bundle-only" => s.rejected = false
+        "sctp-port" => {
+            let n = number(value, 0xffff) ?? return false
+            if n == 0 { return false }
+            s.sctp_port = n.to_u16()
+        }
+        "max-message-size" => {
+            // 0 means that any size will do (RFC 8841 section 6.1).
+            let n = number(value, ANY_SIZE) ?? return false
+            s.max_message = if n == 0 { ANY_SIZE } else { n }
+        }
+        "extmap" => {
+            let (id, uri) = halves(value, " ")
+            let (id_only, _direction) = halves(id, "/")
+            let n = number(id_only, 255) ?? return false
+            if n == 0 || s.extensions.len() >= MAX_CODECS { return false }
+            // Parameters may follow the name.
+            let (plain, _parameters) = halves(uri, " ")
+            s.extensions.push(Extension { id: n.to_u8(), uri: plain })
+        }
+        "rtpmap" => return s.read_codec(value)
+        "fmtp" => {
+            let (payload, parameters) = halves(value, " ")
+            for c in mut s.codecs { if "${c.payload}" == payload { c.parameters = parameters.clone() } }
+        }
+        "rtcp-fb" => {
+            let (payload, kind) = halves(value, " ")
+            for c in mut s.codecs {
+                if (payload == "*" || "${c.payload}" == payload) && c.feedback.len() < 16 { c.feedback.push(kind.clone()) }
+            }
+        }
+        "ssrc-group" => {
+            let words = value.split(" ")
+            if words.len() == 3 && words[0] == "FID" {
+                s.ssrc = .Some((number(words[1], 0xffff_ffff) ?? return false).to_u32())
+                s.rtx_ssrc = .Some((number(words[2], 0xffff_ffff) ?? return false).to_u32())
+            }
+        }
+        "ssrc" => {
+            let (id, attribute) = halves(value, " ")
+            let n = number(id, 0xffff_ffff) ?? return false
+            if attribute.starts_with("cname:") && s.cname == "" { s.cname = attribute[6..attribute.len()].clone() }
+            if s.ssrc is .None { s.ssrc = .Some(n.to_u32()) }
+        }
+        _ => {}
+    }
+    true
+}
+
+priv fn Section.read_codec(mut s: Section, value: str) -> bool {
+    let (payload, encoding) = halves(value, " ")
+    let words = encoding.split("/")
+    if words.len() < 2 || words[0] == "" { return false }
+    let clock = number(words[1], 0xffff_ffff) ?? return false
+    let channels = if words.len() > 2 { number(words[2], 255) ?? return false } else { 1u64 }
+    if clock == 0 || channels == 0 { return false }
+    for c in mut s.codecs {
+        if "${c.payload}" == payload {
+            c.name = words[0].clone()
+            c.clock = clock.to_u32()
+            c.channels = channels.to_u8()
+        }
+    }
+    true
+}

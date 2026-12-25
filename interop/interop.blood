@@ -1,0 +1,83 @@
+/// Usage:
+///   interop call <control address> <controlling|controlled> <client|server> <clip>
+///   interop browser <page> <clip>
+///
+/// `call` connects with the str0m program, sends it the clip and some messages, and checks what comes
+/// back. `browser` does the same with the browser that opens the address it prints, and checks which
+/// frames the browser showed and when.
+namespace interop
+
+priv const USAGE: str = "usage: interop call <control address> <controlling|controlled> <client|server> <clip>\n       interop browser <page> <clip>\n"
+
+/// A run that is not done by now has failed.
+const LIMIT: u64 = 30_000_000
+/// The time between two frames, for 60 each second.
+const FRAME_TIME: u64 = 16_667
+
+/// Why a run failed.
+@derive(Eq, Show)
+struct Failed { why: str }
+
+/// The value of the first line `key value` in a description.
+fn value(text: str, key: str) -> str fails { Failed } {
+    for line in text.split("\n") {
+        if line.starts_with("${key} ") { return line[key.len() + 1..line.len()].clone() }
+    }
+    fail Failed { why: "the description has no ${key}" }
+}
+
+fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${text}\n")? }
+
+fn random_seed() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(32)?
+    let seed = [0u8; 32]
+    for i in 0..32u64 { seed[i] = bytes[i] }
+    seed
+}
+
+/// The configuration with a new key, and the fingerprint of its certificate.
+fn identity(controlling: bool) -> (rtc.peer.Config, [u8; 32]) needs { std.sys.Random, rtc.crypto.Primitives } fails { std.os.Errno, rtc.crypto.Error } {
+    let key = rtc.crypto.Primitives.p256_generate()?
+    let r = random_seed()?
+    let certificate = rtc.dtls.certificate(key, [r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]])?
+    (rtc.peer.Config.new(controlling, key, certificate), rtc.crypto.Primitives.sha256(certificate)?)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let result: Result<(), Failed> = provide { rtc.openssl.Native, rtc.openssl.OpenSsl } { try run(args) }
+    if result is .Err(e) {
+        std.sys.Stdio.eprintln("failed: ${e.why}")
+        return 1
+    }
+    0
+}
+
+/// Runs one test. Every other failure becomes the reason of this one.
+priv fn run(args: [str]) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, rtc.crypto.Primitives } fails { Failed } {
+    if args.len() < 1 { fail Failed { why: USAGE.clone() } }
+    try {
+        match args[0] {
+            "call" if args.len() == 5 => call(args[1], args[2] == "controlling", args[3] == "client", args[4])?
+            "browser" if args.len() == 3 => with_browser(args[1], args[2])?
+            _ => fail Failed { why: USAGE.clone() }
+        }
+    } catch {
+        Failed { why } => fail Failed { why }
+        std.sys.IoError { kind, path } => fail Failed { why: "${kind} ${path}" }
+        std.Malformed { at } => fail Failed { why: "malformed at ${at}" }
+        std.Overflow => fail Failed { why: "a number is too large" }
+        rtc.peer.Refusal.BadAnswer => fail Failed { why: "the answer is not valid" }
+        rtc.peer.Refusal.NoFormat => fail Failed { why: "the browser takes none of the formats" }
+        rtc.peer.Refusal.NotPossible => fail Failed { why: "the answer came at the wrong time" }
+        rtc.crypto.Error.Rejected => fail Failed { why: "the cryptography rejected its input" }
+        rtc.crypto.Error.BadInput => fail Failed { why: "wrong input for the cryptography" }
+        rtc.crypto.Error.Internal => fail Failed { why: "the cryptography failed" }
+        rtc.sctp.Refused.Ended => fail Failed { why: "the data channels have ended" }
+        rtc.sctp.Refused.NotOpen => fail Failed { why: "the data channel is not open" }
+        rtc.sctp.Refused.NoStream => fail Failed { why: "no data channel is free" }
+        rtc.sctp.Refused.TooBig => fail Failed { why: "the message is too big" }
+        rtc.sctp.Refused.Full => fail Failed { why: "too much waits in the data channel" }
+        std.os.Errno { .. } => fail Failed { why: "the system refused a call" }
+    }
+}

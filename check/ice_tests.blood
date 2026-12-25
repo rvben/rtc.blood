@@ -1,0 +1,434 @@
+/// Two ICE agents over a simulated network that loses, delays and reorders packets from a seed.
+namespace check
+
+priv struct Flight { at: u64, to_b: bool, path: rtc.ice.Path, packet: Vec<u8> }
+
+priv struct World {
+    a: rtc.ice.Agent
+    b: rtc.ice.Agent
+    now: u64
+    seed: u64
+    /// Lost packets out of 100.
+    loss: u64
+    delay: u64
+    jitter: u64
+    /// Addresses that nothing reaches.
+    dead: Vec<std.sys.SocketAddr>
+    cut: bool
+    air: Vec<Flight>
+    sent: u64
+    a_events: Vec<rtc.ice.Event>
+    b_events: Vec<rtc.ice.Event>
+}
+
+priv const SECOND: u64 = 1_000_000
+priv const A1: str = "192.0.2.1:1000"
+priv const A2: str = "198.51.100.1:1000"
+priv const B1: str = "192.0.2.2:2000"
+priv const B2: str = "198.51.100.2:2000"
+
+priv fn address(text: str) -> std.sys.SocketAddr {
+    let parsed = try std.sys.SocketAddr.parse(text)
+    assert parsed is .Ok(_)
+    match parsed { .Ok(a) => a, .Err(_) => std.sys.SocketAddr.localhost(1) }
+}
+
+priv fn seed_of(n: u64, side: u8) -> [u8; 32] {
+    let out = [side; 32]
+    for i in 0..8u64 { out[i] = ((n >> (i * 8)) & 0xff).to_u8() }
+    out
+}
+
+priv fn World.new(seed: u64, a_controls: bool, b_controls: bool) -> World needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    World {
+        a: rtc.ice.Agent.new(a_controls, seed_of(seed, 1), 20_000)?
+        b: rtc.ice.Agent.new(b_controls, seed_of(seed, 2), 20_000)?
+        now: 5 * SECOND, seed: seed % 0x7fff_ffff, loss: 0, delay: 10_000, jitter: 0, dead: [], cut: false, air: [], sent: 0
+        a_events: [], b_events: []
+    }
+}
+
+/// A number from 0 up to and not including `n`.
+priv fn World.chance(mut w: World, n: u64) -> u64 {
+    w.seed = (w.seed * 1_103_515_245 + 12_345) % 0x8000_0000
+    (w.seed >> 8) % n
+}
+
+/// Gives both sides each other's credentials and candidates, over an ideal signalling channel.
+priv fn World.introduce(mut w: World) {
+    assert w.a.set_remote_credentials(w.now, w.b.local_credentials())
+    assert w.b.set_remote_credentials(w.now, w.a.local_credentials())
+    for c in w.a.local_candidates().to_vec() { w.b.add_remote(c) }
+    for c in w.b.local_candidates().to_vec() { w.a.add_remote(c) }
+}
+
+priv fn World.add_hosts(mut w: World) {
+    let _ = w.a.add_local(rtc.ice.Candidate.host(address(A1), 200))
+    let _ = w.a.add_local(rtc.ice.Candidate.host(address(A2), 100))
+    let _ = w.b.add_local(rtc.ice.Candidate.host(address(B1), 200))
+    let _ = w.b.add_local(rtc.ice.Candidate.host(address(B2), 100))
+}
+
+priv fn World.collect(mut w: World) {
+    while w.a.poll_transmit() is .Some(t) { w.launch(true, t) }
+    while w.b.poll_transmit() is .Some(t) { w.launch(false, t) }
+    while w.a.poll_event() is .Some(e) { w.a_events.push(e) }
+    while w.b.poll_event() is .Some(e) { w.b_events.push(e) }
+}
+
+priv fn World.launch(mut w: World, to_b: bool, t: rtc.ice.Transmit) {
+    w.sent += 1
+    let lost = w.chance(100) < w.loss
+    if lost || w.cut || w.dead.contains(t.path.local) || w.dead.contains(t.path.remote) { return }
+    let at = w.now + w.delay + (if w.jitter > 0 { w.chance(w.jitter) } else { 0u64 })
+    w.air.push(Flight { at, to_b, path: t.path, packet: t.packet.clone() })
+}
+
+/// Runs both agents until `end`. Fails when an agent asks to be called without making progress.
+priv fn World.run(mut w: World, end: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    w.collect()
+    let stalls = 0u64
+    while true {
+        let next = end
+        let arrival: Option<u64> = .None
+        for i in 0..w.air.len() { if w.air[i].at < next { next = w.air[i].at; arrival = .Some(i) } }
+        if w.a.deadline() is .Some(t) { if t < next { next = t; arrival = .None } }
+        if w.b.deadline() is .Some(t) { if t < next { next = t; arrival = .None } }
+        if next >= end { break }
+        stalls = if next <= w.now { stalls + 1 } else { 0u64 }
+        assert stalls < 20
+        w.now = std.num.max(w.now, next)
+        if arrival is .Some(i) {
+            let f = w.air[i].clone()
+            let _ = try w.air.remove(i)
+            if f.to_b {
+                let _ = w.b.handle_packet(w.now, f.path.remote, f.path.local, f.packet)?
+            } else {
+                let _ = w.a.handle_packet(w.now, f.path.remote, f.path.local, f.packet)?
+            }
+        } else {
+            w.a.handle_timeout(w.now)?
+            w.b.handle_timeout(w.now)?
+        }
+        w.collect()
+    }
+    w.now = end
+}
+
+priv fn World.agree(w: World) -> bool {
+    let .Some(a) = w.a.path(w.now) else { return false }
+    let .Some(b) = w.b.path(w.now) else { return false }
+    a.local == b.remote && a.remote == b.local
+}
+
+test "ICE: two agents choose the best path at once" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = World.new(1, true, false)?
+        w.add_hosts()
+        w.introduce()
+        w.run(w.now + SECOND / 5)?
+        assert w.agree()
+        assert w.a.path(w.now) == .Some(rtc.ice.Path { local: address(A1), remote: address(B1) })
+        assert w.a.rtt(w.now) == .Some(20_000)
+        assert w.a_events.len() == 1 && w.b_events.len() == 1
+    }
+}
+
+/// How long two agents that propose these times between checks need to find the only pair that works,
+/// which is the last of four.
+priv fn time_to_connect(ours: u64, theirs: u64) -> u64 needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let w = World.new(8, true, false)?
+    w.a = rtc.ice.Agent.new(true, seed_of(8, 1), ours)?
+    w.b = rtc.ice.Agent.new(false, seed_of(8, 2), theirs)?
+    w.add_hosts()
+    w.dead = [address(A1), address(B1)]
+    w.introduce()
+    let start = w.now
+    while w.a.path(w.now) is .None && w.now < start + SECOND { w.run(w.now + 1000)? }
+    w.now - start
+}
+
+test "ICE: pairs that lead nowhere cost little time, and the slower proposal holds" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        // Three checks without an answer, and one round trip of 20 ms.
+        let quick = time_to_connect(rtc.ice.INTERVAL, rtc.ice.INTERVAL)?
+        assert quick >= 50_000 && quick <= 55_000
+        for pair in [(50_000u64, rtc.ice.INTERVAL), (rtc.ice.INTERVAL, 50_000)] {
+            let slow = time_to_connect(pair.0, pair.1)?
+            assert slow >= 170_000 && slow <= 175_000
+        }
+    }
+}
+
+test "ICE: a side that proposes no time between checks means 50 milliseconds" {
+    assert rtc.ice.Credentials { ufrag: "abcd", pwd: "0123456789012345678901" }.pacing == 50
+}
+
+test "ICE: a dead best path gives way to one that works" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = World.new(2, false, true)?
+        w.add_hosts()
+        w.dead.push(address(A1))
+        w.introduce()
+        w.run(w.now + SECOND)?
+        assert w.a.path(w.now) == .Some(rtc.ice.Path { local: address(A2), remote: address(B1) })
+        assert w.agree()
+    }
+}
+
+/// Two agents over a bad network. They have to use one path in the end.
+priv fn bad_network(seed: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let w = World.new(seed, seed % 2 == 0, seed % 3 == 0)?
+    w.loss = 30
+    w.delay = 40_000
+    w.jitter = 100_000
+    w.add_hosts()
+    w.introduce()
+    // Shorter than consent lasts, and then without loss: a run of lost checks can end consent, and
+    // RFC 7675 section 5.1 allows neither repeats nor faster checks. Every check after these 20
+    // seconds is answered while the consent from before them still holds.
+    w.run(w.now + 20 * SECOND)?
+    w.loss = 0
+    w.run(w.now + 60 * SECOND)?
+    assert w.agree()
+    assert w.a.is_controlling() != w.b.is_controlling()
+}
+
+test "ICE: loss, delay and reordering do not prevent agreement" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } { bad_network(seed)? }
+}
+
+test "ICE: a conflict of roles does not lead to two choices" {
+    // With these seeds a check of the chosen pair is refused for its role while the choice is on its
+    // way, or the pair works only after another one was chosen.
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        for seed in [107u64, 239, 2056] { bad_network(seed)? }
+    }
+}
+
+test "ICE: the last choice of the other side counts" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = World.new(6, true, false)?
+        w.add_hosts()
+        w.introduce()
+        w.run(w.now + SECOND)?
+        assert w.b.path(w.now) == .Some(rtc.ice.Path { local: address(B1), remote: address(A1) })
+        // RFC 8445 lets nobody choose twice, but not every agent keeps to that.
+        let ours = w.b.local_credentials()
+        let again = rtc.stun.Writer.new(rtc.stun.Class.Request, rtc.stun.BINDING, [7u8; 12])
+        again.bytes(rtc.stun.USERNAME, std.bytes.of_str("${ours.ufrag}:${w.a.local_credentials().ufrag}"))
+        again.u32(rtc.stun.PRIORITY, 1)
+        again.u64(rtc.stun.ICE_CONTROLLING, 0xffff_ffff_ffff_ffff)
+        again.flag(rtc.stun.USE_CANDIDATE)
+        again.authenticate(std.bytes.of_str(ours.pwd))?
+        assert w.b.handle_packet(w.now, address(B1), address(A2), again.finish())?
+        w.run(w.now + 60 * SECOND)?
+        assert w.b.path(w.now) == .Some(rtc.ice.Path { local: address(B1), remote: address(A2) })
+        assert !w.b_events.contains(.ConsentLost)
+    }
+}
+
+test "ICE: a choice that is confirmed late does not end consent" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = World.new(5, true, false)?
+        w.add_hosts()
+        // The best path does not work yet when `a` has to choose, and the chosen one fails right then.
+        w.dead = [address(A1)]
+        w.introduce()
+        w.run(w.now + SECOND / 5)?
+        w.dead = [address(A2)]
+        w.run(w.now + 20 * SECOND)?
+        assert w.a.path(w.now) == .Some(rtc.ice.Path { local: address(A1), remote: address(B1) })
+        // Only the last copy of the choice gets through, more than 30 seconds after the first.
+        w.dead = []
+        w.run(w.now + 60 * SECOND)?
+        assert w.a.path(w.now) == .Some(rtc.ice.Path { local: address(A2), remote: address(B1) })
+        assert w.agree()
+        assert !w.a_events.contains(.ConsentLost) && !w.b_events.contains(.ConsentLost)
+    }
+}
+
+test "ICE: a copy of an answer from another address does not end a working path" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = World.new(7, true, false)?
+        w.add_hosts()
+        w.introduce()
+        let copies = 0u64
+        for _ in 0..200u64 {
+            w.run(w.now + 1000)?
+            if w.a.path(w.now) is .None { continue }
+            // Overtakes the real one, which is still on its way.
+            for f in w.air.clone() {
+                if f.to_b { continue }
+                let _ = w.a.handle_packet(w.now, f.path.remote, address("203.0.113.9:9"), f.packet)?
+                copies += 1
+            }
+        }
+        assert copies > 0
+        w.run(w.now + SECOND)?
+        assert w.agree()
+        assert w.a_events.len() == 1 && w.b_events.len() == 1
+    }
+}
+
+test "ICE: a side without candidates of the other side learns them from checks" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = World.new(4, true, false)?
+        let _ = w.a.add_local(rtc.ice.Candidate.host(address(A1), 200))
+        let _ = w.b.add_local(rtc.ice.Candidate.host(address(B1), 200))
+        // `b` starts, while `a` does not know its credentials yet.
+        assert w.b.set_remote_credentials(w.now, w.a.local_credentials())
+        w.b.add_remote(rtc.ice.Candidate.host(address(A1), 200))
+        w.run(w.now + SECOND / 10)?
+        assert w.a.path(w.now) is .None
+        assert w.a.set_remote_credentials(w.now, w.b.local_credentials())
+        w.run(w.now + SECOND)?
+        assert w.agree()
+    }
+}
+
+test "ICE: both sides with one role settle on two" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = World.new(seed, seed % 2 == 0, seed % 2 == 0)?
+        w.add_hosts()
+        w.introduce()
+        w.run(w.now + 2 * SECOND)?
+        assert w.a.is_controlling() != w.b.is_controlling()
+        assert w.agree()
+    }
+}
+
+test "ICE: consent keeps an idle path open and ends 30 seconds after a cut" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = World.new(6, true, false)?
+        w.add_hosts()
+        w.introduce()
+        w.run(w.now + 120 * SECOND)?
+        assert w.agree()
+        assert w.a_events.len() == 1
+        // Idle: about one request and one answer per side every 5 seconds.
+        let before = w.sent
+        w.run(w.now + 50 * SECOND)?
+        assert w.sent - before >= 32 && w.sent - before <= 52
+        w.cut = true
+        w.run(w.now + 23 * SECOND)?
+        assert w.agree()
+        w.run(w.now + 8 * SECOND)?
+        assert w.a.path(w.now) is .None && w.b.path(w.now) is .None
+        assert w.a_events.len() == 2 && w.a_events[1] == rtc.ice.Event.ConsentLost
+        let silent = w.sent
+        w.run(w.now + 60 * SECOND)?
+        assert w.sent == silent
+        assert w.a_events.len() == 2
+    }
+}
+
+test "ICE: a restart moves to a new path without a gap" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = World.new(7, true, false)?
+        w.add_hosts()
+        w.introduce()
+        w.run(w.now + 2 * SECOND)?
+        let old = w.a.path(w.now)
+        w.a.restart(w.now)?
+        w.b.restart(w.now)?
+        // The new credentials take a while to arrive. The old path keeps its consent meanwhile.
+        w.run(w.now + 40 * SECOND)?
+        assert old is .Some(_) && w.a.path(w.now) == old && w.agree()
+        let _ = w.a.add_local(rtc.ice.Candidate.host(address(A2), 100))
+        let _ = w.b.add_local(rtc.ice.Candidate.host(address(B2), 100))
+        w.introduce()
+        w.run(w.now + 2 * SECOND)?
+        assert w.a.path(w.now) == .Some(rtc.ice.Path { local: address(A2), remote: address(B2) })
+        assert w.agree()
+        assert !w.a_events.contains(rtc.ice.Event.ConsentLost)
+    }
+}
+
+test "ICE: a restart recovers from lost consent" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = World.new(8, true, false)?
+        w.add_hosts()
+        w.introduce()
+        w.run(w.now + 2 * SECOND)?
+        w.cut = true
+        w.run(w.now + 40 * SECOND)?
+        assert w.a.path(w.now) is .None
+        w.cut = false
+        w.a.restart(w.now)?
+        w.b.restart(w.now)?
+        w.add_hosts()
+        w.introduce()
+        w.run(w.now + SECOND)?
+        assert w.agree()
+    }
+}
+
+test "ICE: gives up only after 39.5 seconds" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = World.new(9, true, false)?
+        w.add_hosts()
+        w.cut = true
+        w.introduce()
+        w.run(w.now + 39 * SECOND)?
+        assert w.a_events.is_empty()
+        w.run(w.now + 10 * SECOND)?
+        assert w.a_events.len() == 1 && w.a_events[0] == rtc.ice.Event.Failed
+        assert w.b_events.len() == 1
+    }
+}
+
+test "ICE: a stranger gets no answer and changes nothing" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = World.new(seed, true, false)?
+        w.add_hosts()
+        w.introduce()
+        let junk: Vec<u8> = []
+        for _ in 0..w.chance(200) { junk.push_byte(w.chance(256).to_u8()) }
+        assert !w.a.handle_packet(w.now, address(A1), address("203.0.113.9:9"), junk)?
+        assert w.a.poll_transmit() is .None
+        // A well-formed request under the wrong password.
+        let q = rtc.stun.Writer.new(rtc.stun.Class.Request, rtc.stun.BINDING, [7u8; 12])
+        q.bytes(rtc.stun.USERNAME, std.bytes.of_str("${w.a.local_credentials().ufrag}:${w.b.local_credentials().ufrag}"))
+        q.u32(rtc.stun.PRIORITY, 1)
+        q.authenticate(b"not the password of this agent")?
+        let packet = q.finish()
+        assert !w.a.handle_packet(w.now, address(A1), address("203.0.113.9:9"), packet)?
+        assert w.a.poll_transmit() is .None
+    }
+}
+
+test "ICE: candidate text survives a round trip" {
+    let c = rtc.ice.Candidate.host(address("[2001:db8::1]:4000"), 7)
+    let back = rtc.ice.Candidate.parse(c.text())
+    assert back is .Some(r) && r.addr == c.addr && r.priority == c.priority && r.kind == c.kind
+    assert rtc.ice.Candidate.parse("candidate:1 1 udp 5 abc.local 9 typ host") is .None
+    assert rtc.ice.Candidate.parse("candidate:1 1 tcp 5 192.0.2.1 9 typ host tcptype active") is .None
+}
+
+test "ICE: any candidate text is read or refused" (seed: u64, mut t: std.Tape) {
+    let text = t.bytes(120)
+    let read = match (try std.bytes.to_str(text)) {
+        .Ok(s) => rtc.ice.Candidate.parse(s) is .Some(_)
+        .Err(_) => false
+    }
+    assert !read || text[0] == 'c'
+}
+
+test "ICE: a relayed address that a check shows before the signalling does ranks as relayed once told" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = World.new(5, true, false)?
+        let relayed = rtc.ice.Candidate.relayed(address("203.0.113.10:50000"), 65535)
+        assert w.a.add_local(relayed)
+        assert w.b.add_local(rtc.ice.Candidate.host(address(B1), 200))
+        assert w.a.set_remote_credentials(w.now, w.b.local_credentials())
+        assert w.b.set_remote_credentials(w.now, w.a.local_credentials())
+        for c in w.b.local_candidates().to_vec() { w.a.add_remote(c) }
+        w.run(w.now + SECOND)?
+        assert w.agree()
+        // All that the controlled side knows is that checks come from somewhere.
+        assert !w.b.is_relayed(w.now)
+        w.b.add_remote(relayed)
+        assert w.b.is_relayed(w.now)
+    }
+}

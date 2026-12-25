@@ -1,0 +1,100 @@
+/// Candidates: addresses where a peer may be reached (RFC 8445 section 5.1).
+namespace rtc.ice
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Host, PeerReflexive, ServerReflexive, Relayed }
+
+@derive(Copy, Eq)
+pub struct Candidate {
+    pub kind: Kind
+    /// The address that the other side sends to.
+    pub addr: std.sys.SocketAddr
+    /// The local socket that packets of this candidate leave from. For a remote candidate, `addr`.
+    pub base: std.sys.SocketAddr
+    pub priority: u32
+    /// Equal for candidates of one kind and one base address.
+    pub foundation: u32
+}
+
+/// The priority formula of RFC 8445 section 5.1.2.1 for component 1. `preference` ranks the local
+/// addresses of a machine against each other.
+pub fn priority_of(kind: Kind, preference: u16) -> u32 {
+    let rank: u32 = match kind {
+        .Host => 126
+        .PeerReflexive => 110
+        .ServerReflexive => 100
+        .Relayed => 0
+    }
+    (rank << 24) | (preference.to_u32() << 8) | 255
+}
+
+/// A candidate for the address of a local socket.
+pub fn Candidate.host(addr: std.sys.SocketAddr, preference: u16) -> Candidate {
+    Candidate { kind: Kind.Host, addr, base: addr, priority: priority_of(Kind.Host, preference), foundation: foundation_of(Kind.Host, addr) }
+}
+
+/// A candidate for the address that a STUN or TURN server saw for the socket `base`.
+pub fn Candidate.reflexive(addr: std.sys.SocketAddr, base: std.sys.SocketAddr, preference: u16) -> Candidate {
+    Candidate { kind: Kind.ServerReflexive, addr, base, priority: priority_of(Kind.ServerReflexive, preference), foundation: foundation_of(Kind.ServerReflexive, base) }
+}
+
+/// A candidate for an address on a TURN server. Its pairs send from that address: whoever carries
+/// their packets passes them through the server.
+pub fn Candidate.relayed(addr: std.sys.SocketAddr, preference: u16) -> Candidate {
+    Candidate { kind: Kind.Relayed, addr, base: addr, priority: priority_of(Kind.Relayed, preference), foundation: foundation_of(Kind.Relayed, addr) }
+}
+
+priv fn foundation_of(kind: Kind, base: std.sys.SocketAddr) -> u32 {
+    let input: Vec<u8> = [match kind { .Host => 1u8, .PeerReflexive => 2u8, .ServerReflexive => 3u8, .Relayed => 4u8 }]
+    match base.ip() {
+        .V4(ip) => input.push_bytes(ip.octets())
+        .V6(ip) => input.push_bytes(ip.octets())
+    }
+    rtc.wire.crc32(input)
+}
+
+/// The value of an SDP `candidate` attribute (RFC 8839 section 5.1), without a leading `a=`.
+pub fn Candidate.text(c: Candidate) -> str {
+    let kind = match c.kind { .Host => "host", .PeerReflexive => "prflx", .ServerReflexive => "srflx", .Relayed => "relay" }
+    let related = if c.kind == Kind.Host { "" } else { " raddr ${ip_text(c.base)} rport ${c.base.port()}" }
+    "candidate:${c.foundation} 1 udp ${c.priority} ${ip_text(c.addr)} ${c.addr.port()} typ ${kind}${related}"
+}
+
+priv fn ip_text(a: std.sys.SocketAddr) -> str { a.ip().text() }
+
+/// Reads a remote candidate. `.None` for anything that this agent cannot use: other transports and
+/// components, host names (such as mDNS names, which the caller resolves first) and invalid text.
+pub fn Candidate.parse(text: str) -> Option<Candidate> {
+    if text.len() > 512 { return .None }
+    let words = text.split(" ")
+    if words.len() < 8 { return .None }
+    if !words[0].starts_with("candidate:") || words[1] != "1" || words[6] != "typ" { return .None }
+    if words[2] != "udp" && words[2] != "UDP" { return .None }
+    let priority = std.text.parse_u64(words[3]) ?? return .None
+    if priority == 0 || priority > 0x7fff_ffff { return .None }
+    let port = std.text.parse_u64(words[5]) ?? return .None
+    if port == 0 || port > 0xffff { return .None }
+    let .Ok(addr) = try std.sys.SocketAddr.parse_ip(words[4], port.to_u16()) else { return .None }
+    let kind = match words[7] {
+        "host" => Kind.Host
+        "prflx" => Kind.PeerReflexive
+        "srflx" => Kind.ServerReflexive
+        "relay" => Kind.Relayed
+        _ => return .None
+    }
+    // The other side's foundation is free text. Only equality matters, so its checksum serves.
+    let foundation = rtc.wire.crc32(std.bytes.of_str(words[0]))
+    .Some(Candidate { kind, addr, base: addr, priority: priority.to_u32(), foundation })
+}
+
+/// Whether two addresses can reach each other at all: one family, and link-local only with link-local.
+priv fn compatible(a: std.sys.SocketAddr, b: std.sys.SocketAddr) -> bool {
+    a.is_v4() == b.is_v4() && is_link_local(a) == is_link_local(b)
+}
+
+priv fn is_link_local(a: std.sys.SocketAddr) -> bool {
+    match a.ip() {
+        .V4(ip) => ip.octets()[0] == 169 && ip.octets()[1] == 254
+        .V6(ip) => ip.octets()[0] == 0xfe && (ip.octets()[1] & 0xc0) == 0x80
+    }
+}

@@ -1,0 +1,143 @@
+/// The self-signed certificates that WebRTC peers show each other. Trust comes from the
+/// certificate's fingerprint, which the other side learned beforehand, and not from its contents.
+namespace rtc.dtls
+
+/// Where an element's content lies in the certificate.
+@derive(Copy)
+priv struct Piece { tag: u8, start: u64, end: u64 }
+
+priv const SEQUENCE: u8 = 0x30
+priv const SET: u8 = 0x31
+priv const INTEGER: u8 = 0x02
+priv const BIT_STRING: u8 = 0x03
+priv const OBJECT_ID: u8 = 0x06
+priv const UTF8_STRING: u8 = 0x0c
+priv const UTC_TIME: u8 = 0x17
+priv const GENERALIZED_TIME: u8 = 0x18
+/// The explicit tag of the version field.
+priv const VERSION: u8 = 0xa0
+
+/// ecdsa-with-SHA256 (RFC 5758 section 3.2).
+priv const ECDSA_SHA256: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
+/// id-ecPublicKey and secp256r1 (RFC 5480 section 2.1.1).
+priv const EC_PUBLIC_KEY: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
+priv const SECP256R1: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+/// id-at-commonName.
+priv const COMMON_NAME: [u8; 3] = [0x55, 0x04, 0x03]
+
+priv fn der(tag: u8, content: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [tag]
+    if content.len() < 128 {
+        out.push_byte(content.len().to_u8())
+    } else if content.len() < 256 {
+        out.push_byte(0x81)
+        out.push_byte(content.len().to_u8())
+    } else {
+        out.push_byte(0x82)
+        out.push_u16_be(content.len().to_u16())
+    }
+    out.push_bytes(content)
+    out
+}
+
+priv fn join(parts: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+/// A self-signed certificate for `key` (RFC 5280 section 4.1). The same key and serial number give
+/// the same contents under a new signature, so keep the certificate to keep the fingerprint.
+pub fn certificate(key: rtc.crypto.Key, serial: [u8; 8]) -> Vec<u8> needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let algorithm = der(SEQUENCE, der(OBJECT_ID, ECDSA_SHA256))
+    let name = der(SEQUENCE, der(SET, der(SEQUENCE, join([der(OBJECT_ID, COMMON_NAME), der(UTF8_STRING, b"rtc")]))))
+    // It has no expiry date of its own (RFC 5280 section 4.1.2.5).
+    let validity = der(SEQUENCE, join([der(UTC_TIME, b"240101000000Z"), der(GENERALIZED_TIME, b"99991231235959Z")]))
+    let point: Vec<u8> = [0u8]
+    point.push_bytes(rtc.crypto.Primitives.p256_public(key)?)
+    let public = der(SEQUENCE, join([
+        der(SEQUENCE, join([der(OBJECT_ID, EC_PUBLIC_KEY), der(OBJECT_ID, SECP256R1)]))
+        der(BIT_STRING, point)
+    ]))
+    // Positive, without leading zeros.
+    let number: Vec<u8> = serial.to_vec()
+    number[0] = (number[0] & 0x7f) | 0x40
+    let body = der(SEQUENCE, join([
+        der(VERSION, der(INTEGER, [2u8])), der(INTEGER, number), algorithm.clone(), name.clone(), validity, name.clone(), public
+    ]))
+    let signature: Vec<u8> = [0u8]
+    signature.push_bytes(rtc.crypto.Primitives.p256_sign(key, body)?)
+    der(SEQUENCE, join([body.clone(), algorithm.clone(), der(BIT_STRING, signature)]))
+}
+
+/// The element at `at`. `.None` unless it lies within `end` completely.
+priv fn piece(d: [u8], at: u64, end: u64) -> Option<Piece> {
+    if at + 2 > end { return .None }
+    let first = d[at + 1]
+    let start = at + 2
+    let len = first.to_u64()
+    if first >= 0x80 {
+        let count = (first & 0x7f).to_u64()
+        if count == 0 || count > 2 || start + count > end { return .None }
+        len = 0
+        for i in 0..count { len = len * 256 + d[start + i].to_u64() }
+        start += count
+    }
+    if start + len > end { return .None }
+    .Some(Piece { tag: d[at], start, end: start + len })
+}
+
+priv fn expect(d: [u8], at: u64, end: u64, tag: u8) -> Option<Piece> {
+    let p = piece(d, at, end)?
+    if p.tag != tag { return .None }
+    .Some(p)
+}
+
+/// The P-256 public key of a certificate as an uncompressed point. `.None` for other keys and for
+/// invalid certificates. Whether the point lies on the curve is checked on use.
+pub fn public_point(certificate: [u8]) -> Option<Vec<u8>> {
+    let whole = expect(certificate, 0, certificate.len(), SEQUENCE)?
+    let body = expect(certificate, whole.start, whole.end, SEQUENCE)?
+    let at = body.start
+    if expect(certificate, at, body.end, VERSION) is .Some(v) { at = v.end }
+    at = expect(certificate, at, body.end, INTEGER)?.end
+    // Signature algorithm, issuer, validity and subject.
+    for _ in 0..4u64 { at = expect(certificate, at, body.end, SEQUENCE)?.end }
+    let public = expect(certificate, at, body.end, SEQUENCE)?
+    let algorithm = expect(certificate, public.start, public.end, SEQUENCE)?
+    let kind = expect(certificate, algorithm.start, algorithm.end, OBJECT_ID)?
+    if !rtc.crypto.same(certificate[kind.start..kind.end], EC_PUBLIC_KEY) { return .None }
+    let curve = expect(certificate, kind.end, algorithm.end, OBJECT_ID)?
+    if !rtc.crypto.same(certificate[curve.start..curve.end], SECP256R1) { return .None }
+    let bits = expect(certificate, algorithm.end, public.end, BIT_STRING)?
+    if bits.end - bits.start != rtc.crypto.POINT_LEN + 1 || certificate[bits.start] != 0 || certificate[bits.start + 1] != 4 { return .None }
+    .Some(certificate[bits.start + 1..bits.end].to_vec())
+}
+
+/// The certificate's SHA-256 fingerprint as in SDP: `sha-256 AB:CD:...` (RFC 8122 section 5).
+pub fn fingerprint_text(hash: [u8; 32]) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = "sha-256 "
+    for i in 0..32u64 {
+        let high = (hash[i] >> 4).to_u64()
+        let low = (hash[i] & 15).to_u64()
+        out = "${out}${if i == 0 { "" } else { ":" }}${digits[high..high + 1]}${digits[low..low + 1]}"
+    }
+    out
+}
+
+/// Reads an SDP fingerprint. `.None` for other hash functions.
+pub fn parse_fingerprint(text: str) -> Option<[u8; 32]> {
+    let words = text.split(" ")
+    if words.len() != 2 || !std.bytes.eq_ignore_ascii_case(std.bytes.of_str(words[0]), 0, words[0].len(), "sha-256") { return .None }
+    let parts = words[1].split(":")
+    if parts.len() != 32 { return .None }
+    let out = [0u8; 32]
+    for i in 0..32u64 {
+        if parts[i].len() != 2 { return .None }
+        let byte: Vec<u8> = []
+        if (try byte.push_hex_decoded(parts[i])) is .Err(_) { return .None }
+        out[i] = byte[0]
+    }
+    .Some(out)
+}

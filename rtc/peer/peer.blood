@@ -1,0 +1,558 @@
+/// One connection to another program: ICE finds a path, DTLS secures it, and then SRTP carries the
+/// media and SCTP the data channels, all over the same sockets.
+///
+/// Like everything in `rtc` this does no I/O. The caller passes in datagrams and the time in
+/// microseconds. After every call it takes all datagrams from `poll_transmit` and all events from
+/// `poll_event`, and then asks `deadline` when to call `handle_timeout`.
+namespace rtc.peer
+
+pub struct Config {
+    /// Whether ICE lets this side choose the path. Exactly one side does.
+    pub controlling: bool
+    /// The DTLS key, and the certificate of it from `rtc.dtls.certificate`.
+    pub key: rtc.crypto.Key
+    pub certificate: Vec<u8>
+    /// SRTP protection profiles, best first.
+    pub profiles: Vec<u16>
+    /// Numbers of the RTP header extensions, the same for both directions.
+    pub extensions: rtc.rtp.ExtensionIds
+    /// Limits for the media that this side sends.
+    pub rate: rtc.rtp.RateRange
+    /// The time between two ICE checks to propose to the other side.
+    pub interval: u64
+    /// How long the first DTLS message waits for an answer before it goes out again.
+    pub retry: u64
+    /// The largest data channel message to accept.
+    pub max_message: u64
+    /// Whether everything goes through a relay, so that the other side learns no address of this
+    /// machine.
+    pub relay_only: bool
+}
+
+/// Usual values around the parts that every caller has to choose.
+pub fn Config.new(controlling: bool, key: rtc.crypto.Key, certificate: [u8]) -> Config {
+    Config {
+        controlling, key, certificate: certificate.to_vec()
+        profiles: [rtc.dtls.SRTP_AEAD_AES_128_GCM, rtc.dtls.SRTP_AES128_CM_SHA1_80]
+        extensions: rtc.rtp.ExtensionIds { mid: .Some(1), transport_sequence: .Some(2), playout_delay: .Some(3), abs_send_time: .None }
+        rate: rtc.rtp.RateRange { min: 300_000, start: 5_000_000, max: 100_000_000 }
+        interval: rtc.ice.INTERVAL, retry: rtc.dtls.DEFAULT_RETRY, max_message: 262_144, relay_only: false
+    }
+}
+
+/// What has to be known of the other side before a connection can start.
+pub struct Remote {
+    pub credentials: rtc.ice.Credentials
+    pub fingerprint: [u8; 32]
+    /// The part that this side plays in DTLS. The other side plays the other one.
+    pub role: rtc.dtls.Role
+    pub sctp_port: u16
+    /// The largest data channel message that the other side accepts.
+    pub max_message: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Failure {
+    /// No path was found, or the last one was lost. `restart` may still find one.
+    NoPath
+    /// DTLS failed. The connection cannot be used again.
+    Handshake(rtc.dtls.Failure)
+}
+
+pub enum Event {
+    /// The other side has proved its identity. Media and data can flow.
+    Connected
+    /// Packets travel over this path from now on.
+    PathChanged(rtc.ice.Path)
+    /// A frame to decode, with the number of its receiver.
+    Frame { receiver: u64, frame: rtc.rtp.Frame }
+    /// News from the media sender. Streams have the number that `send_stream` gave.
+    Media(rtc.rtp.Event)
+    /// News from the data channels.
+    Data(rtc.sctp.Event)
+    /// Nothing goes out any more. After `NoPath` the connection comes back when a restart succeeds.
+    Failed(Failure)
+    /// The other side has closed the connection.
+    Closed
+    /// A server gave this candidate: send it to the other side, which passes it to `add_remote`.
+    Candidate(rtc.ice.Candidate)
+    /// A relay is of no use any more, or never was. Other paths are not affected.
+    RelayFailed { server: u64, failure: rtc.turn.Failure }
+}
+
+/// Everything that exists once DTLS is connected.
+priv struct Open { outward: rtc.srtp.Session, inward: rtc.srtp.Session }
+
+@derive(Copy, Eq, Show, Default)
+pub struct Stats {
+    pub datagrams: u64
+    /// Datagrams that were not for us, or that did not have the right key.
+    pub dropped: u64
+}
+
+pub struct Peer {
+    agent: rtc.ice.Agent
+    random: rtc.wire.Random
+    config: Config
+    ssrc: u32
+    cname: str
+    sender: rtc.rtp.Sender
+    receivers: Vec<rtc.rtp.Receiver>
+    arrivals: rtc.rtp.ArrivalLog
+    /// The stream that the feedback about arrivals names.
+    heard: u32
+    reports: rtc.rtp.ReportClock
+    /// These three have at most one element. The first exists once the other side is known, the
+    /// others once it has proved its identity.
+    secure: Vec<rtc.dtls.Connection>
+    media: Vec<Open>
+    data: Vec<rtc.sctp.Association>
+    remote: Option<Remote>
+    /// What `offer` offered, and how many offers there were.
+    offered: Vec<rtc.sdp.Section>
+    offers: u64
+    /// Media that overtook the end of the handshake.
+    early: Vec<Vec<u8>>
+    /// The start of a handshake that came before this side had a path.
+    greeting: Vec<Vec<u8>>
+    servers: Vec<Server>
+    out: std.VecDeque<rtc.ice.Transmit>
+    to_servers: std.VecDeque<ServerPacket>
+    events: std.VecDeque<Event>
+    /// The first path is there, and the handshake with it.
+    started: bool
+    path_lost: bool
+    over: bool
+    stats: Stats
+}
+
+/// The most early media packets to keep. A keyframe of a full screen has about this many.
+priv const MAX_EARLY: u64 = 256
+/// The most datagrams of a handshake to keep. Anyone can send these; the client repeats what is lost.
+priv const MAX_GREETING: u64 = 4
+
+/// `seed` must come from the operating system and serve this connection only.
+pub fn Peer.new(now: u64, move config: Config, seed: [u8; 32]) -> Peer needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } requires config.interval >= 5000 && config.interval <= 1_000_000 && config.retry >= 10_000 && config.certificate.len() < 8192 {
+    let random = rtc.wire.Random.new(seed)
+    let agent = rtc.ice.Agent.new(config.controlling, random.block()?, config.interval)?
+    // A name that says nothing about the machine and differs per connection (RFC 7022).
+    let cname = random.text(16)?
+    let sender = rtc.rtp.Sender.new(now, sender_config(config, cname))
+    let ssrc = (random.u64()? >> 32).to_u32()
+    Peer {
+        agent, random, config, ssrc, cname, sender, receivers: [], arrivals: rtc.rtp.ArrivalLog.new(), heard: 0
+        reports: rtc.rtp.ReportClock.new(now, ssrc.to_u64()), secure: [], media: [], data: [], remote: .None, offered: [], offers: 0, early: [], greeting: []
+        servers: [], out: std.VecDeque.new(), to_servers: std.VecDeque.new(), events: std.VecDeque.new(), started: false, path_lost: false, over: false
+        stats: Stats { datagrams: 0, dropped: 0 }
+    }
+}
+
+priv fn sender_config(config: Config, cname: str) -> rtc.rtp.SenderConfig {
+    rtc.rtp.SenderConfig { ids: config.extensions, max_packet: rtc.dtls.MTU, overhead: 16 + 8 + 20, rate: config.rate, cname: cname.clone() }
+}
+
+/// What the other side needs for its `connect` or `reconnect`, besides the fingerprint.
+pub fn Peer.credentials(p: Peer) -> rtc.ice.Credentials { p.agent.local_credentials() }
+
+pub fn Peer.is_connected(p: Peer) -> bool { !p.media.is_empty() && !p.over }
+
+/// The round-trip time in microseconds, once measured.
+pub fn Peer.rtt(p: Peer, now: u64) -> Option<u64> { p.agent.rtt(now) }
+
+/// Where packets go now. `.None` without a path that works.
+pub fn Peer.path(p: Peer, now: u64) -> Option<rtc.ice.Path> { p.agent.path(now) }
+
+pub fn Peer.stats(p: Peer) -> Stats { p.stats }
+
+/// The rate for all media together, in bits per second, with all overhead.
+pub fn Peer.target(p: Peer) -> u64 { p.sender.target() }
+
+/// How long the waiting video takes to go out, in microseconds. An encoder that sees this grow
+/// should skip a frame.
+pub fn Peer.queue_time(p: Peer) -> u64 { p.sender.queue_time() }
+
+pub fn Peer.sent(p: Peer, stream: u64) -> Option<rtc.rtp.StreamStats> { p.sender.stats(stream) }
+
+pub fn Peer.received(p: Peer, receiver: u64) -> Option<rtc.rtp.ReceiverStats> {
+    if receiver >= p.receivers.len() { return .None }
+    .Some(p.receivers[receiver].stats())
+}
+
+/// An unpredictable number for a stream, such as an SSRC or the first timestamp.
+pub fn Peer.random_u32(mut p: Peer) -> u32 needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } { (p.random.u64()? >> 32).to_u32() }
+
+pub fn Peer.add_local(mut p: Peer, c: rtc.ice.Candidate) {
+    if p.config.relay_only && c.kind != rtc.ice.Kind.Relayed { return }
+    let _ = p.agent.add_local(c)
+}
+
+pub fn Peer.add_remote(mut p: Peer, c: rtc.ice.Candidate) { p.agent.add_remote(c) }
+
+/// Sets what is known of the other side. The connection starts now. False when that happened
+/// already, or when the credentials are not valid.
+pub fn Peer.connect(mut p: Peer, now: u64, move remote: Remote) -> bool needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    if !p.secure.is_empty() || p.over { return false }
+    if !p.agent.set_remote_credentials(now, remote.credentials.clone()) { return false }
+    let seed = p.random.block()?
+    let c = rtc.dtls.Connection.new(remote.role, p.config.key, p.config.certificate, remote.fingerprint, p.config.profiles, seed, p.config.retry)?
+    p.secure.push(c)
+    p.remote = .Some(remote)
+    p.pump(now)?
+    true
+}
+
+/// Looks for a path again, while the current one stays in use. The caller adds its own candidates
+/// again and sends the new `credentials` and all candidates to the other side, which does the same.
+/// The candidates of servers come back as `Candidate` events.
+pub fn Peer.restart(mut p: Peer, now: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    p.agent.restart(now)?
+    p.offer_all()
+    p.serve(now)?
+}
+
+/// Sets the new credentials of the other side after `restart`.
+pub fn Peer.reconnect(mut p: Peer, now: u64, move credentials: rtc.ice.Credentials) -> bool needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let taken = p.agent.set_remote_credentials(now, credentials)
+    p.pump(now)?
+    taken
+}
+
+/// Adds a stream to send and gives its number. `.None` when there are too many.
+pub fn Peer.send_stream(mut p: Peer, move config: rtc.rtp.StreamConfig) -> Option<u64> { p.sender.add_stream(config) }
+
+/// The configuration of a stream to send, also of one that `accept` added.
+pub fn Peer.stream_config(p: Peer, stream: u64) -> Option<rtc.rtp.StreamConfig> { p.sender.config(stream) }
+
+/// Adds a stream to receive and gives the number of its receiver. `local` of the configuration is
+/// filled in here.
+pub fn Peer.receive_stream(mut p: Peer, config: rtc.rtp.ReceiverConfig) -> u64 {
+    let c = config
+    c.local = p.ssrc
+    p.receivers.push(rtc.rtp.Receiver.new(c))
+    p.receivers.len() - 1
+}
+
+/// Sends one encoded frame. False when it was not taken: the next video frame then has to be a
+/// keyframe.
+pub fn Peer.send_frame(mut p: Peer, now: u64, stream: u64, captured: u64, frame: [u8]) -> bool needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    if p.media.is_empty() || p.over || p.path_lost { return false }
+    let taken = p.sender.send_frame(now, stream, captured, frame)
+    p.pump(now)?
+    taken
+}
+
+/// Tells that the decoder of a receiver failed. No frame comes until there is a keyframe.
+pub fn Peer.decoder_failed(mut p: Peer, now: u64, receiver: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    if receiver < p.receivers.len() { p.receivers[receiver].decoder_failed() }
+    p.pump(now)?
+}
+
+/// Opens a data channel and gives its number.
+pub fn Peer.open_channel(mut p: Peer, now: u64, settings: rtc.sctp.Settings) -> u16 needs { rtc.crypto.Primitives } fails { rtc.crypto.Error, rtc.sctp.Refused } {
+    if p.data.is_empty() || p.over { fail rtc.sctp.Refused.NotOpen }
+    let id = p.data[0].open(now, settings)?
+    p.pump(now)?
+    id
+}
+
+/// Whether messages and new channels are accepted. False before the data connection is up, and from the moment
+/// one of the sides ends it, which is before `Data(.Ended)`.
+pub fn Peer.takes_messages(p: Peer) -> bool { !p.over && !p.data.is_empty() && p.data[0].is_established() }
+
+pub fn Peer.send_message(mut p: Peer, now: u64, channel: u16, kind: rtc.sctp.Kind, data: [u8]) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error, rtc.sctp.Refused } {
+    if p.data.is_empty() || p.over { fail rtc.sctp.Refused.NotOpen }
+    p.data[0].send(now, channel, kind, data)?
+    p.pump(now)?
+}
+
+/// The bytes of a channel that wait to go out for the first time.
+pub fn Peer.buffered(p: Peer, channel: u16) -> u64 { if p.data.is_empty() { 0 } else { p.data[0].buffered(channel) } }
+
+/// Sets when the event `Low` comes for a channel: when `buffered` falls to `bytes` or below it.
+pub fn Peer.set_low(mut p: Peer, channel: u16, bytes: u64) { if !p.data.is_empty() { p.data[0].set_low(channel, bytes) } }
+
+pub fn Peer.close_channel(mut p: Peer, now: u64, channel: u16) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    if !p.data.is_empty() { p.data[0].close(now, channel) }
+    p.pump(now)?
+}
+
+/// Asks the other side to end the connection too, after all messages that were sent so far. Unlike the
+/// message of `close`, this is sent again when it gets lost. `Data(.Ended)` tells that the other side
+/// knows. Gives false when there is nobody to ask.
+pub fn Peer.finish(mut p: Peer, now: u64) -> bool needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    if p.over || p.path_lost || p.data.is_empty() || !p.data[0].is_up() { return false }
+    p.data[0].shutdown(now)
+    p.pump(now)?
+    true
+}
+
+/// Ends the connection at once. The other side hears it when the last datagrams reach it. Relays are
+/// told to end their allocations: the caller sends what `poll_server` has, and may go on until
+/// `releasing` is false.
+pub fn Peer.close(mut p: Peer, now: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    if !p.over {
+        for d in mut p.secure { d.close() }
+        p.pump(now)?
+        p.end()
+    }
+    p.release(now)?
+}
+
+/// Releases the keys. No media can go either way after it.
+priv fn Peer.end(mut p: Peer) needs { rtc.crypto.Primitives } {
+    p.over = true
+    let open = std.mem.take(mut p.media)
+    for m in move open {
+        m.outward.close()
+        m.inward.close()
+    }
+}
+
+pub fn Peer.poll_transmit(mut p: Peer) -> Option<rtc.ice.Transmit> { p.out.pop_front() }
+
+pub fn Peer.poll_event(mut p: Peer) -> Option<Event> { p.events.pop_front() }
+
+/// When `handle_timeout` has something to do. A time in the past means: now.
+pub fn Peer.deadline(p: Peer) -> Option<u64> { sooner(p.connection_deadline(), p.server_deadline()) }
+
+priv fn Peer.connection_deadline(p: Peer) -> Option<u64> {
+    if p.over { return .None }
+    let t = p.agent.deadline()
+    for d in p.secure { t = sooner(t, d.deadline()) }
+    if p.path_lost { return t }
+    for d in p.data { t = sooner(t, d.deadline()) }
+    if p.media.is_empty() { return t }
+    t = sooner(sooner(t, p.sender.deadline()), p.arrivals.deadline())
+    for r in p.receivers { t = sooner(t, r.deadline()) }
+    if !p.receivers.is_empty() { t = sooner(t, .Some(p.reports.deadline())) }
+    t
+}
+
+fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(std.num.min(x, y))
+}
+
+pub fn Peer.handle_timeout(mut p: Peer, now: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    p.server_timeout(now)?
+    if p.over { return }
+    if p.agent.deadline() is .Some(t) && t <= now { p.agent.handle_timeout(now)? }
+    for d in mut p.secure { d.handle_timeout(now) }
+    if !p.path_lost {
+        for d in mut p.data { if d.deadline() is .Some(t) && t <= now { d.handle_timeout(now) } }
+    }
+    p.pump(now)?
+}
+
+/// Takes in a datagram that arrived at the socket with address `local`.
+pub fn Peer.handle_packet(mut p: Peer, now: u64, local: std.sys.SocketAddr, from: std.sys.SocketAddr, packet: [u8]) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    // With `relay_only`, an answer from our own address would give it away.
+    if p.config.relay_only { return }
+    p.arrived(now, local, from, packet)?
+}
+
+/// A datagram of the other side, at a socket or at a relayed address.
+fn Peer.arrived(mut p: Peer, now: u64, local: std.sys.SocketAddr, from: std.sys.SocketAddr, packet: [u8]) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    if p.over { return }
+    p.stats.datagrams += 1
+    let kind = rtc.rtp.classify(packet) ?? {
+        p.stats.dropped += 1
+        return
+    }
+    match kind {
+        .Stun => { if !p.agent.handle_packet(now, local, from, packet)? { p.stats.dropped += 1 } }
+        .Dtls => {
+            if p.started { for d in mut p.secure { d.handle_packet(now, packet) } }
+            else if p.greeting.len() < MAX_GREETING { p.greeting.push(packet.to_vec()) }
+            else { p.stats.dropped += 1 }
+        }
+        .Rtp | .Rtcp => {
+            if p.media.is_empty() {
+                if p.early.len() < MAX_EARLY { p.early.push(packet.to_vec()) } else { p.stats.dropped += 1 }
+            } else {
+                p.receive_media(now, kind == rtc.rtp.Protocol.Rtcp, packet.to_vec())
+            }
+        }
+        .TurnChannel => p.stats.dropped += 1
+    }
+    p.pump(now)?
+}
+
+priv fn Peer.receive_media(mut p: Peer, now: u64, rtcp: bool, move packet: Vec<u8>) needs { rtc.crypto.Primitives } {
+    let bytes = packet
+    if rtcp {
+        if (try p.media[0].inward.unprotect_rtcp(mut bytes)) is .Err(_) {
+            p.stats.dropped += 1
+            return
+        }
+        let .Ok(reports) = try rtc.rtp.parse_rtcp(bytes) else {
+            p.stats.dropped += 1
+            return
+        }
+        for x in reports {
+            if x is .SenderReport { ssrc, info } { for r in mut p.receivers { r.sender_report(now, ssrc, info) } }
+        }
+        p.sender.receive_rtcp(now, reports)
+        return
+    }
+    if (try p.media[0].inward.unprotect(mut bytes)) is .Err(_) {
+        p.stats.dropped += 1
+        return
+    }
+    let .Ok(parsed) = try rtc.rtp.parse(bytes, p.config.extensions) else {
+        p.stats.dropped += 1
+        return
+    }
+    if parsed.header.transport_sequence is .Some(n) {
+        p.arrivals.add(now, n)
+        p.heard = parsed.header.ssrc
+    }
+    for r in mut p.receivers { if r.wants(parsed.header.ssrc) { r.receive(now, bytes, parsed) } }
+}
+
+/// Moves everything that waits between the layers, until nothing is left to move.
+priv fn Peer.pump(mut p: Peer, now: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    if p.over { return }
+    while p.agent.poll_event() is .Some(e) { p.path_news(now, e) }
+    for i in 0..p.secure.len() {
+        while p.secure[i].poll_event() is .Some(e) { p.secure_news(now, e)? }
+        while p.secure[i].poll_data() is .Some(record) {
+            for d in mut p.data { let _ = d.handle_packet(now, record)? }
+        }
+    }
+    while p.agent.poll_transmit() is .Some(t) { p.emit(now, t) }
+    if !p.over {
+        p.send_data(now)
+        p.send_media(now)
+    }
+    if p.agent.path(now) is .Some(path) {
+        for i in 0..p.secure.len() { while p.secure[i].poll_transmit() is .Some(packet) { p.send_on(now, path, packet) } }
+    }
+    p.serve(now)?
+}
+
+priv fn Peer.send_on(mut p: Peer, now: u64, path: rtc.ice.Path, move packet: Vec<u8>) needs { rtc.crypto.Primitives } {
+    p.emit(now, rtc.ice.Transmit { path, packet })
+}
+
+priv fn Peer.path_news(mut p: Peer, now: u64, e: rtc.ice.Event) needs { rtc.crypto.Primitives } {
+    match e {
+        .PathChanged(path) => {
+            // A channel makes each datagram of a relayed path 32 bytes shorter.
+            if p.relay_at(path.local) is .Some(i) {
+                if (try p.servers[i].relays[0].bind(now, path.remote)) is .Err(_) { p.stats.dropped += 1 }
+            }
+            let rtt = p.agent.rtt(now)
+            for d in mut p.secure {
+                if rtt is .Some(t) { d.set_rtt(t) }
+                d.start(now)
+                for packet in p.greeting { d.handle_packet(now, packet) }
+            }
+            p.greeting.clear()
+            p.started = true
+            if p.path_lost && !p.media.is_empty() { p.sender.resume(now) }
+            p.path_lost = false
+            p.events.push_back(.PathChanged(path))
+        }
+        .ConsentLost | .Failed => {
+            p.path_lost = true
+            p.events.push_back(.Failed(.NoPath))
+        }
+    }
+}
+
+priv fn Peer.secure_news(mut p: Peer, now: u64, e: rtc.dtls.Event) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    match e {
+        .Connected => {
+            let .Some(remote) = p.remote else { return }
+            if p.secure[0].srtp_keys() is .Some(k) && rtc.srtp.Profile.from_id(k.profile) is .Some(profile) {
+                let outward = rtc.srtp.Session.new(profile, k.local_key, k.local_salt) catch { _ => fail rtc.crypto.Error.Internal }
+                let inward = rtc.srtp.Session.new(profile, k.remote_key, k.remote_salt) catch { _ => fail rtc.crypto.Error.Internal }
+                p.media.push(Open { outward, inward })
+            }
+            let association = rtc.sctp.Association.new(remote.role == rtc.dtls.Role.Client, p.random.block()?, rtc.sctp.Config {
+                port: remote.sctp_port, mtu: rtc.dtls.MTU - rtc.dtls.OVERHEAD, max_message: p.config.max_message
+                peer_max_message: remote.max_message, ack_delay: 20_000, min_rto: 200_000, max_rto: 10_000_000
+            })?
+            association.connect(now)
+            p.data.push(association)
+            p.events.push_back(.Connected)
+            let early = std.mem.take(mut p.early)
+            if !p.media.is_empty() {
+                for packet in early { p.receive_media(now, rtc.rtp.classify(packet) == .Some(rtc.rtp.Protocol.Rtcp), packet.clone()) }
+            }
+        }
+        .Closed => {
+            p.events.push_back(.Closed)
+            p.end()
+        }
+        .Failed(why) => {
+            p.events.push_back(.Failed(.Handshake(why)))
+            p.end()
+        }
+    }
+}
+
+priv fn Peer.send_data(mut p: Peer, now: u64) needs { rtc.crypto.Primitives } {
+    // What arrived counts, also when the way back is gone.
+    for i in 0..p.data.len() { while p.data[i].poll_event() is .Some(e) { p.events.push_back(.Data(e)) } }
+    // Without a path the data stays with SCTP, whose timers stand still until there is one.
+    if p.path_lost { return }
+    for i in 0..p.data.len() {
+        while p.data[i].poll_transmit(now) is .Some(packet) {
+            // The other side sees a failure as a loss, and SCTP repeats it.
+            if (try p.secure[0].send(packet)) is .Err(_) { p.stats.dropped += 1 }
+        }
+        while p.data[i].poll_event() is .Some(e) { p.events.push_back(.Data(e)) }
+    }
+}
+
+priv fn Peer.send_media(mut p: Peer, now: u64) needs { rtc.crypto.Primitives } {
+    if p.media.is_empty() { return }
+    for i in 0..p.receivers.len() {
+        while p.receivers[i].next_frame() is .Some(frame) { p.events.push_back(.Frame { receiver: i, frame }) }
+    }
+    let path = p.agent.path(now) ?? {
+        while p.sender.next_event() is .Some(e) { p.events.push_back(.Media(e)) }
+        return
+    }
+    if p.path_lost { return }
+    if p.agent.rtt(now) is .Some(rtt) {
+        p.sender.set_rtt(rtt)
+        for r in mut p.receivers { r.set_rtt(rtt) }
+    }
+    for packet in p.sender.poll(now) { p.protect(now, path, packet.rtcp, packet.bytes.clone()) }
+    while p.sender.next_event() is .Some(e) { p.events.push_back(.Media(e)) }
+
+    let feedback: Vec<rtc.rtp.Rtcp> = []
+    for r in mut p.receivers { for x in r.poll(now) { feedback.push(x.clone()) } }
+    while p.arrivals.poll(now, p.ssrc, p.heard) is .Some(f) { feedback.push(.Transport(f)) }
+    if !p.receivers.is_empty() && p.reports.due(now) {
+        let blocks: Vec<rtc.rtp.ReportBlock> = []
+        for r in mut p.receivers { for b in r.reports(now) { blocks.push(b) } }
+        for x in rtc.rtp.receiver_report(p.ssrc, p.cname, blocks) { feedback.push(x.clone()) }
+    }
+    // Several messages share a datagram as long as they fit.
+    let bytes: Vec<u8> = []
+    for x in feedback {
+        let one: Vec<u8> = []
+        rtc.rtp.write_rtcp(mut one, x)
+        if bytes.len() > 0 && bytes.len() + one.len() + 20 > rtc.dtls.MTU {
+            p.protect(now, path, true, std.mem.take(mut bytes))
+        }
+        bytes.push_bytes(one)
+    }
+    if bytes.len() > 0 { p.protect(now, path, true, bytes) }
+}
+
+/// Encrypts a packet and queues it.
+priv fn Peer.protect(mut p: Peer, now: u64, path: rtc.ice.Path, rtcp: bool, move bytes: Vec<u8>) needs { rtc.crypto.Primitives } {
+    let packet = bytes
+    let done = if rtcp { try p.media[0].outward.protect_rtcp(mut packet) } else { try p.media[0].outward.protect(mut packet) }
+    if done is .Err(_) {
+        p.stats.dropped += 1
+        return
+    }
+    p.send_on(now, path, packet)
+}

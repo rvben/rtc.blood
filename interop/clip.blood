@@ -1,0 +1,53 @@
+/// An H.264 stream from a file, cut into frames.
+namespace interop
+
+struct Clip { data: Vec<u8>, frames: Vec<rtc.rtp.Span>, keyframes: Vec<bool> }
+
+fn Clip.read(path: str) -> Clip needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let data: Vec<u8> = []
+    data.push_bytes(std.sys.Fs.read_regular_bounded(path, 268_435_456)?.view_of())
+    let clip = Clip { data: [], frames: [], keyframes: [] }
+    let units = rtc.rtp.nal_units(data)
+    let start: Option<u64> = .None
+    let has_picture = false
+    let keyframe = false
+    for u in units {
+        let kind = data[u.start] & 31
+        let picture = kind == 1 || kind == 5
+        // A picture starts with its first macroblock, or with the parameters before it.
+        let begins = if picture { u.end > u.start + 1 && data[u.start + 1] >= 0x80 } else { kind >= 6 && kind <= 9 }
+        if begins && has_picture {
+            clip.frames.push(rtc.rtp.Span { start: start ?? 0, end: mark_of(data, u.start) })
+            clip.keyframes.push(keyframe)
+            start = .None
+            has_picture = false
+            keyframe = false
+        }
+        if start is .None { start = .Some(mark_of(data, u.start)) }
+        has_picture = has_picture || picture
+        keyframe = keyframe || kind == 5
+    }
+    if has_picture {
+        clip.frames.push(rtc.rtp.Span { start: start ?? 0, end: data.len() })
+        clip.keyframes.push(keyframe)
+    }
+    if clip.frames.is_empty() || !clip.keyframes[0] { fail std.Malformed { at: 0 } }
+    clip.data = data
+    clip
+}
+
+/// Where the start code before a unit begins.
+priv fn mark_of(data: [u8], unit: u64) -> u64 {
+    if unit >= 4 && data[unit - 4] == 0 { unit - 4 } else { unit - 3 }
+}
+
+fn Clip.frame(c: Clip, i: u64) -> [u8] { c.data[c.frames[i].start..c.frames[i].end] }
+
+/// Whether two streams hold the same units. The start codes in between may differ.
+fn same_units(a: [u8], b: [u8]) -> bool {
+    let x = rtc.rtp.nal_units(a)
+    let y = rtc.rtp.nal_units(b)
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() { if a[x[i].start..x[i].end] != b[y[i].start..y[i].end] { return false } }
+    true
+}

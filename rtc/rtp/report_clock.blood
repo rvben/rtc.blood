@@ -1,0 +1,27 @@
+/// Decides when to send the regular reports (RFC 3550 section 6.2 and appendix A.7, simplified for
+/// two participants).
+namespace rtc.rtp
+
+/// The mean time between two reports. RFC 3550 section 6.2 allows less than its 5 seconds when the
+/// rate of the session is high, and RFC 4585 section 3.4 lifts the minimum for feedback.
+priv const INTERVAL: u64 = 1_000_000
+
+pub struct ReportClock { next: u64, dice: std.rand.Rng }
+
+/// `seed` keeps reports of different streams apart. It need not be secret.
+pub fn ReportClock.new(now: u64, seed: u64) -> ReportClock { ReportClock { next: now, dice: std.rand.seeded(seed) } }
+
+pub fn ReportClock.deadline(c: ReportClock) -> u64 { c.next }
+
+/// True when a report is due. Sets the time for the next one, between half and one and a half of
+/// the mean interval from now.
+pub fn ReportClock.due(mut c: ReportClock, now: u64) -> bool {
+    if now < c.next { return false }
+    c.next = now + INTERVAL / 2 + c.dice.below(INTERVAL)
+    true
+}
+
+/// The report of a side that sends nothing. More than 31 blocks are cut off.
+pub fn receiver_report(local: u32, cname: str, blocks: Vec<ReportBlock>) -> Vec<Rtcp> {
+    [.ReceiverReport { ssrc: local, reports: blocks.clone() }, .Names([Name { ssrc: local, cname: cname.clone() }])]
+}

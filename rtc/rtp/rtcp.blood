@@ -1,0 +1,380 @@
+/// RTCP packets: RFC 3550 section 6, feedback of RFC 4585 and RFC 5104, transport-wide feedback and
+/// REMB. Compound packets and packets of reduced size (RFC 5506) are read and written alike.
+namespace rtc.rtp
+
+/// What a receiver says about one stream (RFC 3550 section 6.4.1).
+@derive(Copy, Eq, Show)
+pub struct ReportBlock {
+    pub ssrc: u32
+    /// Lost packets since the last report, out of 256.
+    pub fraction_lost: u8
+    /// Lost packets in all: 24 bits with a sign.
+    pub lost: i32
+    /// The highest sequence number, with the count of wraps in the upper 16 bits.
+    pub highest: u32
+    /// In units of the RTP timestamp.
+    pub jitter: u32
+    /// The middle 32 bits of the NTP time in the last sender report. 0 when there was none.
+    pub last_sender_report: u32
+    /// The time since that report, in steps of 1/65536 second.
+    pub delay: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct SenderInfo { pub ntp: u64, pub rtp: u32, pub packets: u32, pub octets: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct FullIntraRequest { pub ssrc: u32, pub number: u8 }
+
+/// A limit on the bit rate of a stream (RFC 5104 section 4.2.1).
+@derive(Copy, Eq, Show)
+pub struct RateLimit {
+    pub ssrc: u32
+    pub bitrate: u64
+    /// Bytes per packet that the limit counts on top of RTP.
+    pub overhead: u16
+}
+
+@derive(Eq, Show)
+pub enum Rtcp {
+    SenderReport { ssrc: u32, info: SenderInfo, reports: Vec<ReportBlock> }
+    ReceiverReport { ssrc: u32, reports: Vec<ReportBlock> }
+    /// The canonical names of streams. Other description items are skipped.
+    Names(Vec<Name>)
+    Bye(Vec<u32>)
+    Nack { sender: u32, media: u32, lost: Vec<u16> }
+    PictureLoss { sender: u32, media: u32 }
+    IntraRequest { sender: u32, requests: Vec<FullIntraRequest> }
+    /// TMMBR: asks the sender of each listed stream to stay within a limit.
+    LimitRequest { sender: u32, limits: Vec<RateLimit> }
+    /// TMMBN: says which limits are in force. Each entry names the one who asked for it.
+    LimitNotice { sender: u32, limits: Vec<RateLimit> }
+    Transport(TransportFeedback)
+    /// REMB: the receiver's own estimate for the listed streams together.
+    Estimate { sender: u32, bitrate: u64, streams: Vec<u32> }
+}
+
+@derive(Eq, Show)
+pub struct Name { pub ssrc: u32, pub cname: str }
+
+priv const SR: u8 = 200
+priv const RR: u8 = 201
+priv const SDES: u8 = 202
+priv const BYE: u8 = 203
+priv const RTPFB: u8 = 205
+priv const PSFB: u8 = 206
+priv const REMB: u32 = 0x5245_4d42
+
+/// Reads all packets in a datagram. Types we do not know are skipped. One malformed packet makes
+/// the whole datagram fail.
+pub fn parse_rtcp(datagram: [u8]) -> Vec<Rtcp> fails { Error } {
+    let out: Vec<Rtcp> = []
+    let r = std.bytes.Reader.new(datagram)
+    if r.is_empty() { fail Error.Malformed }
+    while !r.is_empty() {
+        let first = r.u8() ?? fail Error.Malformed
+        let kind = r.u8() ?? fail Error.Malformed
+        let words = r.u16_be() ?? fail Error.Malformed
+        let whole = r.take(words.to_u64() * 4) ?? fail Error.Malformed
+        if first >> 6 != 2 { fail Error.Malformed }
+        let end = whole.len()
+        if (first & 0x20) != 0 {
+            if end == 0 { fail Error.Malformed }
+            let padding = whole[end - 1].to_u64()
+            if padding == 0 || padding > end { fail Error.Malformed }
+            end -= padding
+        }
+        if parse_one(first & 0x1f, kind, whole[0..end])? is .Some(p) { out.push(p) }
+    }
+    out
+}
+
+/// Reads one packet without its first four bytes. `.None` for a type that we do not know.
+priv fn parse_one(count: u8, kind: u8, body: [u8]) -> Option<Rtcp> fails { Error } {
+    let r = std.bytes.Reader.new(body)
+    match kind {
+        200 => {
+            let ssrc = r.u32_be() ?? fail Error.Malformed
+            let ntp = r.u64_be() ?? fail Error.Malformed
+            let rtp = r.u32_be() ?? fail Error.Malformed
+            let packets = r.u32_be() ?? fail Error.Malformed
+            let octets = r.u32_be() ?? fail Error.Malformed
+            let reports = read_reports(mut r, count)?
+            .Some(.SenderReport { ssrc, info: SenderInfo { ntp, rtp, packets, octets }, reports })
+        }
+        201 => {
+            let ssrc = r.u32_be() ?? fail Error.Malformed
+            let reports = read_reports(mut r, count)?
+            .Some(.ReceiverReport { ssrc, reports })
+        }
+        202 => .Some(.Names(read_names(mut r, count)?))
+        203 => {
+            let streams: Vec<u32> = []
+            for _ in 0..count { streams.push(r.u32_be() ?? fail Error.Malformed) }
+            .Some(.Bye(streams))
+        }
+        205 | 206 => {
+            let sender = r.u32_be() ?? fail Error.Malformed
+            let media = r.u32_be() ?? fail Error.Malformed
+            read_feedback(count, kind, sender, media, body[8..body.len()])?
+        }
+        _ => .None
+    }
+}
+
+priv fn read_reports(mut r: std.bytes.Reader, count: u8) -> Vec<ReportBlock> fails { Error } {
+    let out: Vec<ReportBlock> = []
+    for _ in 0..count {
+        let ssrc = r.u32_be() ?? fail Error.Malformed
+        let losses = r.u32_be() ?? fail Error.Malformed
+        let highest = r.u32_be() ?? fail Error.Malformed
+        let jitter = r.u32_be() ?? fail Error.Malformed
+        let last_sender_report = r.u32_be() ?? fail Error.Malformed
+        let delay = r.u32_be() ?? fail Error.Malformed
+        let raw = (losses & 0xff_ffff).to_i32()
+        let lost = if raw >= 0x80_0000 { raw - 0x100_0000 } else { raw }
+        out.push(ReportBlock { ssrc, fraction_lost: (losses >> 24).to_u8(), lost, highest, jitter, last_sender_report, delay })
+    }
+    out
+}
+
+/// RFC 3550 section 6.5.
+priv fn read_names(mut r: std.bytes.Reader, count: u8) -> Vec<Name> fails { Error } {
+    let out: Vec<Name> = []
+    for _ in 0..count {
+        let ssrc = r.u32_be() ?? fail Error.Malformed
+        while true {
+            let item = r.u8() ?? fail Error.Malformed
+            if item == 0 {
+                // The list ends with one or more zeros, up to the next multiple of four bytes.
+                while r.pos() % 4 != 0 { let _ = r.u8() ?? fail Error.Malformed }
+                break
+            }
+            let len = r.u8() ?? fail Error.Malformed
+            let value = r.take(len.to_u64()) ?? fail Error.Malformed
+            if item == 1 {
+                let text = std.bytes.Bytes.new()
+                text.push_bytes(value)
+                let cname = text.to_str() catch { _ => fail Error.Malformed }
+                out.push(Name { ssrc, cname })
+            }
+        }
+    }
+    out
+}
+
+priv fn read_feedback(format: u8, kind: u8, sender: u32, media: u32, body: [u8]) -> Option<Rtcp> fails { Error } {
+    let r = std.bytes.Reader.new(body)
+    match (kind, format) {
+        (205, 1) => {
+            let lost: Vec<u16> = []
+            while !r.is_empty() {
+                let first = r.u16_be() ?? fail Error.Malformed
+                let more = r.u16_be() ?? fail Error.Malformed
+                lost.push(first)
+                for i in 0..16u16 { if (more >> i) & 1 == 1 { lost.push(nth(first, i.to_u64() + 1)) } }
+            }
+            .Some(.Nack { sender, media, lost })
+        }
+        (205, 3) => .Some(.LimitRequest { sender, limits: read_limits(mut r)? })
+        (205, 4) => .Some(.LimitNotice { sender, limits: read_limits(mut r)? })
+        (205, 15) => .Some(.Transport(read_transport(sender, media, body)?))
+        (206, 1) => .Some(.PictureLoss { sender, media })
+        (206, 4) => {
+            let requests: Vec<FullIntraRequest> = []
+            while !r.is_empty() {
+                let ssrc = r.u32_be() ?? fail Error.Malformed
+                let rest = r.u32_be() ?? fail Error.Malformed
+                requests.push(FullIntraRequest { ssrc, number: (rest >> 24).to_u8() })
+            }
+            .Some(.IntraRequest { sender, requests })
+        }
+        (206, 15) => {
+            // The type is for any application, so other contents are not an error.
+            let .Some(name) = r.u32_be() else { return .None }
+            if name != REMB { return .None }
+            let rate = r.u32_be() ?? fail Error.Malformed
+            let streams: Vec<u32> = []
+            for _ in 0..rate >> 24 { streams.push(r.u32_be() ?? fail Error.Malformed) }
+            .Some(.Estimate { sender, bitrate: scaled(rate & 0x3_ffff, (rate >> 18) & 0x3f), streams })
+        }
+        _ => .None
+    }
+}
+
+priv fn read_limits(mut r: std.bytes.Reader) -> Vec<RateLimit> fails { Error } {
+    let out: Vec<RateLimit> = []
+    while !r.is_empty() {
+        let ssrc = r.u32_be() ?? fail Error.Malformed
+        let word = r.u32_be() ?? fail Error.Malformed
+        out.push(RateLimit { ssrc, bitrate: scaled((word >> 9) & 0x1_ffff, word >> 26), overhead: (word & 0x1ff).to_u16() })
+    }
+    out
+}
+
+/// More than any link has. Rates above it are read as this, so that sums cannot overflow.
+pub const MAX_BITRATE: u64 = 0x100_0000_0000
+
+/// `mantissa` times two to the power of `exponent`.
+priv fn scaled(mantissa: u32, exponent: u32) -> u64 {
+    if mantissa == 0 { return 0 }
+    if exponent >= 40 { return MAX_BITRATE }
+    std.num.min(mantissa.to_u64() << exponent.to_u64(), MAX_BITRATE)
+}
+
+/// The largest value with a mantissa of `bits` bits that is not above `rate`, with its exponent in
+/// front of the mantissa.
+priv fn unscaled(rate: u64, bits: u32) -> u32 {
+    let mantissa = rate
+    let exponent = 0u32
+    while mantissa >> bits.to_u64() != 0 {
+        mantissa >>= 1
+        exponent += 1
+    }
+    (exponent << bits) | mantissa.to_u32()
+}
+
+/// Appends one packet. Several in a row make a compound packet, which has to start with a report
+/// unless the other side accepts reduced size.
+///
+/// Lists that are longer than the format can hold are cut off: 31 reports, names or streams.
+pub fn write_rtcp(mut out: Vec<u8>, p: Rtcp) {
+    let start = out.len()
+    match p {
+        .SenderReport { ssrc, info, reports } => {
+            open(mut out, count_of(reports.len()), SR)
+            out.push_u32_be(ssrc)
+            out.push_u64_be(info.ntp)
+            out.push_u32_be(info.rtp)
+            out.push_u32_be(info.packets)
+            out.push_u32_be(info.octets)
+            write_reports(mut out, reports)
+        }
+        .ReceiverReport { ssrc, reports } => {
+            open(mut out, count_of(reports.len()), RR)
+            out.push_u32_be(ssrc)
+            write_reports(mut out, reports)
+        }
+        .Names(names) => {
+            open(mut out, count_of(names.len()), SDES)
+            for i in 0..count_of(names.len()).to_u64() {
+                out.push_u32_be(names[i].ssrc)
+                let text = std.bytes.of_str(names[i].cname)
+                let len = std.num.min(text.len(), 255u64)
+                out.push_byte(1)
+                out.push_byte(len.to_u8())
+                out.push_bytes(text[0..len])
+                out.push_byte(0)
+                while (out.len() - start) % 4 != 0 { out.push_byte(0) }
+            }
+        }
+        .Bye(streams) => {
+            open(mut out, count_of(streams.len()), BYE)
+            for i in 0..count_of(streams.len()).to_u64() { out.push_u32_be(streams[i]) }
+        }
+        .Nack { sender, media, lost } => {
+            open_feedback(mut out, 1, RTPFB, sender, media)
+            write_lost(mut out, lost)
+        }
+        .PictureLoss { sender, media } => open_feedback(mut out, 1, PSFB, sender, media)
+        .IntraRequest { sender, requests } => {
+            open_feedback(mut out, 4, PSFB, sender, 0)
+            for q in requests {
+                out.push_u32_be(q.ssrc)
+                out.push_u32_be(q.number.to_u32() << 24)
+            }
+        }
+        .LimitRequest { sender, limits } => {
+            open_feedback(mut out, 3, RTPFB, sender, 0)
+            write_limits(mut out, limits)
+        }
+        .LimitNotice { sender, limits } => {
+            open_feedback(mut out, 4, RTPFB, sender, 0)
+            write_limits(mut out, limits)
+        }
+        .Transport(f) => {
+            open_feedback(mut out, 15, RTPFB, f.sender, f.media)
+            write_transport(mut out, f)
+            let excess = (out.len() - start) % 4
+            if excess != 0 {
+                let padding = 4 - excess
+                for _ in 1..padding { out.push_byte(0) }
+                out.push_byte(padding.to_u8())
+                out[start] |= 0x20
+            }
+        }
+        .Estimate { sender, bitrate, streams } => {
+            open_feedback(mut out, 15, PSFB, sender, 0)
+            out.push_u32_be(REMB)
+            let n = std.num.min(streams.len(), 255u64)
+            out.push_u32_be((n.to_u32() << 24) | unscaled(std.num.min(bitrate, MAX_BITRATE), 18))
+            for i in 0..n { out.push_u32_be(streams[i]) }
+        }
+    }
+    out.put_u16_be(start + 2, std.num.min((out.len() - start) / 4 - 1, 0xffffu64).to_u16())
+}
+
+priv fn count_of(len: u64) -> u8 { std.num.min(len, 31u64).to_u8() }
+
+/// The first four bytes. The length is filled in at the end.
+priv fn open(mut out: Vec<u8>, count: u8, kind: u8) {
+    out.push_byte(0x80 | count)
+    out.push_byte(kind)
+    out.push_u16_be(0)
+}
+
+priv fn open_feedback(mut out: Vec<u8>, format: u8, kind: u8, sender: u32, media: u32) {
+    open(mut out, format, kind)
+    out.push_u32_be(sender)
+    out.push_u32_be(media)
+}
+
+priv fn write_reports(mut out: Vec<u8>, reports: Vec<ReportBlock>) {
+    for i in 0..count_of(reports.len()).to_u64() {
+        let b = reports[i]
+        let lost = std.num.clamp(b.lost, -0x80_0000i32, 0x7f_ffffi32)
+        let raw = (if lost < 0 { lost + 0x100_0000 } else { lost }).to_u32()
+        out.push_u32_be(b.ssrc)
+        out.push_u32_be((b.fraction_lost.to_u32() << 24) | raw)
+        out.push_u32_be(b.highest)
+        out.push_u32_be(b.jitter)
+        out.push_u32_be(b.last_sender_report)
+        out.push_u32_be(b.delay)
+    }
+}
+
+/// Each entry names one packet and which of the next 16 are lost too (RFC 4585 section 6.2.1).
+priv fn write_lost(mut out: Vec<u8>, lost: Vec<u16>) {
+    let i = 0u64
+    while i < lost.len() {
+        let first = lost[i]
+        let more = 0u16
+        let last = 0u64
+        i += 1
+        while i < lost.len() {
+            let ahead = distance(lost[i], first)
+            if ahead <= last || ahead > 16 { break }
+            more |= 1u16 << (ahead - 1).to_u16()
+            last = ahead
+            i += 1
+        }
+        out.push_u16_be(first)
+        out.push_u16_be(more)
+    }
+}
+
+priv fn write_limits(mut out: Vec<u8>, limits: Vec<RateLimit>) {
+    for l in limits {
+        out.push_u32_be(l.ssrc)
+        out.push_u32_be((unscaled(std.num.min(l.bitrate, MAX_BITRATE), 17) << 9) | std.num.min(l.overhead, 0x1ffu16).to_u32())
+    }
+}
+
+/// The NTP form of a moment in microseconds: seconds with 32 fractional bits. RFC 3550 section 4
+/// allows a clock that did not start in 1900.
+pub fn ntp_of(now: u64) -> u64 {
+    (((now / 1_000_000) & 0xffff_ffff) << 32) | (((now % 1_000_000) << 32) / 1_000_000)
+}
+
+/// The middle 32 bits of an NTP time, which reports refer to.
+pub fn ntp_middle(ntp: u64) -> u32 { ((ntp >> 16) & 0xffff_ffff).to_u32() }

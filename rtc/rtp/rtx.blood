@@ -1,0 +1,17 @@
+/// Retransmission in a stream of its own (RFC 4588 section 4). The payload is the original one after
+/// its sequence number.
+namespace rtc.rtp
+
+/// The stream that carries the retransmissions of another one.
+@derive(Copy, Eq, Show)
+pub struct Rtx { pub ssrc: u32, pub payload_type: u8 }
+
+/// The original sequence number, and where the original payload is. `.None` for a packet without
+/// contents, which senders use as padding.
+pub fn original_of(packet: [u8], payload: Span) -> Option<(u16, Span)> {
+    let p = payload.of(packet)
+    if p.len() < 2 { return .None }
+    .Some(((p[0].to_u16() << 8) | p[1].to_u16(), Span { start: payload.start + 2, end: payload.end }))
+}
+
+pub fn original_bytes(sequence: u16) -> [u8; 2] { [(sequence >> 8).to_u8(), (sequence & 0xff).to_u8()] }

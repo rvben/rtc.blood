@@ -1,0 +1,71 @@
+/// The packets that a receiver waits for and asks for again (RFC 4585 section 6.2.1).
+namespace rtc.rtp
+
+/// A longer list than this means an outage, which a keyframe repairs sooner.
+pub const MAX_MISSING: u64 = 1000
+/// The shortest time between two requests for the same packet.
+priv const MIN_RETRY: u64 = 10_000
+priv const PER_MESSAGE: u64 = 250
+
+@derive(Copy)
+priv struct Missing {
+    sequence: u64
+    /// When its absence showed.
+    since: u64
+    ask_at: u64
+}
+
+pub struct MissingList {
+    /// In order of sequence number, and so of `since`.
+    list: Vec<Missing>
+}
+
+pub fn MissingList.new() -> MissingList { MissingList { list: [] } }
+
+pub fn MissingList.len(m: MissingList) -> u64 { m.list.len() }
+
+/// Adds the packets `from..to`, which come after all that are in the list. False when there are too
+/// many; the list stays as it was.
+pub fn MissingList.add(mut m: MissingList, now: u64, from: u64, to: u64) -> bool {
+    if to - from > MAX_MISSING - m.list.len() { return false }
+    for sequence in from..to { m.list.push(Missing { sequence, since: now, ask_at: now }) }
+    true
+}
+
+pub fn MissingList.arrived(mut m: MissingList, sequence: u64) {
+    if m.list.find_index({ x => x.sequence == sequence }) is .Some(i) { let _ = m.list.try_remove(i) }
+}
+
+pub fn MissingList.drop_below(mut m: MissingList, sequence: u64) {
+    m.list.retain({ x => x.sequence >= sequence })
+}
+
+/// The packets to ask for now, for one message. Call until it returns none.
+pub fn MissingList.due(mut m: MissingList, now: u64, rtt: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for i in 0..m.list.len() {
+        if m.list[i].ask_at > now { continue }
+        if out.len() == PER_MESSAGE { break }
+        out.push((m.list[i].sequence & 0xffff).to_u16())
+        // The answer takes a round trip, and some time in the sender's queue.
+        m.list[i].ask_at = now + std.num.max(rtt + rtt / 4, MIN_RETRY)
+    }
+    out
+}
+
+/// The last packet that has been missing for longer than `patience`.
+pub fn MissingList.expired(m: MissingList, now: u64, patience: u64) -> Option<u64> {
+    let last: Option<u64> = .None
+    for x in m.list {
+        if x.since + patience > now { break }
+        last = .Some(x.sequence)
+    }
+    last
+}
+
+pub fn MissingList.deadline(m: MissingList, patience: u64) -> Option<u64> {
+    if m.list.is_empty() { return .None }
+    let first = m.list[0].since + patience
+    for x in m.list { first = std.num.min(first, x.ask_at) }
+    .Some(first)
+}

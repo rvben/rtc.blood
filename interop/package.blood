@@ -1,0 +1,10 @@
+/// `interop`: runs `rtc` over real sockets against other implementations: str0m and browsers.
+Package {
+    name: "interop"
+    src: "."
+    caps: [.Stdio, .Net, .Clock, .Random, .Env, .Fs]
+    deps: [
+        Dep { name: "rtc" }
+        Dep { name: "rtc.openssl", allow_ffi: true }
+    ]
+}

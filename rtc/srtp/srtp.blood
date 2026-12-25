@@ -1,0 +1,373 @@
+/// SRTP and SRTCP (RFC 3711) with AES-GCM (RFC 7714) and AES counter mode with HMAC-SHA1.
+namespace rtc.srtp
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The bytes do not follow the format.
+    Malformed
+    /// The packet was not made with our key, or was changed on the way.
+    Unauthentic
+    /// The packet arrived before, or is too old to tell.
+    Replayed
+    /// More streams than one session keeps state for.
+    TooManyStreams
+    /// The key has protected as many packets as it safely can.
+    Exhausted
+    /// The key or salt has the wrong length.
+    BadKey
+    /// The cryptographic provider failed.
+    Crypto
+}
+
+/// The protection profiles of DTLS-SRTP that we offer.
+@derive(Copy, Eq, Show)
+pub enum Profile { Aes128CmSha1_80, AeadAes128Gcm, AeadAes256Gcm }
+
+/// The number in the DTLS `use_srtp` extension (RFC 5764 section 4.1.2, RFC 7714 section 14.2).
+pub fn Profile.id(p: Profile) -> u16 {
+    match p { .Aes128CmSha1_80 => 0x0001, .AeadAes128Gcm => 0x0007, .AeadAes256Gcm => 0x0008 }
+}
+
+pub fn Profile.from_id(id: u16) -> Option<Profile> {
+    match id {
+        0x0001 => .Some(.Aes128CmSha1_80)
+        0x0007 => .Some(.AeadAes128Gcm)
+        0x0008 => .Some(.AeadAes256Gcm)
+        _ => .None
+    }
+}
+
+/// The length of the master key, and of the session key for encryption.
+pub fn Profile.key_len(p: Profile) -> u64 { if p == .AeadAes256Gcm { 32 } else { 16 } }
+
+/// The length of the master salt, and of the session salt.
+pub fn Profile.salt_len(p: Profile) -> u64 { if p == .Aes128CmSha1_80 { 14 } else { 12 } }
+
+/// How many bytes protection adds to an RTP packet.
+pub fn Profile.overhead(p: Profile) -> u64 { if p == .Aes128CmSha1_80 { SHA1_TAG } else { rtc.crypto.TAG_LEN } }
+
+/// How many bytes protection adds to an RTCP packet: the tag and the packet index.
+pub fn Profile.rtcp_overhead(p: Profile) -> u64 { p.overhead() + INDEX_LEN }
+
+priv const SHA1_TAG: u64 = 10
+priv const SHA1_KEY: u64 = 20
+priv const INDEX_LEN: u64 = 4
+priv const ENCRYPTED: u32 = 0x8000_0000
+/// The part of an RTCP packet that stays readable.
+priv const RTCP_CLEAR: u64 = 8
+/// Streams per session. A stream takes a place only after a packet of it proved authentic.
+pub const MAX_STREAMS: u64 = 64
+/// How far a packet may arrive behind the newest one: 0.2 seconds at 50 Mbit/s.
+pub const WINDOW: u64 = 1024
+
+/// The keys for RTP, or those for RTCP.
+@derive(Eq)
+pub struct SessionKeys {
+    pub cipher: Vec<u8>
+    pub salt: Vec<u8>
+    /// The key of HMAC-SHA1. Empty for AES-GCM.
+    pub auth: Vec<u8>
+}
+
+/// Which session keys to derive: the labels of RFC 3711 section 4.3.2 start at these numbers.
+@derive(Copy, Eq, Show)
+pub enum Use { Rtp, Rtcp }
+
+/// Derives session keys from the master key and salt (RFC 3711 section 4.3, with a key derivation
+/// rate of 0; RFC 6188 for keys of 256 bits).
+pub fn derive(profile: Profile, use: Use, master_key: [u8], master_salt: [u8]) -> SessionKeys needs { rtc.crypto.Primitives } fails { Error } {
+    if master_key.len() != profile.key_len() || master_salt.len() != profile.salt_len() { fail Error.BadKey }
+    let prf = rtc.crypto.Primitives.ctr_key(master_key) catch { _ => fail Error.Crypto }
+    let derived = try derive_with(profile, use, prf, master_salt)
+    rtc.crypto.Primitives.release(prf)
+    match derived { .Ok(keys) => keys, .Err(_) => fail Error.Crypto }
+}
+
+priv fn derive_with(profile: Profile, use: Use, prf: rtc.crypto.Key, salt: [u8]) -> SessionKeys needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let first: u8 = if use == .Rtp { 0 } else { 3 }
+    let auth_len = if profile == .Aes128CmSha1_80 { SHA1_KEY } else { 0u64 }
+    SessionKeys {
+        cipher: expand(prf, salt, first, profile.key_len())?
+        auth: expand(prf, salt, first + 1, auth_len)?
+        salt: expand(prf, salt, first + 2, profile.salt_len())?
+    }
+}
+
+/// `len` bytes of key stream for one label. A salt of 96 bits fills the leading bytes, and zeros
+/// take the place of the last two.
+pub fn expand(prf: rtc.crypto.Key, salt: [u8], label: u8, len: u64) -> Vec<u8> needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } requires salt.len() <= 14 {
+    let out = Vec.zeroed_u8(len)
+    if len == 0 { return out }
+    let iv = [0u8; 16]
+    for i in 0..salt.len() { iv[i] = salt[i] }
+    iv[7] ^= label
+    rtc.crypto.Primitives.ctr_xor(prf, iv, mut out)?
+    out
+}
+
+priv struct Cipher { cipher: rtc.crypto.Key, mac: Option<rtc.crypto.Key>, salt: [u8; 14] }
+
+priv fn Cipher.new(profile: Profile, keys: SessionKeys) -> Cipher needs { rtc.crypto.Primitives } fails { Error } {
+    let cm = profile == .Aes128CmSha1_80
+    if keys.cipher.len() != profile.key_len() || keys.salt.len() != profile.salt_len() { fail Error.BadKey }
+    if keys.auth.len() != (if cm { SHA1_KEY } else { 0u64 }) { fail Error.BadKey }
+    let salt = [0u8; 14]
+    for i in 0..keys.salt.len() { salt[i] = keys.salt[i] }
+    if !cm {
+        let cipher = rtc.crypto.Primitives.gcm_key(keys.cipher) catch { _ => fail Error.Crypto }
+        return Cipher { cipher, mac: .None, salt }
+    }
+    let cipher = rtc.crypto.Primitives.ctr_key(keys.cipher) catch { _ => fail Error.Crypto }
+    let mac = try rtc.crypto.Primitives.mac_key(keys.auth)
+    let .Ok(mac_key) = mac else {
+        rtc.crypto.Primitives.release(cipher)
+        fail Error.Crypto
+    }
+    Cipher { cipher, mac: .Some(mac_key), salt }
+}
+
+priv fn Cipher.close(c: Cipher) needs { rtc.crypto.Primitives } {
+    rtc.crypto.Primitives.release(c.cipher)
+    if c.mac is .Some(k) { rtc.crypto.Primitives.release(k) }
+}
+
+/// The initial counter of AES counter mode (RFC 3711 section 4.1.1).
+priv fn Cipher.counter(c: Cipher, ssrc: u32, index: u64) -> [u8; 16] {
+    let iv = [0u8; 16]
+    for i in 0..14u64 { iv[i] = c.salt[i] }
+    for i in 0..4u64 { iv[4 + i] ^= byte_of(ssrc.to_u64(), 3 - i) }
+    for i in 0..6u64 { iv[8 + i] ^= byte_of(index, 5 - i) }
+    iv
+}
+
+/// The nonce of AES-GCM (RFC 7714 sections 8.1 and 9.1). `index` holds 48 bits for RTP and 31 for
+/// RTCP, which both end at the last byte.
+priv fn Cipher.nonce(c: Cipher, ssrc: u32, index: u64) -> [u8; 12] {
+    let iv = [0u8; 12]
+    for i in 0..12u64 { iv[i] = c.salt[i] }
+    for i in 0..4u64 { iv[2 + i] ^= byte_of(ssrc.to_u64(), 3 - i) }
+    for i in 0..6u64 { iv[6 + i] ^= byte_of(index, 5 - i) }
+    iv
+}
+
+/// Byte `n` of `value`, counted from the least significant.
+priv fn byte_of(value: u64, n: u64) -> u8 { ((value >> (n * 8)) & 0xff).to_u8() }
+
+/// The packets seen of one SSRC.
+priv struct Stream {
+    ssrc: u32
+    /// The highest packet index.
+    highest: u64
+    /// One bit for each of the last `WINDOW` indexes, at the index modulo `WINDOW`.
+    seen: [u64; 16]
+}
+
+priv fn Stream.has(s: Stream, index: u64) -> bool {
+    let bit = index % WINDOW
+    (s.seen[bit / 64] >> (bit % 64)) & 1 == 1
+}
+
+/// Whether `index` may still be accepted.
+priv fn Stream.is_new(s: Stream, index: u64) -> bool {
+    index > s.highest || (s.highest - index < WINDOW && !s.has(index))
+}
+
+priv fn Stream.record(mut s: Stream, index: u64) {
+    if index > s.highest {
+        if index - s.highest >= WINDOW {
+            s.seen = [0u64; 16]
+        } else {
+            for i in s.highest + 1..index {
+                let bit = i % WINDOW
+                s.seen[bit / 64] &= ~(1u64 << (bit % 64))
+            }
+        }
+        s.highest = index
+    }
+    let bit = index % WINDOW
+    s.seen[bit / 64] |= 1u64 << (bit % 64)
+}
+
+/// One direction of a connection: either everything we send or everything we receive.
+pub struct Session {
+    profile: Profile
+    rtp: Cipher
+    rtcp: Cipher
+    streams: Vec<Stream>
+    rtcp_streams: Vec<Stream>
+    /// The index of the next RTCP packet to protect. All senders share it.
+    rtcp_next: u64
+}
+
+/// The RTP index has 48 bits and the RTCP index has 31 (RFC 3711 section 9.2).
+priv const RTP_LIMIT: u64 = 0x1_0000_0000_0000
+priv const RTCP_LIMIT: u64 = 0x8000_0000
+
+/// Call `close` when done, to release the keys.
+pub fn Session.new(profile: Profile, master_key: [u8], master_salt: [u8]) -> Session needs { rtc.crypto.Primitives } fails { Error } {
+    let rtp = derive(profile, .Rtp, master_key, master_salt)?
+    let rtcp = derive(profile, .Rtcp, master_key, master_salt)?
+    Session.from_session_keys(profile, rtp, rtcp)?
+}
+
+/// A session from keys that are already derived.
+pub fn Session.from_session_keys(profile: Profile, rtp: SessionKeys, rtcp: SessionKeys) -> Session needs { rtc.crypto.Primitives } fails { Error } {
+    let rtp_cipher = Cipher.new(profile, rtp)?
+    let made = try Cipher.new(profile, rtcp)
+    match made {
+        .Ok(rtcp_cipher) => Session {
+            profile, rtp: rtp_cipher, rtcp: rtcp_cipher, streams: [], rtcp_streams: [], rtcp_next: 0
+        }
+        .Err(e) => {
+            rtp_cipher.close()
+            fail e
+        }
+    }
+}
+
+pub fn Session.close(move s: Session) needs { rtc.crypto.Primitives } {
+    s.rtp.close()
+    s.rtcp.close()
+}
+
+pub fn Session.profile(s: Session) -> Profile { s.profile }
+
+/// Continues RTCP at this index. For a session that takes over from another with the same keys.
+pub fn Session.resume_rtcp(mut s: Session, index: u32) { s.rtcp_next = std.num.max(s.rtcp_next, index.to_u64()) }
+
+/// Encrypts an RTP packet in place. Each sequence number of an SSRC can be protected once: a second
+/// use would reveal the contents of both packets, so it fails with `Replayed`.
+pub fn Session.protect(mut s: Session, mut packet: Vec<u8>) needs { rtc.crypto.Primitives } fails { Error } {
+    let clear = rtc.rtp.header_len(packet) ?? fail Error.Malformed
+    let ssrc = u32_at(packet, 8)
+    let sequence = (packet[2].to_u16() << 8) | packet[3].to_u16()
+    let place = position(s.streams, ssrc)
+    let index = admit(s.streams, place, sequence)?
+    let len = packet.len()
+    if s.rtp.mac is .Some(mac) {
+        rtc.crypto.Primitives.ctr_xor(s.rtp.cipher, s.rtp.counter(ssrc, index), mut packet[clear..len]) catch { _ => fail Error.Crypto }
+        let tag = rtc.crypto.Primitives.mac_sha1(mac, packet, roc_bytes(index)) catch { _ => fail Error.Crypto }
+        packet.push_bytes(tag[0..SHA1_TAG])
+    } else {
+        packet.resize_u8(len + rtc.crypto.TAG_LEN, 0)
+        rtc.crypto.Primitives.gcm_seal_packet(s.rtp.cipher, s.rtp.nonce(ssrc, index), mut packet, clear) catch { _ => fail Error.Crypto }
+    }
+    note(mut s.streams, place, ssrc, index)
+}
+
+/// Checks and decrypts an RTP packet in place. After a failure the contents of `packet` must not be
+/// used.
+pub fn Session.unprotect(mut s: Session, mut packet: Vec<u8>) needs { rtc.crypto.Primitives } fails { Error } {
+    let clear = rtc.rtp.header_len(packet) ?? fail Error.Malformed
+    let tag_len = s.profile.overhead()
+    if packet.len() < clear + tag_len { fail Error.Malformed }
+    let ssrc = u32_at(packet, 8)
+    let sequence = (packet[2].to_u16() << 8) | packet[3].to_u16()
+    let place = position(s.streams, ssrc)
+    let index = admit(s.streams, place, sequence)?
+    let body = packet.len() - tag_len
+    if s.rtp.mac is .Some(mac) {
+        let tag = rtc.crypto.Primitives.mac_sha1(mac, packet[0..body], roc_bytes(index)) catch { _ => fail Error.Crypto }
+        if !rtc.crypto.same(tag[0..SHA1_TAG], packet[body..packet.len()]) { fail Error.Unauthentic }
+        rtc.crypto.Primitives.ctr_xor(s.rtp.cipher, s.rtp.counter(ssrc, index), mut packet[clear..body]) catch { _ => fail Error.Crypto }
+    } else {
+        rtc.crypto.Primitives.gcm_open_packet(s.rtp.cipher, s.rtp.nonce(ssrc, index), mut packet, clear) catch { e => fail open_error(e) }
+    }
+    packet.truncate(body)
+    note(mut s.streams, place, ssrc, index)
+}
+
+/// Encrypts a compound or reduced-size RTCP packet in place.
+pub fn Session.protect_rtcp(mut s: Session, mut packet: Vec<u8>) needs { rtc.crypto.Primitives } fails { Error } {
+    if packet.len() < RTCP_CLEAR { fail Error.Malformed }
+    if s.rtcp_next >= RTCP_LIMIT { fail Error.Exhausted }
+    let index = s.rtcp_next
+    s.rtcp_next += 1
+    let ssrc = u32_at(packet, 4)
+    let word = index.to_u32() | ENCRYPTED
+    let len = packet.len()
+    if s.rtcp.mac is .Some(mac) {
+        rtc.crypto.Primitives.ctr_xor(s.rtcp.cipher, s.rtcp.counter(ssrc, index), mut packet[RTCP_CLEAR..len]) catch { _ => fail Error.Crypto }
+        packet.push_u32_be(word)
+        let tag = rtc.crypto.Primitives.mac_sha1(mac, packet, packet[0..0]) catch { _ => fail Error.Crypto }
+        packet.push_bytes(tag[0..SHA1_TAG])
+    } else {
+        let aad = rtcp_aad(packet, word)
+        packet.resize_u8(len + rtc.crypto.TAG_LEN, 0)
+        rtc.crypto.Primitives.gcm_seal(s.rtcp.cipher, s.rtcp.nonce(ssrc, index), aad, mut packet[RTCP_CLEAR..len + rtc.crypto.TAG_LEN]) catch { _ => fail Error.Crypto }
+        packet.push_u32_be(word)
+    }
+}
+
+/// Checks and decrypts an RTCP packet in place. Refuses a packet that is only authenticated: both
+/// sides of DTLS-SRTP encrypt RTCP. After a failure the contents of `packet` must not be used.
+pub fn Session.unprotect_rtcp(mut s: Session, mut packet: Vec<u8>) needs { rtc.crypto.Primitives } fails { Error } {
+    if packet.len() < RTCP_CLEAR + s.profile.rtcp_overhead() { fail Error.Malformed }
+    if packet[0] >> 6 != 2 { fail Error.Malformed }
+    let ssrc = u32_at(packet, 4)
+    // AES-GCM has the tag before the index, and HMAC-SHA1 after it.
+    let body = packet.len() - s.profile.rtcp_overhead()
+    let word_at = if s.rtcp.mac is .Some(_) { body } else { packet.len() - INDEX_LEN }
+    let word = u32_at(packet, word_at)
+    if word & ENCRYPTED == 0 { fail Error.Malformed }
+    let index = (word & ~ENCRYPTED).to_u64()
+    let place = position(s.rtcp_streams, ssrc)
+    if place is .Some(i) {
+        if !s.rtcp_streams[i].is_new(index) { fail Error.Replayed }
+    } else if s.rtcp_streams.len() >= MAX_STREAMS { fail Error.TooManyStreams }
+    if s.rtcp.mac is .Some(mac) {
+        let tag = rtc.crypto.Primitives.mac_sha1(mac, packet[0..word_at + INDEX_LEN], packet[0..0]) catch { _ => fail Error.Crypto }
+        if !rtc.crypto.same(tag[0..SHA1_TAG], packet[word_at + INDEX_LEN..packet.len()]) { fail Error.Unauthentic }
+        rtc.crypto.Primitives.ctr_xor(s.rtcp.cipher, s.rtcp.counter(ssrc, index), mut packet[RTCP_CLEAR..body]) catch { _ => fail Error.Crypto }
+    } else {
+        let aad = rtcp_aad(packet, word)
+        rtc.crypto.Primitives.gcm_open(s.rtcp.cipher, s.rtcp.nonce(ssrc, index), aad, mut packet[RTCP_CLEAR..word_at]) catch { e => fail open_error(e) }
+    }
+    packet.truncate(body)
+    note(mut s.rtcp_streams, place, ssrc, index)
+}
+
+priv fn open_error(e: rtc.crypto.Error) -> Error { if e == .Rejected { Error.Unauthentic } else { Error.Crypto } }
+
+priv fn rtcp_aad(packet: [u8], word: u32) -> [u8; 12] requires packet.len() >= 8 {
+    let aad = [0u8; 12]
+    for i in 0..8u64 { aad[i] = packet[i] }
+    for i in 0..4u64 { aad[8 + i] = byte_of(word.to_u64(), 3 - i) }
+    aad
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u32 requires at + 4 <= b.len() {
+    (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
+}
+
+/// The rollover counter, which HMAC-SHA1 covers after the packet.
+priv fn roc_bytes(index: u64) -> [u8; 4] {
+    [byte_of(index, 5), byte_of(index, 4), byte_of(index, 3), byte_of(index, 2)]
+}
+
+priv fn position(streams: Vec<Stream>, ssrc: u32) -> Option<u64> {
+    for i in 0..streams.len() { if streams[i].ssrc == ssrc { return .Some(i) } }
+    .None
+}
+
+/// The index of a packet, when it is one that may be handled.
+priv fn admit(streams: Vec<Stream>, place: Option<u64>, sequence: u16) -> u64 fails { Error } {
+    let .Some(i) = place else {
+        if streams.len() >= MAX_STREAMS { fail Error.TooManyStreams }
+        return sequence.to_u64()
+    }
+    let index = rtc.rtp.extend(streams[i].highest, sequence) ?? fail Error.Replayed
+    if index >= RTP_LIMIT { fail Error.Exhausted }
+    if !streams[i].is_new(index) { fail Error.Replayed }
+    index
+}
+
+priv fn note(mut streams: Vec<Stream>, place: Option<u64>, ssrc: u32, index: u64) {
+    if place is .Some(i) {
+        streams[i].record(index)
+    } else {
+        let s = Stream { ssrc, highest: index, seen: [0u64; 16] }
+        s.record(index)
+        streams.push(move s)
+    }
+}

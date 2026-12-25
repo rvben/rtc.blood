@@ -1,0 +1,31 @@
+/// Random bytes from a seed that the caller supplies, so that `rtc` stays deterministic.
+namespace rtc.wire
+
+/// A stream of unpredictable bytes: HMAC-SHA256 of a counter under the seed. As unpredictable as the
+/// seed is, so the seed must come from the operating system and serve one connection only.
+pub struct Random { seed: [u8; 32], counter: u64 }
+
+pub fn Random.new(seed: [u8; 32]) -> Random { Random { seed, counter: 0 } }
+
+pub fn Random.block(mut r: Random) -> [u8; 32] needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let input: Vec<u8> = Vec.with_capacity<u8>(8)
+    input.push_u64_be(r.counter)
+    r.counter += 1
+    rtc.crypto.Primitives.hmac_sha256(r.seed, input)?
+}
+
+pub fn Random.u64(mut r: Random) -> u64 needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let b = r.block()?
+    let n = 0u64
+    for i in 0..8u64 { n = (n << 8) | b[i].to_u64() }
+    n
+}
+
+/// `len` characters of the 64 that ICE allows in user names and passwords, 6 random bits each.
+pub fn Random.text(mut r: Random, len: u64) -> str needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } requires len <= 32 {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let b = r.block()?
+    let out = std.bytes.Bytes.new()
+    for i in 0..len { out.push_byte(alphabet[(b[i] & 63).to_u64()]) }
+    out.to_str() catch { _ => fail rtc.crypto.Error.Internal }
+}

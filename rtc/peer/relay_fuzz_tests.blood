@@ -1,0 +1,91 @@
+/// A TURN server and peers behind it that send anything. With the stand-in for cryptography, the
+/// server can also sign what it makes up, as a real server could.
+namespace rtc.peer
+
+/// An answer to `request`, or an indication, with attributes that a tape draws.
+priv fn made_up(mut t: std.Tape, request: [u8], key: [u8]) -> Vec<u8> needs { rtc.crypto.Primitives } fails { rtc.crypto.Error, rtc.stun.Error } {
+    let m = rtc.stun.decode(request)?
+    let class = match t.pick(3) { 0 => rtc.stun.Class.Success, 1 => rtc.stun.Class.Failure, _ => rtc.stun.Class.Indication }
+    let method = if class == rtc.stun.Class.Indication { rtc.stun.DATA_INDICATION } else { m.method }
+    let w = rtc.stun.Writer.new(class, method, m.transaction)
+    let address = std.sys.SocketAddr.localhost(t.pick(4).to_u16())
+    for _i in 0..t.pick(7) {
+        match t.pick(9) {
+            0 => {
+                let codes = [300u16, 401, 403, 437, 438, 440, 442, 486, 500, 508]
+                w.error(codes[t.pick(codes.len())], "")
+            }
+            1 => w.bytes(rtc.stun.REALM, t.bytes(30))
+            2 => {
+                let nonce: Vec<u8> = []
+                if t.bool() { nonce.push_bytes(b"obMatJos2") }
+                nonce.push_bytes(t.bytes(12))
+                w.bytes(rtc.stun.NONCE, nonce)
+            }
+            3 => w.bytes(rtc.stun.PASSWORD_ALGORITHMS, t.bytes(12))
+            4 => w.u32(rtc.stun.LIFETIME, t.pick(5000).to_u32())
+            5 => w.address(rtc.stun.XOR_RELAYED_ADDRESS, address)
+            6 => w.address(rtc.stun.XOR_MAPPED_ADDRESS, address)
+            7 => w.address(if t.bool() { rtc.stun.XOR_PEER_ADDRESS } else { rtc.stun.ALTERNATE_SERVER }, address)
+            _ => w.bytes(rtc.stun.DATA, t.bytes(40))
+        }
+    }
+    if t.bool() { w.authenticate(key)? }
+    w.finish()
+}
+
+test "TURN: a server that sends anything never traps the client" (seed: u64, mut t: std.Tape) {
+    provide { OpenBook } {
+        let credentials = rtc.turn.Credentials { username: "u", password: "p" }
+        let key = rtc.crypto.Primitives.md5(b"u:r:p")?
+        let now = 1_000_000u64
+        let client = rtc.turn.Client.new(now, credentials, t.bool(), [4u8; 32])?
+        let last = client.poll_transmit() ?? []
+        // A proper challenge and grant first, so that most cases reach an allocation.
+        if t.pick(4) > 0 {
+            let m = rtc.stun.decode(last)?
+            let w = rtc.stun.Writer.new(rtc.stun.Class.Failure, m.method, m.transaction)
+            w.error(401, "")
+            w.bytes(rtc.stun.REALM, b"r")
+            w.bytes(rtc.stun.NONCE, b"n")
+            let _ = client.receive(now, w.finish())?
+            last = client.poll_transmit() ?? []
+            if t.pick(4) > 0 && last.len() > 0 {
+                let request = rtc.stun.decode(last)?
+                let grant = rtc.stun.Writer.new(rtc.stun.Class.Success, request.method, request.transaction)
+                grant.address(rtc.stun.XOR_RELAYED_ADDRESS, std.sys.SocketAddr.localhost(2))
+                grant.authenticate(key)?
+                let _ = client.receive(now, grant.finish())?
+                client.bind(now, std.sys.SocketAddr.localhost(1))?
+            }
+        }
+        for _i in 0..12 {
+            while client.poll_transmit() is .Some(packet) { if packet[0] < 4 { last = packet } }
+            while client.poll_event() is .Some(_) {}
+            if t.bool() && last.len() > 0 {
+                let answer = made_up(mut t, last, key)?
+                let _ = client.receive(now, answer)?
+            } else {
+                let bytes = t.bytes(80)
+                if bytes.len() > 0 && t.bool() { bytes[0] = 0x40 }
+                let _ = client.receive(now, bytes)?
+            }
+            let _ = client.send(now, std.sys.SocketAddr.localhost(1), b"data")?
+            now += t.pick(100) * 1_000_000
+            client.handle_timeout(now)?
+        }
+        client.close(now)?
+        // Closed means no address for peers, whatever the server said before.
+        assert client.relayed() is .None
+    }
+}
+
+test "STUN: arbitrary answers never trap a query" (seed: u64, mut t: std.Tape) {
+    let q = rtc.stun.Query.new(0, [9u8; 12])
+    let bytes = q.poll_transmit() ?? []
+    if bytes.len() > 0 { for _ in 0..t.pick(5) { bytes[t.pick(bytes.len())] = t.pick(256).to_u8() } }
+    let _ = q.receive(bytes)
+    let _ = q.receive(t.bytes(60))
+    q.handle_timeout(t.pick(100) * 1_000_000)
+    assert q.is_done() || q.deadline() is .Some(_)
+}

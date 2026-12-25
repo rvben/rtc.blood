@@ -1,0 +1,726 @@
+/// Estimates how much the path can carry, from transport-wide feedback. Follows Google Congestion
+/// Control (draft-ietf-rmcat-gcc-02): growing delay shows a queue before packets are lost, and
+/// heavy loss lowers the rate on its own.
+///
+/// It differs from the draft in these points. The trend of the delay is a line fitted through the
+/// last groups of packets, not a Kalman filter. At the start the rate doubles each second until the
+/// first sign of congestion, because the draft leaves the start open, and does so again below the
+/// rate that the link is known to carry. A sender that has little to send is not cut down to what
+/// it happens to send. A queue that is full but no longer grows has no trend, so the delay above the
+/// lowest one of late counts as well. Under congestion the received rate of the last moments counts,
+/// and less is sent the longer the queue is, until it has drained.
+///
+/// Growing by some percent a second takes long after a drop, and a sender with little to send learns
+/// nothing. So now and then a short train of packets goes out faster than the estimate. How far it is
+/// stretched on the way tells what the path carries.
+namespace rtc.rtp
+
+@derive(Copy, Eq, Show)
+pub struct RateRange { pub min: u64, pub start: u64, pub max: u64 }
+
+/// Sent packets that feedback can refer to. At 150 Mbit/s this is a second.
+priv const SENT: u64 = 16_384
+/// Packets sent within this time belong together (section 5.2).
+priv const BURST: i64 = 5000
+/// Groups that the line is fitted through.
+priv const POINTS: u64 = 20
+priv const SMOOTHING: f64 = 0.9
+/// How far ahead the trend is extended before it is compared with the threshold, in milliseconds.
+priv const HORIZON: f64 = 240.0
+priv const THRESHOLD: f64 = 12.5
+priv const K_UP: f64 = 0.01
+priv const K_DOWN: f64 = 0.000_18
+/// How long the trend has to be too high before it counts, in microseconds.
+priv const OVERUSE_TIME: i64 = 10_000
+priv const BETA: f64 = 0.85
+/// The received rate is measured over this many pieces of 10 ms.
+priv const BUCKETS: i64 = 50
+priv const BUCKET: i64 = 10_000
+/// So many of them count when the path is congested: the rate from before that means nothing then.
+priv const RECENT: i64 = 12
+/// A window for the loss ends after this many packets, or after a second.
+priv const LOSS_PACKETS: u64 = 1000
+priv const LOSS_TIME: u64 = 1_000_000
+priv const MIN_LOSS_PACKETS: u64 = 50
+/// The rate halves each time that feedback stays away for this long while packets go out.
+priv const SILENCE: u64 = 1_000_000
+
+/// Every packet waits at least this long in a queue: overuse, even when the queue does not grow.
+priv const STANDING: i64 = 60_000
+/// When the delay does not fall for this long, and two round trips, although less is sent, the path
+/// has become longer. What is sent while a queue drains is so much less that it would show.
+priv const STANDING_TIME: i64 = 400_000
+/// A fall of the delay that shows that a queue drains.
+priv const DRAINED: i64 = 10_000
+/// The lowest delay is that of the last one to two times this long.
+priv const BASE_TIME: i64 = 10_000_000
+/// After congestion the queue gets this long to drain. A queue of others may never do so.
+priv const DRAIN_TIME: u64 = 2_000_000
+/// A queue this long halves the rate while it drains, and a shorter one lowers it in proportion.
+priv const HALVING_QUEUE: f64 = 200_000.0
+/// Nothing arrived for more than this many pieces of 10 ms: the path stood still for a moment.
+priv const STILL: i64 = 4
+
+/// How much faster than the estimate a train goes: while nothing is known of the path, and later.
+priv const FIRST_PROBE: f64 = 3.0
+priv const LATER_PROBE: f64 = 2.0
+/// The time between two trains. It doubles each time that one finds nothing new.
+priv const PROBE_WAIT: u64 = 2_000_000
+priv const MAX_PROBE_WAIT: u64 = 8_000_000
+/// News of a train that takes longer than this is no use any more.
+priv const PROBE_PATIENCE: u64 = 1_000_000
+/// A train that arrives at this part of its speed went through as it was.
+priv const PROBE_THROUGH: f64 = 0.9
+/// A cut to less than this part is a large drop.
+priv const PROBE_DROP: f64 = 0.6
+/// The part of what a train found that the estimate goes to.
+priv const PROBE_TRUST: f64 = 0.9
+
+@derive(Copy, Eq, Show)
+priv enum Fate { Unknown, Arrived, Lost }
+
+@derive(Copy)
+priv struct SentPacket { sequence: u64, at: u64, size: u64, fate: Fate, window: u64, arrival: i64 }
+
+priv const NEVER_SENT: SentPacket = SentPacket { sequence: 0, at: 0, size: 0, fate: .Unknown, window: 0, arrival: 0 }
+
+/// The packet that `sent` noted under this number. Another number is in there when it did not.
+priv fn noted(e: Estimator, sequence: u64) -> SentPacket {
+    let place = sequence % SENT
+    if place < e.sent.len() { e.sent[place] } else { NEVER_SENT }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Phase { Increase, Hold, Decrease }
+
+@derive(Copy)
+priv struct Group { first_sent: i64, last_sent: i64, arrival: i64 }
+
+@derive(Copy)
+priv struct Point { at: f64, delay: f64 }
+
+@derive(Copy)
+priv struct Bucket { slot: i64, bytes: u64 }
+
+/// The packets of a train. `end` is set when the last one went out, at `at`.
+@derive(Copy)
+priv struct Train { first: u64, end: Option<u64>, at: u64 }
+
+pub struct Estimator {
+    range: RateRange
+    sent: Vec<SentPacket>
+    next: u64
+    /// The first packet whose fate no feedback has told.
+    open: u64
+    feedback_at: Option<u64>
+    halved_at: u64
+
+    group: Option<Group>
+    before: Option<Group>
+    points: std.VecDeque<Point>
+    accumulated: f64
+    smoothed: f64
+    trend: f64
+    threshold: f64
+    threshold_at: Option<i64>
+    over_since: Option<i64>
+
+    /// The lowest delay in the previous and the current period, and when this one started.
+    base: Option<i64>
+    base_now: Option<i64>
+    base_at: i64
+    /// Since when a queue stands without draining, and its delay then.
+    standing: Option<(i64, i64)>
+    /// How much longer than the lowest delay the packets of the last message took.
+    queue: i64
+    /// Until when less is sent, so that the queue drains.
+    draining: Option<u64>
+
+    buckets: std.VecDeque<Bucket>
+    first_arrival: Option<i64>
+    /// Turns the wrapping time of the feedback into one that goes on.
+    raw_arrival: Option<i64>
+    arrival_offset: i64
+
+    phase: Phase
+    starting: bool
+    /// What the delay allows, and what the loss allows.
+    by_delay: f64
+    by_loss: f64
+    /// What a stream with this much loss may take, whatever the delay says.
+    cap: f64
+    /// A limit for the time being, which may lie below the range.
+    eased: Option<f64>
+    /// The mean and the relative variance of the received rate at the moments of congestion.
+    link: Option<f64>
+    link_variance: f64
+    changed_at: Option<u64>
+    decreased_at: Option<u64>
+
+    window: u64
+    window_since: u64
+    window_packets: u64
+    window_lost: u64
+    /// Packets before this one do not count for the loss.
+    counted: u64
+    loss: f64
+    rtt: u64
+    sent_bytes: std.VecDeque<Bucket>
+
+    train: Option<Train>
+    /// When the next train may go. `.None` until the first feedback.
+    probe_at: Option<u64>
+    probe_wait: u64
+}
+
+pub fn Estimator.new(range: RateRange) -> Estimator {
+    let min = std.num.max(range.min, 10_000u64)
+    let max = std.num.clamp(range.max, min, MAX_BITRATE)
+    let start = std.num.clamp(range.start, min, max)
+    Estimator {
+        range: RateRange { min, start, max }
+        // Full sequence numbers, so that none lies before the start.
+        sent: [], next: 0x1_0000, open: 0x1_0000, feedback_at: .None, halved_at: 0
+        group: .None, before: .None, points: std.VecDeque.new(), accumulated: 0.0, smoothed: 0.0, trend: 0.0
+        threshold: THRESHOLD, threshold_at: .None, over_since: .None
+        base: .None, base_now: .None, base_at: 0, standing: .None, queue: 0, draining: .None
+        buckets: std.VecDeque.new(), first_arrival: .None, raw_arrival: .None, arrival_offset: 0
+        phase: .Increase, starting: true, by_delay: start.to_f64(), by_loss: max.to_f64(), cap: max.to_f64(), eased: .None
+        link: .None, link_variance: 0.4, changed_at: .None, decreased_at: .None
+        window: 0, window_since: 0, window_packets: 0, window_lost: 0, counted: 0, loss: 0.0, rtt: 100_000
+        sent_bytes: std.VecDeque.new(), train: .None, probe_at: .None, probe_wait: PROBE_WAIT
+    }
+}
+
+/// The rate to send at, in bits per second, with all overhead.
+pub fn Estimator.target(e: Estimator) -> u64 {
+    let rate = if e.eased is .Some(low) { std.f64.min(allowed(e), low) } else { allowed(e) }
+    if e.draining is .Some(_) {
+        let less = std.f64.clamp(1.0 - e.queue.to_f64() / (2.0 * HALVING_QUEUE), 0.5, 1.0)
+        rate = std.f64.max(rate * less, std.f64.min(rate, e.range.min.to_f64()))
+    }
+    rate.to_u64()
+}
+
+/// Whether a queue from congestion is draining. Until it is gone, nothing may go out faster than
+/// `target`, also not for a moment.
+pub fn Estimator.is_draining(e: Estimator) -> bool { e.draining is .Some(_) }
+
+/// Sets the most that a stream with the present loss may take, in bits per second.
+pub fn Estimator.set_cap(mut e: Estimator, cap: Option<f64>) {
+    let max = e.range.max.to_f64()
+    e.cap = if cap is .Some(c) { std.f64.clamp(c, e.range.min.to_f64(), max) } else { max }
+}
+
+priv fn allowed(e: Estimator) -> f64 {
+    std.f64.clamp(std.f64.min(std.f64.min(e.by_delay, e.by_loss), e.cap), e.range.min.to_f64(), e.range.max.to_f64())
+}
+
+/// Goes down to a tenth, also below the range, and finds the rate anew from there.
+pub fn Estimator.ease(mut e: Estimator) {
+    let low = std.f64.max(e.target().to_f64() / 10.0, 10_000.0)
+    e.eased = .Some(low)
+    e.by_delay = std.f64.max(low, e.range.min.to_f64())
+    e.starting = true
+    // The loss that led to this comes in while the rate is a tenth already.
+    e.counted = e.next
+    e.window += 1
+    e.window_since = 0
+    e.window_packets = 0
+    e.window_lost = 0
+}
+
+/// Lets the rate rise again after `ease`, at most twofold in a second.
+priv fn recover(mut e: Estimator, seconds: f64) {
+    let .Some(low) = e.eased else { return }
+    let higher = low * std.f64.exp2(seconds)
+    e.eased = if higher >= std.f64.min(e.by_delay, e.by_loss) { .None } else { .Some(higher) }
+}
+
+/// The share of lost packets in the last window, from 0 to 1.
+pub fn Estimator.loss(e: Estimator) -> f64 { e.loss }
+
+pub fn Estimator.set_rtt(mut e: Estimator, rtt: u64) { e.rtt = std.num.clamp(rtt, 1000u64, 1_000_000u64) }
+
+pub fn Estimator.has_feedback(e: Estimator) -> bool { e.feedback_at is .Some(_) }
+
+/// Notes a packet that is sent at `now` with `size` bytes on the wire. Gives its transport-wide
+/// sequence number.
+pub fn Estimator.sent(mut e: Estimator, now: u64, size: u64) -> u64 {
+    let sequence = e.next
+    if e.open + SENT <= sequence { e.open = sequence + 1 - SENT }
+    let place = sequence % SENT
+    while e.sent.len() <= place { e.sent.push(NEVER_SENT) }
+    e.sent[place] = SentPacket { sequence, at: now, size, fate: .Unknown, window: 0, arrival: 0 }
+    e.next += 1
+    count_bytes(mut e.sent_bytes, now.to_i64(), size)
+    sequence
+}
+
+/// Whether feedback has told that this packet arrived.
+pub fn Estimator.arrived(e: Estimator, sequence: u64) -> bool {
+    let p = noted(e, sequence)
+    p.sequence == sequence && p.fate == .Arrived
+}
+
+priv fn count_bytes(mut buckets: std.VecDeque<Bucket>, at: i64, size: u64) {
+    let slot = at / BUCKET
+    let last = if buckets.back() is .Some(b) { b.slot } else { slot - 1 }
+    if slot > last {
+        buckets.push_back(Bucket { slot, bytes: size })
+    } else {
+        // One that was overtaken counts for the newest piece.
+        if buckets.pop_back() is .Some(b) { buckets.push_back(Bucket { slot: b.slot, bytes: b.bytes + size }) }
+    }
+    while buckets.front() is .Some(b) {
+        if b.slot > slot - BUCKETS { break }
+        let _ = buckets.pop_front()
+    }
+}
+
+/// Bits per second in the pieces up to `newest`.
+priv fn rate_of(buckets: std.VecDeque<Bucket>, newest: i64, pieces: i64, window: i64) -> f64 {
+    let bytes = 0u64
+    for i in 0..buckets.len() {
+        if buckets.get(i) is .Some(b) { if b.slot > newest - window { bytes += b.bytes } }
+    }
+    bytes.to_f64() * 8.0 * 100.0 / pieces.to_f64()
+}
+
+/// The rate at which packets arrive. `.None` until a tenth of a second of arrivals is known.
+priv fn received_rate(e: Estimator) -> Option<f64> {
+    let first = e.first_arrival?
+    let newest = if e.buckets.back() is .Some(b) { b.slot } else { return .None }
+    let pieces = std.num.min(newest - first / BUCKET + 1, BUCKETS)
+    if pieces < 10 { return .None }
+    .Some(rate_of(e.buckets, newest, pieces, BUCKETS))
+}
+
+/// The rate of the last moments, when it is lower than the one over a longer time.
+priv fn congested_rate(e: Estimator, received: f64) -> f64 {
+    let .Some(b) = e.buckets.back() else { return received }
+    // The newest piece is not over yet.
+    let before = b.slot
+    for i in 0..e.buckets.len() {
+        let .Some(x) = e.buckets.get(e.buckets.len() - 1 - i) else { break }
+        if before - x.slot > STILL { return received }
+        if x.slot < b.slot - RECENT { break }
+        before = x.slot
+    }
+    let whole = rate_of(e.buckets, b.slot, RECENT, RECENT + 1) - b.bytes.to_f64() * 800.0 / RECENT.to_f64()
+    std.f64.min(received, whole)
+}
+
+/// Takes in a feedback message that came at `now`.
+pub fn Estimator.feedback(mut e: Estimator, now: u64, f: TransportFeedback) {
+    if f.count == 0 { return }
+    let highest = e.next - 1
+    if e.next == 0x1_0000 { return }
+    let .Some(base) = extend(highest, f.base) else { return }
+    // It speaks of packets that were never sent.
+    let end = base + f.count.to_u64()
+    if end > e.next { return }
+    e.feedback_at = .Some(now)
+    e.halved_at = now
+    let state = 0i64
+    let lowest: Option<i64> = .None
+    for a in f.arrivals {
+        let sequence = base + distance(a.sequence, f.base)
+        let p = noted(e, sequence)
+        if p.sequence != sequence || p.fate == .Arrived { continue }
+        if p.fate == .Lost && p.window == e.window && sequence >= e.counted && e.window_lost > 0 { e.window_lost -= 1 }
+        let at = arrival_time(mut e, a.time)
+        e.sent[sequence % SENT].fate = .Arrived
+        e.sent[sequence % SENT].arrival = at
+        if e.first_arrival is .None { e.first_arrival = .Some(at) }
+        count_bytes(mut e.buckets, at, p.size)
+        // A train makes a queue on purpose.
+        if in_train(e, sequence) { continue }
+        state = combine(state, arrive(mut e, p.at.to_i64(), at))
+        let delay = at - p.at.to_i64()
+        lowest = .Some(if lowest is .Some(l) { std.num.min(l, delay) } else { delay })
+    }
+    if lowest is .Some(l) { if stands(mut e, now.to_i64(), l) { state = 1 } }
+    // Everything before the end of the message that has not arrived is lost, as far as we know.
+    while e.open < end {
+        let i = e.open % SENT
+        let counts = e.open >= e.counted
+        if counts { e.window_packets += 1 }
+        if e.sent[i].fate == .Unknown {
+            e.sent[i].fate = .Lost
+            if counts { e.window_lost += 1 }
+        }
+        e.sent[i].window = e.window
+        e.open += 1
+    }
+    by_delay(mut e, now, state)
+    by_loss(mut e, now)
+    if e.probe_at is .None { e.probe_at = .Some(now) }
+    judge_train(mut e, now)
+}
+
+/// The rate for a train of packets to send now, in bits per second. `.None` when there is nothing to
+/// find out.
+pub fn Estimator.probe_rate(e: Estimator, now: u64) -> Option<u64> {
+    let due = e.probe_at?
+    if now < due || !probes(e) { return .None }
+    let max = std.f64.min(e.range.max.to_f64(), e.cap)
+    .Some(std.f64.min(allowed(e) * (if e.starting { FIRST_PROBE } else { LATER_PROBE }), max / PROBE_TRUST).to_u64())
+}
+
+/// When `probe_rate` may have something. `.None` while a train is on its way.
+pub fn Estimator.probe_due(e: Estimator) -> Option<u64> {
+    if probes(e) { e.probe_at } else { .None }
+}
+
+/// Whether there is room above the estimate, and nothing in the way of looking for it.
+priv fn probes(e: Estimator) -> bool {
+    if e.train is .Some(_) || e.eased is .Some(_) || e.draining is .Some(_) { return false }
+    allowed(e) < std.f64.min(e.range.max.to_f64(), e.cap) * 0.95
+}
+
+/// The packets from now on are a train, until `probe_sent`.
+pub fn Estimator.probe_starts(mut e: Estimator, now: u64) { e.train = .Some(Train { first: e.next, end: .None, at: now }) }
+
+pub fn Estimator.probe_sent(mut e: Estimator, now: u64) {
+    if e.train is .Some(t) { e.train = .Some(Train { end: .Some(e.next), at: now, ..t }) }
+}
+
+priv fn in_train(e: Estimator, sequence: u64) -> bool {
+    let .Some(t) = e.train else { return false }
+    sequence >= t.first && sequence < t.end.unwrap_or(e.next)
+}
+
+/// Learns from a train when all of it has arrived or is lost.
+priv fn judge_train(mut e: Estimator, now: u64) {
+    let .Some(t) = e.train else { return }
+    let .Some(end) = t.end else { return }
+    if e.open < end {
+        if now < t.at + PROBE_PATIENCE { return }
+        end_train(mut e, now, false)
+        return
+    }
+    let .Some((sent, arrived)) = speeds(e, t.first, end) else {
+        end_train(mut e, now, false)
+        return
+    }
+    let through = arrived >= PROBE_THROUGH * sent
+    let found = PROBE_TRUST * std.f64.min(sent, arrived)
+    let better = found > allowed(e) * 1.05
+    if better && e.phase != .Decrease {
+        e.by_delay = std.f64.min(std.f64.max(e.by_delay, found), e.range.max.to_f64())
+        e.by_loss = std.f64.min(std.f64.max(e.by_loss, found), e.range.max.to_f64())
+        // What the link carried at the last congestion is not true any more.
+        if e.link is .Some(link) { if found > link { e.link = .None } }
+    }
+    if !through { e.starting = false }
+    end_train(mut e, now, better && through)
+}
+
+/// After a train that found more, the next one goes at once.
+priv fn end_train(mut e: Estimator, now: u64, more: bool) {
+    e.train = .None
+    if more {
+        e.probe_wait = PROBE_WAIT
+        e.probe_at = .Some(now)
+    } else {
+        e.probe_at = .Some(now + e.probe_wait)
+        e.probe_wait = std.num.min(e.probe_wait * 2, MAX_PROBE_WAIT)
+    }
+}
+
+/// How fast the packets in `first..end` went out and came in, in bits per second. Counts from the end
+/// of the first group, because the packets of a group go out together.
+priv fn speeds(e: Estimator, first: u64, end: u64) -> Option<(f64, f64)> {
+    if end <= first || end - first > SENT { return .None }
+    let start: Option<SentPacket> = .None
+    let begun = 0i64
+    let last_sent = 0u64
+    let last_arrival = 0i64
+    let bytes = 0u64
+    for n in first..end {
+        let p = noted(e, n)
+        if p.sequence != n || p.fate != .Arrived { continue }
+        let s = start ?? {
+            begun = p.arrival
+            last_arrival = p.arrival
+            p
+        }
+        start = .Some(s)
+        if p.at == s.at { begun = std.num.max(begun, p.arrival) } else { bytes += p.size }
+        last_sent = p.at
+        last_arrival = std.num.max(last_arrival, p.arrival)
+    }
+    let s = start?
+    if last_sent < s.at + 5000 || last_arrival < begun + 1000 || bytes == 0 { return .None }
+    let bits = bytes.to_f64() * 8.0 * 1_000_000.0
+    .Some((bits / (last_sent - s.at).to_f64(), bits / (last_arrival - begun).to_f64()))
+}
+
+/// Whether a queue stands on the path, when `delay` is the lowest in a message. The delay contains
+/// the unknown difference between the clocks, so only its changes mean something.
+priv fn stands(mut e: Estimator, now: i64, delay: i64) -> bool {
+    if now - e.base_at >= BASE_TIME {
+        e.base = e.base_now
+        e.base_now = .None
+        e.base_at = now
+    }
+    let low = std.num.min(delay, e.base_now.unwrap_or(delay))
+    e.base_now = .Some(low)
+    e.queue = delay - std.num.min(low, e.base.unwrap_or(low))
+    if e.draining is .Some(until) { if e.queue < DRAINED || now >= until.to_i64() { e.draining = .None } }
+    if e.queue < STANDING {
+        e.standing = .None
+        return false
+    }
+    // Only a sender that fills the path can have made the queue.
+    let .Some(rate) = received_rate(e) else { return false }
+    if idle(e, now, rate) { return false }
+    let since = e.standing ?? (now, delay)
+    // As long as the queue grows or drains, it is a queue.
+    if delay > since.1 + DRAINED || delay < since.1 - DRAINED { since = (now, delay) }
+    e.standing = .Some(since)
+    if now - since.0 < STANDING_TIME + 2 * e.rtt.to_i64() { return true }
+    e.base = .Some(delay)
+    e.base_now = .Some(delay)
+    e.standing = .None
+    e.queue = 0
+    e.draining = .None
+    false
+}
+
+/// With little to send, the received rate says nothing about the path.
+priv fn idle(e: Estimator, now: i64, received: f64) -> bool {
+    let sending = rate_of(e.sent_bytes, now / BUCKET, BUCKETS, BUCKETS)
+    sending < 0.5 * e.by_delay && sending <= 1.1 * received
+}
+
+/// Overuse in any group counts for the whole message.
+priv fn combine(a: i64, b: i64) -> i64 { if a > 0 || b > 0 { 1 } else { b } }
+
+priv fn arrival_time(mut e: Estimator, raw: i64) -> i64 {
+    let wrap = REFERENCE_WRAP * 64_000
+    if e.raw_arrival is .Some(before) {
+        if raw - before > wrap / 2 { e.arrival_offset -= wrap }
+        if before - raw > wrap / 2 { e.arrival_offset += wrap }
+    }
+    e.raw_arrival = .Some(raw)
+    raw + e.arrival_offset
+}
+
+/// Puts a packet in a group. Gives 1 for overuse, -1 for underuse and 0 for neither.
+priv fn arrive(mut e: Estimator, sent: i64, arrival: i64) -> i64 {
+    let .Some(g) = e.group else {
+        e.group = .Some(Group { first_sent: sent, last_sent: sent, arrival })
+        return 0
+    }
+    if sent < g.first_sent { return signal(e) }
+    // Packets that waited for each other arrive together, although they were sent apart.
+    let together = arrival - g.arrival < BURST && arrival - g.arrival < sent - g.last_sent && arrival - g.arrival >= 0
+    if sent - g.first_sent <= BURST || (together && arrival - g.arrival < BURST && sent - g.first_sent < 20 * BURST) {
+        e.group = .Some(Group { first_sent: g.first_sent, last_sent: std.num.max(sent, g.last_sent), arrival: std.num.max(arrival, g.arrival) })
+        return signal(e)
+    }
+    let result = if e.before is .Some(b) { measure(mut e, b, g) } else { 0 }
+    e.before = .Some(g)
+    e.group = .Some(Group { first_sent: sent, last_sent: sent, arrival })
+    result
+}
+
+priv fn signal(e: Estimator) -> i64 { if e.trend < -e.threshold { -1 } else { 0 } }
+
+/// Compares two groups: how much more time lies between them on arrival than on sending.
+priv fn measure(mut e: Estimator, b: Group, g: Group) -> i64 {
+    let sent = g.last_sent - b.last_sent
+    let gap = g.arrival - b.arrival
+    if gap < 0 || gap - sent > 3_000_000 || sent > 3_000_000 {
+        // The clock jumped or the path stood still. Old points say nothing about what comes.
+        e.points.clear()
+        e.accumulated = 0.0
+        e.smoothed = 0.0
+        e.trend = 0.0
+        e.over_since = .None
+        return 0
+    }
+    e.accumulated += (gap - sent).to_f64() / 1000.0
+    e.smoothed = SMOOTHING * e.smoothed + (1.0 - SMOOTHING) * e.accumulated
+    e.points.push_back(Point { at: g.arrival.to_f64() / 1000.0, delay: e.smoothed })
+    if e.points.len() > POINTS { let _ = e.points.pop_front() }
+    let before = e.trend
+    e.trend = slope(e.points) * HORIZON * (e.points.len().to_f64() / POINTS.to_f64())
+
+    // Section 5.4: the threshold follows the trend slowly, except when that jumps.
+    let size = if e.trend < 0.0 { -e.trend } else { e.trend }
+    let result = if e.trend > e.threshold {
+        let since = if e.over_since is .Some(at) { at } else { g.arrival - sent }
+        e.over_since = .Some(since)
+        if g.arrival - since >= OVERUSE_TIME && e.trend >= before { 1i64 } else { 0i64 }
+    } else {
+        e.over_since = .None
+        signal(e)
+    }
+    if size - e.threshold <= 15.0 {
+        let k = if size < e.threshold { K_DOWN } else { K_UP }
+        let ms = if e.threshold_at is .Some(at) { std.f64.clamp((g.arrival - at).to_f64() / 1000.0, 0.0, 100.0) } else { 0.0 }
+        e.threshold = std.f64.clamp(e.threshold + ms * k * (size - e.threshold), 6.0, 600.0)
+    }
+    e.threshold_at = .Some(g.arrival)
+    result
+}
+
+/// The slope of the line with the least squared distance to the points.
+priv fn slope(points: std.VecDeque<Point>) -> f64 {
+    if points.len() < 2 { return 0.0 }
+    let n = points.len().to_f64()
+    let at = 0.0
+    let delay = 0.0
+    for i in 0..points.len() {
+        if points.get(i) is .Some(p) {
+            at += p.at / n
+            delay += p.delay / n
+        }
+    }
+    let up = 0.0
+    let down = 0.0
+    for i in 0..points.len() {
+        if points.get(i) is .Some(p) {
+            up += (p.at - at) * (p.delay - delay)
+            down += (p.at - at) * (p.at - at)
+        }
+    }
+    if down <= 0.0 { 0.0 } else { up / down }
+}
+
+/// Section 5.5: the rate that the delay allows.
+priv fn by_delay(mut e: Estimator, now: u64, state: i64) {
+    e.phase = if state > 0 { .Decrease } else if state < 0 { .Hold } else if e.phase == .Decrease { .Hold } else { .Increase }
+    let received = received_rate(e)
+    let since = if e.changed_at is .Some(at) { now - std.num.min(at, now) } else { 0 }
+    e.changed_at = .Some(now)
+    if state <= 0 { recover(mut e, std.f64.min(since.to_f64() / 1_000_000.0, 1.0)) }
+    let response = 100_000 + e.rtt
+    match e.phase {
+        .Hold => {}
+        .Decrease => {
+            e.starting = false
+            // What was sent since the last decrease has to show its effect first.
+            if e.decreased_at is .Some(at) { if now < at + response { return } }
+            let .Some(rate) = received else { return }
+            let quiet = idle(e, now.to_i64(), rate)
+            if !quiet { rate = congested_rate(e, rate) }
+            if e.draining is .Some(_) {
+                let sending = rate_of(e.sent_bytes, now.to_i64() / BUCKET, RECENT, RECENT)
+                // More comes in than goes out: the link works off the queue, and this is all it can do.
+                if rate > 1.1 * sending { e.by_delay = std.f64.max(std.f64.min(e.by_delay, 0.95 * rate), e.range.min.to_f64()) }
+                // Little comes in because little goes out.
+                if rate >= 0.9 * sending { return }
+            }
+            e.decreased_at = .Some(now)
+            let lower = BETA * (if quiet { e.by_delay } else { rate })
+            // After a large drop, much may come back soon. The small ones belong to a link in full use,
+            // and trains stay rare there.
+            let soon = now + PROBE_WAIT
+            if lower < PROBE_DROP * e.by_delay {
+                e.probe_wait = PROBE_WAIT
+                e.probe_at = .Some(soon)
+            } else { e.probe_at = .Some(std.num.max(e.probe_at.unwrap_or(soon), soon)) }
+            if lower < e.by_delay { e.by_delay = std.f64.max(lower, e.range.min.to_f64()) }
+            if !quiet {
+                learn_link(mut e, rate)
+                e.draining = .Some(now + DRAIN_TIME)
+            }
+        }
+        .Increase => {
+            let .Some(rate) = received else { return }
+            let seconds = std.f64.min(since.to_f64() / 1_000_000.0, 1.0)
+            let near = if e.link is .Some(link) {
+                let spread = 3.0 * std.f64.pow(e.link_variance * link * 1000.0, 0.5)
+                if rate > link + spread { e.link = .None }
+                rate >= link - spread && rate <= link + spread
+            } else { false }
+            // Up to just below what the link carried at the last congestion there is no need to search.
+            let known = BETA * e.link.unwrap_or(0.0)
+            let higher = if e.starting {
+                e.by_delay * std.f64.exp2(seconds)
+            } else if e.by_delay < known {
+                std.f64.min(e.by_delay * std.f64.exp2(seconds), known)
+            } else if near {
+                // About one packet more for each response time.
+                e.by_delay + std.f64.max(9600.0 * 1_000_000.0 / response.to_f64(), 0.01 * e.by_delay) * seconds
+            } else {
+                e.by_delay * std.f64.pow(1.08, seconds)
+            }
+            // Never far above what is known to get through, but being idle lowers nothing.
+            let cap = std.f64.max(1.5 * rate + 10_000.0, e.by_delay)
+            e.by_delay = std.f64.min(std.f64.min(higher, cap), e.range.max.to_f64())
+        }
+    }
+}
+
+/// Keeps the mean and variance of the received rate at congestion, which is what the link carries.
+priv fn learn_link(mut e: Estimator, rate: f64) {
+    let .Some(link) = e.link else {
+        e.link = .Some(rate)
+        return
+    }
+    let mean = 0.95 * link + 0.05 * rate
+    let error = link - rate
+    e.link_variance = std.f64.clamp(0.95 * e.link_variance + 0.05 * error * error / std.f64.max(link, 1.0) / 1000.0, 0.4, 2.5)
+    // A rate far from the mean belongs to a changed link.
+    let spread = 3.0 * std.f64.pow(e.link_variance * link * 1000.0, 0.5)
+    e.link = .Some(if rate < link - spread { rate } else { mean })
+}
+
+/// Section 6: the rate that the loss allows.
+priv fn by_loss(mut e: Estimator, now: u64) {
+    if e.window_since == 0 { e.window_since = now }
+    let over = e.window_packets >= LOSS_PACKETS || (now >= e.window_since + LOSS_TIME && e.window_packets >= MIN_LOSS_PACKETS)
+    if !over { return }
+    apply_loss(mut e, e.window_lost.to_f64() / e.window_packets.to_f64())
+    e.window += 1
+    e.window_since = now
+    e.window_packets = 0
+    e.window_lost = 0
+}
+
+priv fn apply_loss(mut e: Estimator, loss: f64) {
+    e.loss = loss
+    if loss > 0.1 {
+        e.starting = false
+        e.by_loss = std.f64.max(allowed(e) * (1.0 - 0.5 * loss), e.range.min.to_f64())
+    } else if loss < 0.02 {
+        e.by_loss = std.f64.min(e.by_loss * 1.05, e.range.max.to_f64())
+    }
+}
+
+/// Takes in the loss from a receiver report, out of 256. It counts only without transport feedback.
+pub fn Estimator.report(mut e: Estimator, now: u64, fraction_lost: u8) {
+    if e.feedback_at is .Some(_) { return }
+    apply_loss(mut e, fraction_lost.to_f64() / 256.0)
+    // Without arrival times, only the loss shows how much gets through.
+    if fraction_lost < 5 {
+        let seconds = if e.changed_at is .Some(at) { std.f64.min((now - std.num.min(at, now)).to_f64() / 1_000_000.0, 1.0) } else { 0.0 }
+        e.by_delay = std.f64.min(e.by_delay * std.f64.pow(1.08, seconds), e.range.max.to_f64())
+        recover(mut e, seconds)
+    }
+    e.changed_at = .Some(now)
+}
+
+/// When `tick` has something to do.
+pub fn Estimator.deadline(e: Estimator) -> Option<u64> {
+    if e.feedback_at is .None || e.open == e.next { return .None }
+    // Only packets that have been out for long enough count.
+    let oldest = e.sent[e.open % SENT].at
+    .Some(std.num.max(e.halved_at, oldest) + SILENCE)
+}
+
+/// Lowers the rate when feedback stays away although packets go out.
+pub fn Estimator.tick(mut e: Estimator, now: u64) {
+    // Feedback ends the draining too, but none comes while nothing is sent.
+    if e.draining is .Some(until) { if now >= until { e.draining = .None } }
+    let .Some(due) = e.deadline() else { return }
+    if now < due { return }
+    e.halved_at = now
+    e.starting = false
+    e.by_delay = std.f64.max(e.target().to_f64() * 0.5, e.range.min.to_f64())
+}

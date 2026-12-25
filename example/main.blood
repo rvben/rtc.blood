@@ -1,0 +1,80 @@
+/// Two peers in one program that exchange a message. The packets go from one to the other in memory
+/// and the time is a number, because `rtc` leaves both to its caller. `interop/udp.blood` has the same
+/// loop with sockets and a clock.
+namespace example
+
+struct Side { peer: rtc.peer.Peer, address: std.sys.SocketAddr, fingerprint: [u8; 32] }
+
+/// Gives up after this many microseconds of the connection's own time.
+priv const LIMIT: u64 = 10_000_000
+
+/// A peer with a new key and certificate.
+fn Side.new(controlling: bool, address: std.sys.SocketAddr) -> Side needs { std.sys.Random, rtc.crypto.Primitives } fails { std.os.Errno, rtc.crypto.Error } {
+    let bytes = std.sys.Random.bytes(40)?
+    let seed = [0u8; 32]
+    for i in 0..32u64 { seed[i] = bytes[i] }
+    let serial = [0u8; 8]
+    for i in 0..8u64 { serial[i] = bytes[32 + i] }
+    let key = rtc.crypto.Primitives.p256_generate()?
+    let certificate = rtc.dtls.certificate(key, serial)?
+    let fingerprint = rtc.crypto.Primitives.sha256(certificate)?
+    let peer = rtc.peer.Peer.new(0, rtc.peer.Config.new(controlling, key, certificate), seed)?
+    peer.add_local(rtc.ice.Candidate.host(address, 65535))
+    Side { peer, address, fingerprint }
+}
+
+/// What the other side has to know. In a real program this travels over your own signaling, which must
+/// prove who sent it: the fingerprint decides whom the connection trusts.
+fn Side.describe(s: Side, role: rtc.dtls.Role) -> rtc.peer.Remote {
+    rtc.peer.Remote { credentials: s.peer.credentials(), fingerprint: s.fingerprint, role, sctp_port: 5000, max_message: 65_536 }
+}
+
+/// Hands every packet of `from` to `to`.
+fn carry(now: u64, mut from: Side, mut to: Side) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    while from.peer.poll_transmit() is .Some(t) { to.peer.handle_packet(now, t.path.remote, t.path.local, t.packet)? }
+}
+
+fn talk() -> str needs { std.sys.Random, rtc.crypto.Primitives } fails { std.os.Errno, rtc.crypto.Error, rtc.sctp.Refused, std.Malformed } {
+    let a = Side.new(true, std.sys.SocketAddr.parse("192.0.2.1:5000")?)?
+    let b = Side.new(false, std.sys.SocketAddr.parse("192.0.2.2:5000")?)?
+    // The role is that of the side that connects: `a` is the client of the DTLS handshake.
+    let of_a = a.describe(.Server)
+    let of_b = b.describe(.Client)
+    if !a.peer.connect(0, move of_b)? || !b.peer.connect(0, move of_a)? { fail std.Malformed { at: 0 } }
+    a.peer.add_remote(rtc.ice.Candidate.host(b.address, 65535))
+    b.peer.add_remote(rtc.ice.Candidate.host(a.address, 65535))
+
+    let now = 0u64
+    while now < LIMIT {
+        a.peer.handle_timeout(now)?
+        b.peer.handle_timeout(now)?
+        carry(now, mut a, mut b)?
+        carry(now, mut b, mut a)?
+        while a.peer.poll_event() is .Some(e) {
+            match e {
+                .Data(.Connected) => { let _ = a.peer.open_channel(now, rtc.sctp.Settings { label: "chat" })? }
+                .Data(.Opened { channel }) => a.peer.send_message(now, channel, .Text, std.bytes.of_str("hello"))?
+                .Data(.Message { channel: _, kind: _, data }) => return "after ${now / 1000} ms came back: ${std.bytes.to_str(data)?}"
+                _ => ()
+            }
+        }
+        while b.peer.poll_event() is .Some(e) {
+            match e {
+                .Data(.Message { channel, kind, data }) => b.peer.send_message(now, channel, kind, data)?
+                _ => ()
+            }
+        }
+        now += 1000
+    }
+    fail std.Malformed { at: 0 }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError } {
+    let said: Option<str> = provide { rtc.openssl.Native, rtc.openssl.OpenSsl } { try talk() }
+    let .Some(text) = said else {
+        std.sys.Stdio.eprintln("the two peers did not connect")
+        return 1
+    }
+    std.sys.Stdio.write_out("${text}\n")?
+    0
+}

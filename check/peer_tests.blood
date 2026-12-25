@@ -1,0 +1,350 @@
+/// Two whole connections over a simulated network: every layer, real cryptography, no sockets.
+namespace check
+
+struct End { peer: rtc.peer.Peer, addr: std.sys.SocketAddr, fingerprint: [u8; 32], events: Vec<rtc.peer.Event> }
+
+struct Parcel { at: u64, to: u64, from: std.sys.SocketAddr, dest: std.sys.SocketAddr, packet: Vec<u8> }
+
+struct Link {
+    ends: Vec<End>
+    now: u64
+    seed: u64
+    loss: u64
+    delay: u64
+    jitter: u64
+    /// Bits per second of each direction, and when each is free again. The queue holds 200 ms.
+    rate: u64
+    free: [u64; 2]
+    /// Nothing gets through.
+    cut: bool
+    air: Vec<Parcel>
+    sent: u64
+}
+
+fn Link.end(now: u64, seed: u64, who: u8) -> End needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let key = rtc.crypto.Primitives.p256_generate()?
+    let certificate = rtc.dtls.certificate(key, [who; 8])?
+    let fingerprint = rtc.crypto.Primitives.sha256(certificate)?
+    let config = rtc.peer.Config.new(who == 0, key, certificate)
+    config.retry = 50_000
+    let peer = rtc.peer.Peer.new(now, config, seed_of(seed, 10 + who))?
+    let addr = address("192.0.2.${1 + who}:5000")
+    peer.add_local(rtc.ice.Candidate.host(addr, 65535))
+    End { peer, addr, fingerprint, events: [] }
+}
+
+fn Link.new(seed: u64) -> Link needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let now = 7 * SECOND
+    Link {
+        ends: [Link.end(now, seed, 0)?, Link.end(now, seed, 1)?], now, seed: seed % 0x7fff_ffff, loss: 0, delay: 10_000, jitter: 0
+        rate: 1_000_000_000, free: [0u64, 0], cut: false, air: [], sent: 0
+    }
+}
+
+fn Link.dice(mut n: Link, sides: u64) -> u64 {
+    n.seed = (n.seed * 1_103_515_245 + 12_345) % 0x8000_0000
+    (n.seed >> 8) % sides
+}
+
+fn Link.remote(n: Link, of: u64, role: rtc.dtls.Role) -> rtc.peer.Remote {
+    rtc.peer.Remote {
+        credentials: n.ends[of].peer.credentials(), fingerprint: n.ends[of].fingerprint, role, sctp_port: 5000, max_message: 262_144
+    }
+}
+
+/// Lets both sides know each other. The first side is the DTLS client.
+fn Link.introduce(mut n: Link) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let a = n.remote(1, .Client)
+    let b = n.remote(0, .Server)
+    assert n.ends[0].peer.connect(n.now, a)?
+    assert n.ends[1].peer.connect(n.now, b)?
+    n.exchange_candidates()
+}
+
+fn Link.exchange_candidates(mut n: Link) {
+    for i in 0..2u64 {
+        let c = rtc.ice.Candidate.host(n.ends[1 - i].addr, 65535)
+        n.ends[i].peer.add_remote(c)
+    }
+}
+
+fn Link.collect(mut n: Link) {
+    for i in 0..2u64 {
+        while n.ends[i].peer.poll_event() is .Some(e) { n.ends[i].events.push(e) }
+        while n.ends[i].peer.poll_transmit() is .Some(t) {
+            n.sent += 1
+            assert t.packet.len() <= rtc.dtls.MTU
+            assert t.path.local == n.ends[i].addr
+            if n.cut || n.dice(100) < n.loss { continue }
+            let start = std.num.max(n.now, n.free[i])
+            if start > n.now + 200_000 { continue }
+            n.free[i] = start + (t.packet.len() + 28) * 8_000_000 / n.rate
+            let at = n.free[i] + n.delay + (if n.jitter > 0 { n.dice(n.jitter) } else { 0u64 })
+            n.air.push(Parcel { at, to: 1 - i, from: t.path.local, dest: t.path.remote, packet: t.packet })
+        }
+    }
+}
+
+fn Link.run(mut n: Link, time: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let end = n.now + time
+    n.collect()
+    let steps = 0u64
+    loop {
+        steps += 1
+        assert steps < 200_000
+        let next = end + 1
+        for d in n.air { next = std.num.min(next, d.at) }
+        for e in n.ends { if e.peer.deadline() is .Some(t) { next = std.num.min(next, t) } }
+        if next > end { break }
+        n.now = std.num.max(n.now, next)
+        let now = n.now
+        let due = n.air.filter({ d => d.at <= now })
+        n.air.retain({ d => d.at > now })
+        for d in due {
+            if n.ends[d.to].addr == d.dest { n.ends[d.to].peer.handle_packet(now, d.dest, d.from, d.packet)? }
+        }
+        for i in 0..2u64 { if n.ends[i].peer.deadline() is .Some(t) && t <= now { n.ends[i].peer.handle_timeout(now)? } }
+        n.collect()
+    }
+    n.now = end
+}
+
+fn Link.connect(mut n: Link) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    n.introduce()?
+    let waited = 0u64
+    while !(n.ends[0].peer.is_connected() && n.ends[1].peer.is_connected()) {
+        assert waited < 200
+        waited += 1
+        n.run(50_000)?
+    }
+}
+
+/// Prepares a video stream from the first side to the second.
+fn Link.video(mut n: Link) {
+    let rtx: Option<rtc.rtp.Rtx> = .Some(rtc.rtp.Rtx { ssrc: 2000, payload_type: 97 })
+    let stream = n.ends[0].peer.send_stream(rtc.rtp.StreamConfig {
+        codec: .H264, payload_type: 96, clock_rate: 90_000, ssrc: 1000, rtx, mid: [0x76], first_sequence: 65_500, first_timestamp: 0xffff_0000
+    })
+    assert stream == .Some(0)
+    assert n.ends[1].peer.receive_stream(rtc.rtp.ReceiverConfig { codec: .H264, payload_type: 96, clock_rate: 90_000, ssrc: 1000, rtx, local: 0 }) == 0
+}
+
+/// Something with the shape of an H.264 frame. `number` is in the last bytes.
+fn h264(keyframe: bool, number: u32, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if keyframe {
+        out.push_bytes(packet("000000016742c01eaa0000000168ce3c80"))
+        out.push_bytes(packet("0000000165b8"))
+    } else {
+        out.push_bytes(packet("00000001419a"))
+    }
+    for i in 0..len { out.push((1 + i % 250).to_u8()) }
+    // Never zero, so that they do not look like the start of a unit.
+    out.push(((number >> 7) & 127).to_u8() | 0x80)
+    out.push((number & 127).to_u8() | 0x80)
+    out.push(0x80)
+    out
+}
+
+/// Sends `count` frames, 60 each second, with a keyframe at the start and whenever one is needed.
+fn Link.film(mut n: Link, count: u32, len: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let keyframe = true
+    let seen = n.ends[0].events.len()
+    for i in 0..count {
+        for e in n.ends[0].events[seen..n.ends[0].events.len()] { if e is .Media(.KeyframeNeeded(_)) { keyframe = true } }
+        seen = n.ends[0].events.len()
+        keyframe = !n.ends[0].peer.send_frame(n.now, 0, n.now, h264(keyframe, i, if keyframe { len * 6 } else { len }))?
+        n.run(16_667)?
+    }
+}
+
+/// The numbers of the frames that the second side got.
+fn Link.frames(n: Link) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for e in n.ends[1].events {
+        if e is .Frame { frame } {
+            let d = frame.data.clone()
+            out.push(((d[d.len() - 3] & 127).to_u32() << 7) | (d[d.len() - 2] & 127).to_u32())
+        }
+    }
+    out
+}
+
+test "connection: both sides connect and media and data arrive" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Link.new(1)?
+        n.video()
+        n.connect()?
+        n.film(120, 8000)?
+        n.run(100_000)?
+        let got = n.frames()
+        assert got.len() == 120
+        for i in 0..120u64 { assert got[i].to_u64() == i }
+
+        let id = n.ends[0].peer.open_channel(n.now, rtc.sctp.Settings { label: "input" })?
+        n.ends[0].peer.send_message(n.now, id, .Binary, b"key down")?
+        n.run(100_000)?
+        let heard = false
+        for e in n.ends[1].events {
+            if e is .Data(.Message { channel, data }) { heard = channel == id && rtc.crypto.same(data, b"key down") }
+        }
+        assert heard
+        assert n.ends[1].peer.stats().dropped == 0
+    }
+}
+
+test "connection: media and data survive loss" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Link.new(seed)?
+        n.loss = 5
+        n.jitter = 4000
+        n.video()
+        n.connect()?
+        let id = n.ends[1].peer.open_channel(n.now, rtc.sctp.Settings { label: "clipboard" })?
+        let text = [7u8; 100_000]
+        n.ends[1].peer.send_message(n.now, id, .Binary, text)?
+        n.film(120, 8000)?
+        n.run(3 * SECOND)?
+        // Repairs bring back nearly all frames. The order is always right.
+        let got = n.frames()
+        assert got.len() >= 90
+        for i in 1..got.len() { assert got[i] > got[i - 1] }
+        let whole = false
+        for e in n.ends[0].events { if e is .Data(.Message { data }) { whole = data.len() == 100_000 } }
+        assert whole
+    }
+}
+
+test "connection: the rate follows a narrow path" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Link.new(3)?
+        n.rate = 3_000_000
+        n.video()
+        n.connect()?
+        // An encoder that obeys: the frame size comes from the target.
+        let keyframe = true
+        for i in 0..600u32 {
+            let len = n.ends[0].peer.target() * 85 / 100 / 8 / 60
+            keyframe = !n.ends[0].peer.send_frame(n.now, 0, n.now, h264(keyframe, i, len))?
+            for e in n.ends[0].events { if e is .Media(.KeyframeNeeded(_)) { keyframe = true } }
+            n.ends[0].events.clear()
+            n.run(16_667)?
+        }
+        let target = n.ends[0].peer.target()
+        assert target > 1_000_000 && target < 4_000_000
+        assert n.frames().len() > 400
+    }
+}
+
+test "connection: comes back after the path was gone" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Link.new(4)?
+        n.video()
+        n.connect()?
+        n.film(30, 4000)?
+        n.cut = true
+        n.run(40 * SECOND)?
+        let lost = false
+        for e in n.ends[0].events { if e is .Failed(.NoPath) { lost = true } }
+        assert lost && n.ends[0].peer.path(n.now) is .None
+        assert !n.ends[0].peer.send_frame(n.now, 0, n.now, h264(true, 99, 1000))?
+
+        n.cut = false
+        n.ends[1].events.clear()
+        for i in 0..2u64 { n.ends[i].peer.restart(n.now)? }
+        for i in 0..2u64 {
+            let addr = n.ends[i].addr
+            n.ends[i].peer.add_local(rtc.ice.Candidate.host(addr, 65535))
+            let credentials = n.ends[1 - i].peer.credentials()
+            assert n.ends[i].peer.reconnect(n.now, credentials)?
+        }
+        n.exchange_candidates()
+        n.run(2 * SECOND)?
+        n.film(60, 4000)?
+        n.run(200_000)?
+        assert n.frames().len() == 60
+    }
+}
+
+test "connection: the other side hears a close" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Link.new(5)?
+        n.connect()?
+        n.ends[0].peer.close(n.now)?
+        n.run(SECOND)?
+        let closed = false
+        for e in n.ends[1].events { if e is .Closed { closed = true } }
+        assert closed && !n.ends[0].peer.is_connected() && !n.ends[1].peer.is_connected()
+        assert n.ends[1].peer.deadline() is .None
+    }
+}
+
+test "connection: the other side hears of an end that gets lost at first" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Link.new(5)?
+        n.connect()?
+        n.cut = true
+        assert n.ends[0].peer.finish(n.now)?
+        n.run(50_000)?
+        n.cut = false
+        n.run(SECOND)?
+        for i in 0..2u64 {
+            let ended = false
+            for e in n.ends[i].events { if e is .Data(.Ended { reason: .Finished }) { ended = true } }
+            assert ended
+        }
+        assert !n.ends[0].peer.finish(n.now)?
+    }
+}
+
+test "connection: messages are not taken from the first word of an end, which is before the event" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Link.new(5)?
+        n.connect()?
+        assert n.ends[1].peer.takes_messages()
+        assert n.ends[0].peer.finish(n.now)?
+        assert !n.ends[0].peer.takes_messages()
+        let between = 0u32
+        for _ in 0..500u32 {
+            n.run(1000)?
+            let ended = false
+            for e in n.ends[1].events { if e is .Data(.Ended { reason: _ }) { ended = true } }
+            if ended { break }
+            if !n.ends[1].peer.takes_messages() { between += 1 }
+        }
+        assert between > 0
+        assert !n.ends[1].peer.takes_messages()
+    }
+}
+
+test "connection: another certificate is refused" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Link.new(6)?
+        n.ends[1].fingerprint[0] = n.ends[1].fingerprint[0] ^ 1
+        n.introduce()?
+        n.run(5 * SECOND)?
+        let refused = false
+        for e in n.ends[0].events { if e is .Failed(.Handshake(.WrongCertificate)) { refused = true } }
+        assert refused && !n.ends[0].peer.is_connected() && !n.ends[1].peer.is_connected()
+    }
+}
+
+test "connection: a handshake that overtakes the choice of a path is not lost" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        for client in [0u64, 1] {
+            let n = Link.new(seed + 1)?
+            // Packets overtake each other.
+            n.delay = 500
+            n.jitter = 2000
+            let a = n.remote(1, if client == 0 { .Client } else { .Server })
+            let b = n.remote(0, if client == 1 { .Client } else { .Server })
+            assert n.ends[0].peer.connect(n.now, a)?
+            assert n.ends[1].peer.connect(n.now, b)?
+            n.exchange_candidates()
+            let start = n.now
+            while !(n.ends[0].peer.is_connected() && n.ends[1].peer.is_connected()) { n.run(1_000)? }
+            // The shortest wait before a client repeats itself is 50 ms.
+            assert n.now - start < 50_000
+        }
+    }
+}

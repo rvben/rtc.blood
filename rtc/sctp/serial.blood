@@ -1,0 +1,26 @@
+/// Serial number arithmetic (RFC 1982, as used by RFC 9260 section 1.6): transmission sequence
+/// numbers and stream sequence numbers wrap, so "later" means "less than half the range ahead".
+namespace rtc.sctp
+
+@overflow(wrap)
+fn plus(a: u32, n: u32) -> u32 { a + n }
+
+/// How far `b` lies ahead of `a`, going round.
+@overflow(wrap)
+fn ahead(a: u32, b: u32) -> u32 { b - a }
+
+fn is_after(a: u32, b: u32) -> bool {
+    let d = ahead(b, a)
+    d != 0 && d < 0x8000_0000
+}
+
+@overflow(wrap)
+fn plus16(a: u16, n: u16) -> u16 { a + n }
+
+@overflow(wrap)
+fn ahead16(a: u16, b: u16) -> u16 { b - a }
+
+fn is_after16(a: u16, b: u16) -> bool {
+    let d = ahead16(b, a)
+    d != 0 && d < 0x8000
+}

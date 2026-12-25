@@ -1,0 +1,236 @@
+/// The STUN and TURN servers of a peer. They give it candidates that work across NATs: the address
+/// that a server sees, and an address on a relay.
+///
+/// The peer keeps the protocol with each server and the caller carries the messages: it sends what
+/// `poll_server` gives to that server, and passes what comes back to `handle_server`. What goes
+/// through a relay never shows up elsewhere: `poll_transmit` only has datagrams that go out directly.
+namespace rtc.peer
+
+/// A message for a server, with the number that `add_stun` or `add_relay` gave it.
+pub struct ServerPacket { pub server: u64, pub packet: Vec<u8> }
+
+/// A TURN server has named another one to ask. Messages for `server` go to `address` from now on.
+@derive(Copy, Eq)
+pub struct ServerMoved { pub server: u64, pub address: std.sys.SocketAddr }
+
+/// One server. It has either a query or a relay.
+priv struct Server {
+    /// The address of the socket that the messages of this server use.
+    local: std.sys.SocketAddr
+    queries: Vec<rtc.stun.Query>
+    relays: Vec<rtc.turn.Client>
+    /// The address of the socket as the server sees it.
+    mapped: Option<std.sys.SocketAddr>
+    /// Whether the way to a relay is a stream. The address that the server sees is then of no use.
+    reliable: bool
+    /// How many candidates of the other side the relay has permissions for.
+    permitted: u64
+    /// Where the relay sent us, until the caller has taken it.
+    redirect: Option<std.sys.SocketAddr>
+    /// Only one redirection is followed, so that two servers cannot send us to and fro.
+    moved: bool
+}
+
+/// The most servers of one peer.
+priv const MAX_SERVERS: u64 = 8
+
+/// Asks a STUN server which address it sees the socket `local` at. `.None` with too many servers.
+pub fn Peer.add_stun(mut p: Peer, now: u64, local: std.sys.SocketAddr) -> Option<u64> needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    if p.over || p.servers.len() >= MAX_SERVERS { return .None }
+    let block = p.random.block()?
+    let id = [0u8; 12]
+    for i in 0..12u64 { id[i] = block[i] }
+    p.servers.push(Server { local, queries: [rtc.stun.Query.new(now, id)], relays: [], mapped: .None, reliable: false, permitted: 0, redirect: .None, moved: false })
+    let n = p.servers.len() - 1
+    p.serve(now)?
+    .Some(n)
+}
+
+/// Asks a TURN server for a relayed address. The messages for it use the socket or stream `local`,
+/// and `reliable` says that they travel over a stream. `.None` with too many servers, or when the
+/// credentials cannot be valid.
+pub fn Peer.add_relay(mut p: Peer, now: u64, local: std.sys.SocketAddr, move credentials: rtc.turn.Credentials, reliable: bool) -> Option<u64>
+    needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    if p.over || p.servers.len() >= MAX_SERVERS || !credentials.is_valid() { return .None }
+    let client = rtc.turn.Client.new(now, move credentials, reliable, p.random.block()?)?
+    p.servers.push(Server { local, queries: [], relays: [client], mapped: .None, reliable, permitted: 0, redirect: .None, moved: false })
+    let n = p.servers.len() - 1
+    p.serve(now)?
+    .Some(n)
+}
+
+pub fn Peer.poll_server(mut p: Peer) -> Option<ServerPacket> { p.to_servers.pop_front() }
+
+/// A server that the caller has to reach at another address. Take this before `poll_server`. Over a
+/// stream, the caller makes a new connection there.
+pub fn Peer.poll_redirect(mut p: Peer) -> Option<ServerMoved> {
+    for i in 0..p.servers.len() {
+        let .Some(address) = p.servers[i].redirect else { continue }
+        p.servers[i].redirect = .None
+        return .Some(ServerMoved { server: i, address })
+    }
+    .None
+}
+
+/// Gives up server `server`, because the caller cannot reach it any more.
+pub fn Peer.server_gone(mut p: Peer, server: u64) {
+    if server >= p.servers.len() { return }
+    let used = !p.servers[server].queries.is_empty() || !p.servers[server].relays.is_empty()
+    let relay = !p.servers[server].relays.is_empty()
+    p.servers[server].queries.clear()
+    p.servers[server].relays.clear()
+    if used && relay && !p.over { p.events.push_back(.RelayFailed { server, failure: .Unreachable }) }
+}
+
+/// Whether a server still has to answer before all candidates are known. A server that does not answer
+/// keeps this true until it is given up, so bound the wait for it.
+pub fn Peer.gathering(p: Peer) -> bool {
+    p.servers.any({ s => s.queries.any({ q => !q.is_done() }) || s.relays.any({ c => c.is_allocating() }) })
+}
+
+/// Our candidates so far, to send to the other side.
+pub fn Peer.local_candidates(p: Peer) -> [rtc.ice.Candidate] { p.agent.local_candidates() }
+
+/// Takes in a message from server `server`: a datagram, or one message of its stream. The caller has
+/// checked that it came from there.
+pub fn Peer.handle_server(mut p: Peer, now: u64, server: u64, packet: [u8]) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    if server >= p.servers.len() { return }
+    for i in 0..p.servers[server].queries.len() {
+        if p.servers[server].queries[i].receive(packet) is .Some(mapped) { p.saw(server, mapped) }
+    }
+    if p.servers[server].relays.is_empty() { return }
+    let received = p.servers[server].relays[0].receive(now, packet)?
+    let relayed = p.servers[server].relays[0].relayed()
+    p.serve(now)?
+    let .Some(r) = received else { return }
+    let .Some(at) = relayed else { return }
+    // What a peer sent to the relayed address counts as arrived there.
+    p.arrived(now, at, r.peer, r.data)?
+}
+
+/// Whether a relay still has to confirm that its allocation ended, after `close`.
+pub fn Peer.releasing(p: Peer) -> bool { p.over && p.servers.any({ s => s.relays.any({ c => !c.is_done() }) }) }
+
+/// Whether packets go through a relay, ours or the other side's.
+pub fn Peer.is_relayed(p: Peer, now: u64) -> bool { p.agent.is_relayed(now) }
+
+/// A server has told the address that it sees one of our sockets at.
+priv fn Peer.saw(mut p: Peer, server: u64, mapped: std.sys.SocketAddr) {
+    p.servers[server].mapped = .Some(mapped)
+    p.offer_reflexive(server)
+}
+
+priv fn Peer.offer_reflexive(mut p: Peer, server: u64) {
+    let .Some(mapped) = p.servers[server].mapped else { return }
+    // Telling the other side where this machine is would defeat the relay.
+    if p.config.relay_only || p.servers[server].reliable { return }
+    let local = p.servers[server].local
+    if mapped.is_v4() != local.is_v4() { return }
+    p.gathered(rtc.ice.Candidate.reflexive(mapped, local, (65535 - server).to_u16()))
+}
+
+priv fn Peer.offer_relayed(mut p: Peer, server: u64) {
+    if p.servers[server].relays.is_empty() { return }
+    let .Some(relayed) = p.servers[server].relays[0].relayed() else { return }
+    // A relay reached over datagrams beats one reached over a stream, which adds delay on losses.
+    let preference = (if p.servers[server].reliable { 32767 - server } else { 65535 - server }).to_u16()
+    p.gathered(rtc.ice.Candidate.relayed(relayed, preference))
+}
+
+/// Adds a candidate that a server gave, and lets the caller send it to the other side.
+priv fn Peer.gathered(mut p: Peer, c: rtc.ice.Candidate) {
+    if p.agent.add_local(c) { p.events.push_back(.Candidate(c)) }
+}
+
+/// The candidates of all servers, for a new generation of the agent.
+fn Peer.offer_all(mut p: Peer) {
+    for i in 0..p.servers.len() {
+        p.servers[i].permitted = 0
+        p.offer_reflexive(i)
+        p.offer_relayed(i)
+    }
+}
+
+/// Moves what waits between the servers and the rest of the peer.
+fn Peer.serve(mut p: Peer, now: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    for i in 0..p.servers.len() {
+        for k in 0..p.servers[i].queries.len() {
+            while p.servers[i].queries[k].poll_transmit() is .Some(packet) { p.to_servers.push_back(ServerPacket { server: i, packet }) }
+        }
+        if p.servers[i].relays.is_empty() { continue }
+        while p.servers[i].relays[0].poll_event() is .Some(e) {
+            match e {
+                .Allocated { relayed: _, mapped } => {
+                    if p.over { continue }
+                    p.offer_relayed(i)
+                    if mapped is .Some(address) { p.saw(i, address) }
+                }
+                .Failed(.Redirect(address)) if !p.servers[i].moved && !p.over => {
+                    let client = rtc.turn.Client.new(now, p.servers[i].relays[0].credentials(), p.servers[i].reliable, p.random.block()?)?
+                    p.servers[i].relays[0] = move client
+                    p.servers[i].redirect = .Some(address)
+                    p.servers[i].moved = true
+                }
+                .Failed(failure) => p.events.push_back(.RelayFailed { server: i, failure })
+                .Released => ()
+            }
+        }
+        // The relay lets nothing through from an address that it has no permission for, so every
+        // address that the other side can send from gets one.
+        let remotes = p.agent.remote_candidates()
+        if p.servers[i].relays[0].relayed() is .Some(_) && remotes.len() != p.servers[i].permitted {
+            for c in remotes { p.servers[i].relays[0].permit(now, c.addr.ip())? }
+            p.servers[i].permitted = remotes.len()
+        }
+        while p.servers[i].relays[0].poll_transmit() is .Some(packet) { p.to_servers.push_back(ServerPacket { server: i, packet }) }
+    }
+}
+
+/// The relay whose relayed address is `address`.
+fn Peer.relay_at(p: Peer, address: std.sys.SocketAddr) -> Option<u64> {
+    for i in 0..p.servers.len() {
+        if p.servers[i].relays.is_empty() { continue }
+        if p.servers[i].relays[0].relayed() == .Some(address) { return .Some(i) }
+    }
+    .None
+}
+
+/// Queues a datagram: for its socket, or for the relay that its path starts at.
+fn Peer.emit(mut p: Peer, now: u64, move t: rtc.ice.Transmit) needs { rtc.crypto.Primitives } {
+    let .Some(i) = p.relay_at(t.path.local) else {
+        p.out.push_back(t)
+        return
+    }
+    let sent = try p.servers[i].relays[0].send(now, t.path.remote, t.packet)
+    // A datagram that does not go out counts as lost on the way.
+    if !(sent is .Ok(true)) { p.stats.dropped += 1 }
+    while p.servers[i].relays[0].poll_transmit() is .Some(packet) { p.to_servers.push_back(ServerPacket { server: i, packet }) }
+}
+
+/// Ends all allocations.
+fn Peer.release(mut p: Peer, now: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    for i in 0..p.servers.len() {
+        p.servers[i].queries.clear()
+        for k in 0..p.servers[i].relays.len() { p.servers[i].relays[k].close(now)? }
+    }
+    p.serve(now)?
+}
+
+fn Peer.server_deadline(p: Peer) -> Option<u64> {
+    let t: Option<u64> = .None
+    for s in p.servers {
+        for q in s.queries { t = sooner(t, q.deadline()) }
+        for c in s.relays { t = sooner(t, c.deadline()) }
+    }
+    t
+}
+
+fn Peer.server_timeout(mut p: Peer, now: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    for i in 0..p.servers.len() {
+        for k in 0..p.servers[i].queries.len() { p.servers[i].queries[k].handle_timeout(now) }
+        for k in 0..p.servers[i].relays.len() {
+            if p.servers[i].relays[k].deadline() is .Some(t) && t <= now { p.servers[i].relays[k].handle_timeout(now)? }
+        }
+    }
+    p.serve(now)?
+}

@@ -1,0 +1,789 @@
+/// DTLS 1.2 (RFC 6347) for WebRTC: one cipher suite, certificates on both sides that are checked
+/// against fingerprints, the extended master secret (RFC 7627), and keys for SRTP (RFC 5764).
+///
+/// The caller passes in received packets and the time, sends what `poll_transmit` returns, and calls
+/// `handle_timeout` at `deadline`. All times are microseconds on one clock that never runs backwards.
+namespace rtc.dtls
+
+@derive(Copy, Eq, Show)
+pub enum Role { Client, Server }
+
+@derive(Copy, Eq, Show)
+pub enum Failure {
+    /// The other side did not finish the handshake in time.
+    Timeout
+    /// The other side showed a certificate with another fingerprint.
+    WrongCertificate
+    /// The other side ended the connection with this alert (RFC 5246 section 7.2).
+    Refused(u8)
+    /// The other side broke the protocol or lacks something we require. This alert was sent to it.
+    Violation(u8)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    /// The other side is who it should be, and data may flow.
+    Connected
+    /// The other side ended the connection.
+    Closed
+    Failed(Failure)
+}
+
+@derive(Copy, Eq, Show)
+pub enum SendError { NotConnected, TooLarge, Crypto }
+
+/// The master keys for SRTP. Ours protect what we send.
+pub struct SrtpKeys {
+    /// The number of the protection profile (RFC 5764 section 4.1.2, RFC 7714 section 14.2).
+    pub profile: u16
+    pub local_key: Vec<u8>
+    pub local_salt: Vec<u8>
+    pub remote_key: Vec<u8>
+    pub remote_salt: Vec<u8>
+}
+
+pub const SRTP_AES128_CM_SHA1_80: u16 = 0x0001
+pub const SRTP_AEAD_AES_128_GCM: u16 = 0x0007
+pub const SRTP_AEAD_AES_256_GCM: u16 = 0x0008
+
+/// Bytes that a record adds to the data in it.
+pub const OVERHEAD: u64 = 37
+
+/// Largest datagram that is sent.
+pub const MTU: u64 = 1200
+
+/// The shortest first wait. The other side needs time for its signature too.
+priv const MIN_RETRY: u64 = 50_000
+/// Time before a flight is first repeated. RFC 6347 section 4.2.4.1 suggests a second unless the
+/// application knows better: a round trip is known here from ICE.
+pub const DEFAULT_RETRY: u64 = 250_000
+priv const MAX_RETRY: u64 = 4_000_000
+priv const TIME_LIMIT: u64 = 30_000_000
+/// How long the handshake goes on after an alert that anyone could have sent.
+priv const DOUBT_LIMIT: u64 = 2_000_000
+
+priv const HEADER: u64 = 13
+priv const EXPLICIT_NONCE: u64 = 8
+priv const MESSAGE_HEADER: u64 = 12
+priv const MAX_MESSAGE: u64 = 16_384
+/// Messages ahead of the expected one that are kept.
+priv const MAX_AHEAD: u64 = 8
+/// Protected records that are kept until they can be read.
+priv const MAX_EARLY: u64 = 8
+priv const LAST_SEQUENCE: u64 = 0xffff_ffff_ffff
+
+priv const CHANGE_CIPHER_SPEC: u8 = 20
+priv const ALERT: u8 = 21
+priv const HANDSHAKE: u8 = 22
+priv const APPLICATION_DATA: u8 = 23
+
+priv const CLOSE_NOTIFY: u8 = 0
+priv const UNEXPECTED_MESSAGE: u8 = 10
+priv const HANDSHAKE_FAILURE: u8 = 40
+priv const BAD_CERTIFICATE: u8 = 42
+priv const UNSUPPORTED_CERTIFICATE: u8 = 43
+priv const ILLEGAL_PARAMETER: u8 = 47
+priv const DECODE_ERROR: u8 = 50
+priv const DECRYPT_ERROR: u8 = 51
+priv const PROTOCOL_VERSION: u8 = 70
+priv const INTERNAL_ERROR: u8 = 80
+priv const UNSUPPORTED_EXTENSION: u8 = 110
+
+/// Ends the handshake with this alert.
+@derive(Copy, Eq, Show)
+priv struct Fault { alert: u8 }
+
+@derive(Copy, Eq, Show)
+priv enum State { Idle, Handshaking, Connected, Closed }
+
+/// Part of the current flight: a handshake message, or a ChangeCipherSpec without a body.
+priv struct Outgoing { content: u8, protected: bool, kind: u8, sequence: u16, body: Vec<u8> }
+
+/// A handshake message whose fragments are still coming in.
+priv struct Incoming { kind: u8, protected: bool, sequence: u16, body: Vec<u8>, have: Vec<bool>, missing: u64 }
+
+@derive(Copy)
+priv struct Header { content: u8, version: u16, epoch: u16, sequence: u64, start: u64, end: u64 }
+
+@derive(Copy)
+priv struct Cipher {
+    seal: rtc.crypto.Key
+    seal_salt: [u8; 4]
+    open: rtc.crypto.Key
+    open_salt: [u8; 4]
+}
+
+pub struct Connection {
+    role: Role
+    key: rtc.crypto.Key
+    certificate: Vec<u8>
+    remote_fingerprint: [u8; 32]
+    profiles: Vec<u16>
+    state: State
+    /// The handshake message that must come next.
+    expect: u8
+    local_random: [u8; 32]
+    remote_random: [u8; 32]
+    cookie: Vec<u8>
+    /// Our half of the key agreement, until it is done.
+    ephemeral: Option<rtc.crypto.Key>
+    remote_ephemeral: Vec<u8>
+    remote_point: Vec<u8>
+    master: Vec<u8>
+    /// All handshake messages so far, as if none had been fragmented.
+    transcript: Vec<u8>
+    cipher: Option<Cipher>
+    profile: Option<u16>
+    srtp: Option<SrtpKeys>
+
+    next_send: u16
+    next_receive: u16
+    incoming: Vec<Incoming>
+    early: Vec<Vec<u8>>
+    early_data: Vec<Vec<u8>>
+    flight: Vec<Outgoing>
+    flight_sent: u64
+    retry: u64
+    resend_at: Option<u64>
+    limit: u64
+    /// A fatal alert that was not protected, so that anyone could have sent it.
+    doubt: Option<u8>
+
+    plain_sequence: u64
+    sealed_sequence: u64
+    /// Highest protected sequence number received, and which of the 64 up to it were.
+    newest: u64
+    window: u64
+
+    out: std.VecDeque<Vec<u8>>
+    data: std.VecDeque<Vec<u8>>
+    events: std.VecDeque<Event>
+}
+
+/// `profiles` are the SRTP profiles we support, best first; none for data only. `retry` is the time
+/// before a flight is repeated, a little above the round-trip time.
+pub fn Connection.new(role: Role, key: rtc.crypto.Key, certificate: [u8], remote_fingerprint: [u8; 32], profiles: [u16], seed: [u8; 32], retry: u64) -> Connection needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } requires retry >= 10_000 && certificate.len() < 8192 {
+    let random = rtc.wire.Random.new(seed)
+    Connection {
+        role, key, certificate: certificate.to_vec(), remote_fingerprint, profiles: profiles.to_vec(), state: State.Idle
+        expect: if role == Role.Client { SERVER_HELLO } else { CLIENT_HELLO }
+        local_random: random.block()?, remote_random: [0u8; 32], cookie: [], ephemeral: .None
+        remote_ephemeral: [], remote_point: [], master: [], transcript: [], cipher: .None, profile: .None, srtp: .None
+        next_send: 0, next_receive: 0, incoming: [], early: [], early_data: [], flight: [], flight_sent: 0
+        retry, resend_at: .None, limit: 0, doubt: .None
+        plain_sequence: 0, sealed_sequence: 0, newest: 0, window: 0
+        out: std.VecDeque.new<Vec<u8>>(), data: std.VecDeque.new<Vec<u8>>(), events: std.VecDeque.new<Event>()
+    }
+}
+
+/// Uses a known round-trip time in microseconds for the first wait, which gets no longer than `retry`.
+/// Only before `start`.
+pub fn Connection.set_rtt(mut c: Connection, rtt: u64) {
+    if c.state == State.Idle { c.retry = std.num.min(c.retry, std.num.max(MIN_RETRY, std.num.min(rtt, c.retry) * 2)) }
+}
+
+/// Starts the handshake: the client speaks first. Packets that arrive before this are ignored.
+pub fn Connection.start(mut c: Connection, now: u64) needs { rtc.crypto.Primitives } {
+    if c.state != State.Idle { return }
+    c.state = State.Handshaking
+    c.limit = now + TIME_LIMIT
+    if c.role == Role.Client {
+        let hello = client_hello(c.local_random, [], c.profiles)
+        c.say(CLIENT_HELLO, hello)
+        c.send_flight(now)
+    }
+}
+
+pub fn Connection.is_connected(c: Connection) -> bool { c.state == State.Connected }
+
+/// The keys for SRTP once connected. `.None` when both sides have no profile in common.
+pub fn Connection.srtp_keys(c: Connection) -> Option<SrtpKeys> { if c.is_connected() { c.srtp.clone() } else { .None } }
+
+pub fn Connection.poll_transmit(mut c: Connection) -> Option<Vec<u8>> { c.out.pop_front() }
+
+pub fn Connection.poll_event(mut c: Connection) -> Option<Event> { c.events.pop_front() }
+
+/// Received application data, one record at a time.
+pub fn Connection.poll_data(mut c: Connection) -> Option<Vec<u8>> { c.data.pop_front() }
+
+/// Queues one record of application data.
+pub fn Connection.send(mut c: Connection, data: [u8]) needs { rtc.crypto.Primitives } fails { SendError } {
+    if c.state != State.Connected { fail SendError.NotConnected }
+    if data.len() + OVERHEAD > MTU { fail SendError.TooLarge }
+    let record = c.record(APPLICATION_DATA, true, data) catch { _ => fail SendError.Crypto }
+    c.out.push_back(record)
+}
+
+/// Ends the connection and tells the other side.
+pub fn Connection.close(mut c: Connection) needs { rtc.crypto.Primitives } {
+    if c.state == State.Connected { c.alert(1, CLOSE_NOTIFY) }
+    c.end()
+}
+
+/// When `handle_timeout` has something to do.
+pub fn Connection.deadline(c: Connection) -> Option<u64> {
+    if c.state != State.Handshaking { return .None }
+    if c.resend_at is .Some(t) { return .Some(std.num.min(t, c.limit)) }
+    .Some(c.limit)
+}
+
+pub fn Connection.handle_timeout(mut c: Connection, now: u64) needs { rtc.crypto.Primitives } {
+    if c.state != State.Handshaking { return }
+    if now >= c.limit {
+        let why = if c.doubt is .Some(alert) { Failure.Refused(alert) } else { Failure.Timeout }
+        c.end()
+        c.events.push_back(Event.Failed(why))
+        return
+    }
+    if c.resend_at is .Some(t) && now >= t {
+        // The longer time also holds for the flights after this one (RFC 6347 section 4.2.4.1).
+        c.retry = std.num.min(c.retry * 2, std.num.max(MAX_RETRY, c.retry))
+        c.send_flight(now)
+    }
+}
+
+/// Handles one datagram. Input that is not valid is dropped.
+pub fn Connection.handle_packet(mut c: Connection, now: u64, packet: [u8]) needs { rtc.crypto.Primitives } {
+    c.handle_records(now, packet)
+    // Records that came before the message that made them readable.
+    if c.cipher is .Some(_) && !c.early.is_empty() {
+        let early = std.mem.replace(mut c.early, [])
+        for record in early { c.handle_records(now, record) }
+    }
+}
+
+priv fn read_header(d: [u8], at: u64) -> Option<Header> {
+    if at + HEADER > d.len() { return .None }
+    let r = std.bytes.Reader.new(d[at..at + HEADER])
+    let content = r.u8()?
+    let version = r.u16_be()?
+    let position = r.u64_be()?
+    let len = r.u16_be()?.to_u64()
+    let start = at + HEADER
+    if version >> 8 != 0xfe || start + len > d.len() { return .None }
+    .Some(Header { content, version, epoch: (position >> 48).to_u16(), sequence: position & LAST_SEQUENCE, start, end: start + len })
+}
+
+priv fn Connection.handle_records(mut c: Connection, now: u64, packet: [u8]) needs { rtc.crypto.Primitives } {
+    let at = 0u64
+    while at < packet.len() && (c.state == State.Handshaking || c.state == State.Connected) {
+        let h = read_header(packet, at) ?? return
+        let from = at
+        at = h.end
+        if h.epoch == 0 {
+            let content = packet[h.start..h.end]
+            if h.content == HANDSHAKE {
+                c.handle_handshake(now, false, content)
+            } else if h.content == ALERT && content.len() == 2 && content[0] == 2 && c.state == State.Handshaking {
+                // Not protected, so it may be forged. A real one leaves the handshake without answers.
+                c.doubt = .Some(content[1])
+                c.limit = std.num.min(c.limit, now + DOUBT_LIMIT)
+            }
+            // A ChangeCipherSpec says nothing that the epoch of the next record does not.
+        } else if h.epoch == 1 && h.version == VERSION_1_2 {
+            if c.cipher is .None {
+                if c.early.len() < MAX_EARLY { c.early.push(packet[from..at].to_vec()) }
+                continue
+            }
+            let content = c.open(packet, h) ?? continue
+            c.handle_protected(now, h.content, content)
+        }
+    }
+}
+
+priv fn Connection.handle_protected(mut c: Connection, now: u64, kind: u8, move content: Vec<u8>) needs { rtc.crypto.Primitives } {
+    if kind == HANDSHAKE {
+        c.handle_handshake(now, true, content)
+    } else if kind == APPLICATION_DATA {
+        if c.state == State.Connected {
+            c.data.push_back(content)
+        } else if c.early_data.len() < MAX_EARLY {
+            c.early_data.push(content)
+        }
+    } else if kind == ALERT && content.len() == 2 {
+        if content[1] == CLOSE_NOTIFY {
+            c.alert(1, CLOSE_NOTIFY)
+            c.end()
+            c.events.push_back(Event.Closed)
+        } else if content[0] == 2 {
+            c.end()
+            c.events.push_back(Event.Failed(Failure.Refused(content[1])))
+        }
+    }
+}
+
+/// Decrypts a record. `.None` for a repeated or changed one.
+priv fn Connection.open(mut c: Connection, packet: [u8], h: Header) -> Option<Vec<u8>> needs { rtc.crypto.Primitives } {
+    let len = h.end - h.start
+    if len < EXPLICIT_NONCE + rtc.crypto.TAG_LEN || !c.is_fresh(h.sequence) { return .None }
+    let .Some(cipher) = c.cipher else { return .None }
+    let nonce: Vec<u8> = cipher.open_salt.to_vec()
+    nonce.push_bytes(packet[h.start..h.start + EXPLICIT_NONCE])
+    let plain = len - EXPLICIT_NONCE - rtc.crypto.TAG_LEN
+    let aad = additional(h.sequence, h.content, plain)
+    let body = packet[h.start + EXPLICIT_NONCE..h.end].to_vec()
+    if (try rtc.crypto.Primitives.gcm_open(cipher.open, nonce, aad, mut body)) is .Err(_) { return .None }
+    body.truncate(plain)
+    c.note(h.sequence)
+    .Some(body)
+}
+
+/// The additional data of a protected record: position, type, version and length (RFC 5246 section
+/// 6.2.3.3).
+priv fn additional(sequence: u64, content: u8, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(HEADER)
+    out.push_u64_be((1u64 << 48) | sequence)
+    out.push_byte(content)
+    out.push_u16_be(VERSION_1_2)
+    out.push_u16_be(len.to_u16())
+    out
+}
+
+/// RFC 6347 section 4.1.2.6.
+priv fn Connection.is_fresh(c: Connection, sequence: u64) -> bool {
+    if c.window == 0 || sequence > c.newest { return true }
+    let age = c.newest - sequence
+    age < 64 && (c.window >> age) & 1 == 0
+}
+
+priv fn Connection.note(mut c: Connection, sequence: u64) {
+    if c.window == 0 {
+        c.newest = sequence
+        c.window = 1
+    } else if sequence > c.newest {
+        let step = sequence - c.newest
+        c.window = if step >= 64 { 1 } else { (c.window & (0xffff_ffff_ffff_ffffu64 >> step)) << step | 1 }
+        c.newest = sequence
+    } else {
+        c.window = c.window | (1u64 << (c.newest - sequence))
+    }
+}
+
+/// Collects the fragments in one record, and handles the messages that they complete.
+priv fn Connection.handle_handshake(mut c: Connection, now: u64, protected: bool, content: [u8]) needs { rtc.crypto.Primitives } {
+    let at = 0u64
+    while at + MESSAGE_HEADER <= content.len() {
+        let kind = content[at]
+        let len = u24_at(content, at + 1) ?? return
+        let sequence = (content[at + 4].to_u16() << 8) | content[at + 5].to_u16()
+        let offset = u24_at(content, at + 6) ?? return
+        let count = u24_at(content, at + 9) ?? return
+        let start = at + MESSAGE_HEADER
+        if len > MAX_MESSAGE || offset + count > len || start + count > content.len() { return }
+        at = start + count
+        if sequence < c.next_receive {
+            // The end of the other side's last flight again: our answer to it was lost.
+            if sequence + 1 == c.next_receive && offset == 0 && !c.flight.is_empty() && now >= c.flight_sent + c.retry / 2 {
+                c.send_flight(now)
+            }
+            continue
+        }
+        if c.state != State.Handshaking || sequence.to_u64() >= c.next_receive.to_u64() + MAX_AHEAD { continue }
+        c.collect(kind, protected, sequence, len, offset, content[start..start + count])
+        while c.state == State.Handshaking {
+            let message = c.take_complete() ?? break
+            c.next_receive += 1
+            c.handle_message(now, message) catch { Fault { alert } => { c.give_up(alert) } }
+        }
+    }
+}
+
+priv fn Connection.collect(mut c: Connection, kind: u8, protected: bool, sequence: u16, len: u64, offset: u64, part: [u8]) requires offset + part.len() <= len {
+    let place = c.incoming.len()
+    for i in 0..c.incoming.len() { if c.incoming[i].sequence == sequence { place = i } }
+    if place == c.incoming.len() {
+        let have: Vec<bool> = Vec.with_capacity<bool>(len)
+        for _ in 0..len { have.push(false) }
+        c.incoming.push(Incoming { kind, protected, sequence, body: Vec.zeroed_u8(len), have, missing: len })
+    }
+    if c.incoming[place].kind != kind || c.incoming[place].protected != protected || c.incoming[place].body.len() != len { return }
+    for i in 0..part.len() {
+        if !c.incoming[place].have[offset + i] {
+            c.incoming[place].have[offset + i] = true
+            c.incoming[place].body[offset + i] = part[i]
+            c.incoming[place].missing -= 1
+        }
+    }
+}
+
+/// The next message in order, if all of it is here.
+priv fn Connection.take_complete(mut c: Connection) -> Option<Incoming> {
+    for i in 0..c.incoming.len() {
+        if c.incoming[i].sequence == c.next_receive && c.incoming[i].missing == 0 {
+            let found = try c.incoming.remove(i)
+            if found is .Ok(m) { return .Some(m) }
+        }
+    }
+    .None
+}
+
+priv fn Connection.handle_message(mut c: Connection, now: u64, m: Incoming) needs { rtc.crypto.Primitives } fails { Fault } {
+    if m.protected != (m.kind == FINISHED) { fail Fault { alert: UNEXPECTED_MESSAGE } }
+    if m.kind == HELLO_VERIFY_REQUEST && c.expect == SERVER_HELLO && c.cookie.is_empty() {
+        c.cookie = parse_verify_request(m.body) ?? fail Fault { alert: DECODE_ERROR }
+        // The first two messages do not count (RFC 6347 section 4.2.1).
+        c.transcript.clear()
+        c.flight.clear()
+        let hello = client_hello(c.local_random, c.cookie, c.profiles)
+        c.say(CLIENT_HELLO, hello)
+        c.send_flight(now)
+        return
+    }
+    if m.kind != c.expect { fail Fault { alert: UNEXPECTED_MESSAGE } }
+    let client = c.role == Role.Client
+    if m.kind == CLIENT_HELLO {
+        let hello = c.on_client_hello(m.body)?
+        c.record_message(m)
+        c.answer_client_hello(hello)?
+        c.expect = CERTIFICATE
+        c.send_flight(now)
+    } else if m.kind == SERVER_HELLO {
+        c.on_server_hello(m.body)?
+        c.record_message(m)
+        c.expect = CERTIFICATE
+    } else if m.kind == CERTIFICATE {
+        c.on_certificate(m.body)?
+        c.record_message(m)
+        c.expect = if client { SERVER_KEY_EXCHANGE } else { CLIENT_KEY_EXCHANGE }
+    } else if m.kind == SERVER_KEY_EXCHANGE {
+        c.on_key_exchange(m.body)?
+        c.record_message(m)
+        c.expect = CERTIFICATE_REQUEST
+    } else if m.kind == CERTIFICATE_REQUEST {
+        let fits = accepts_our_certificate(m.body) ?? fail Fault { alert: DECODE_ERROR }
+        if !fits { fail Fault { alert: HANDSHAKE_FAILURE } }
+        c.record_message(m)
+        c.expect = SERVER_HELLO_DONE
+    } else if m.kind == SERVER_HELLO_DONE {
+        if !m.body.is_empty() { fail Fault { alert: DECODE_ERROR } }
+        c.record_message(m)
+        c.answer_server_hello()?
+        c.expect = FINISHED
+        c.send_flight(now)
+    } else if m.kind == CLIENT_KEY_EXCHANGE {
+        c.remote_ephemeral = parse_client_key(m.body) ?? fail Fault { alert: DECODE_ERROR }
+        c.record_message(m)
+        c.agree()?
+        c.expect = CERTIFICATE_VERIFY
+    } else if m.kind == CERTIFICATE_VERIFY {
+        let signature = parse_certificate_verify(m.body) ?? fail Fault { alert: DECODE_ERROR }
+        verify(c.remote_point, c.transcript, signature)?
+        c.record_message(m)
+        c.expect = FINISHED
+    } else {
+        let want = c.verify_data(!client)?
+        if !rtc.crypto.same(want, m.body) { fail Fault { alert: DECRYPT_ERROR } }
+        c.record_message(m)
+        c.flight.clear()
+        if !client { c.finish_flight()? }
+        c.complete()?
+        if !client { c.send_flight(now) }
+    }
+}
+
+/// Adds a received message to the transcript with an unfragmented header (RFC 6347 section 4.2.6).
+priv fn Connection.record_message(mut c: Connection, m: Incoming) {
+    put_message(mut c.transcript, m.kind, m.sequence, m.body, 0, m.body.len())
+}
+
+priv fn put_message(mut out: Vec<u8>, kind: u8, sequence: u16, body: [u8], offset: u64, count: u64) requires offset + count <= body.len() {
+    out.push_byte(kind)
+    out.push_u24_be(body.len().to_u32())
+    out.push_u16_be(sequence)
+    out.push_u24_be(offset.to_u32())
+    out.push_u24_be(count.to_u32())
+    out.push_bytes(body[offset..offset + count])
+}
+
+/// Adds a handshake message to the current flight and to the transcript.
+priv fn Connection.say(mut c: Connection, kind: u8, body: [u8]) {
+    let sequence = c.next_send
+    c.next_send += 1
+    put_message(mut c.transcript, kind, sequence, body, 0, body.len())
+    c.flight.push(Outgoing { content: HANDSHAKE, protected: kind == FINISHED, kind, sequence, body: body.to_vec() })
+}
+
+priv fn internal(_e: rtc.crypto.Error) -> Fault { Fault { alert: INTERNAL_ERROR } }
+
+priv fn verify(point: [u8], message: [u8], signature: [u8]) needs { rtc.crypto.Primitives } fails { Fault } {
+    rtc.crypto.Primitives.p256_verify(point, message, signature) catch { _ => fail Fault { alert: DECRYPT_ERROR } }
+}
+
+/// Returns our ServerHello.
+priv fn Connection.on_client_hello(mut c: Connection, body: [u8]) -> Vec<u8> fails { Fault } {
+    let h = parse_client_hello(body) ?? fail Fault { alert: DECODE_ERROR }
+    // Versions count down. A client that also has 1.3 says 1.2 here (RFC 9147 section 5.3).
+    if h.version > VERSION_1_2 { fail Fault { alert: PROTOCOL_VERSION } }
+    let e = h.extensions.clone()
+    if !h.has_suite || e.p256 == .Some(false) || e.ecdsa_sha256 != .Some(true) || !e.extended_master_secret {
+        fail Fault { alert: HANDSHAKE_FAILURE }
+    }
+    c.remote_random = h.random
+    c.profile = .None
+    for ours in c.profiles {
+        for theirs in e.srtp { if ours == theirs && c.profile is .None { c.profile = .Some(ours) } }
+    }
+    server_hello(c.local_random, e, c.profile)
+}
+
+priv fn Connection.answer_client_hello(mut c: Connection, hello: [u8]) needs { rtc.crypto.Primitives } fails { Fault } {
+    c.say(SERVER_HELLO, hello)
+    let own = certificate_message(c.certificate)
+    c.say(CERTIFICATE, own)
+    let ephemeral = rtc.crypto.Primitives.p256_generate() catch { e => fail internal(e) }
+    c.ephemeral = .Some(ephemeral)
+    let point = rtc.crypto.Primitives.p256_public(ephemeral) catch { e => fail internal(e) }
+    let exchange = key_params(point)
+    let message = c.signed_params(exchange)
+    let signature = rtc.crypto.Primitives.p256_sign(c.key, message) catch { e => fail internal(e) }
+    exchange.push_bytes(signed(signature))
+    c.say(SERVER_KEY_EXCHANGE, exchange)
+    c.say(CERTIFICATE_REQUEST, certificate_request())
+    c.say(SERVER_HELLO_DONE, [])
+}
+
+/// Both random values and the server's parameters: what a ServerKeyExchange signs.
+priv fn Connection.signed_params(c: Connection, params: [u8]) -> Vec<u8> {
+    let out = c.randoms(true)
+    out.push_bytes(params)
+    out
+}
+
+/// Both random values, the client's first or last.
+priv fn Connection.randoms(c: Connection, client_first: bool) -> Vec<u8> {
+    let local_first = client_first == (c.role == Role.Client)
+    let out: Vec<u8> = Vec.with_capacity<u8>(192)
+    out.push_bytes(if local_first { c.local_random } else { c.remote_random })
+    out.push_bytes(if local_first { c.remote_random } else { c.local_random })
+    out
+}
+
+priv fn Connection.on_server_hello(mut c: Connection, body: [u8]) fails { Fault } {
+    let h = parse_server_hello(body) ?? fail Fault { alert: DECODE_ERROR }
+    if h.version != VERSION_1_2 { fail Fault { alert: PROTOCOL_VERSION } }
+    let e = h.extensions.clone()
+    if e.unknown { fail Fault { alert: UNSUPPORTED_EXTENSION } }
+    if !e.extended_master_secret { fail Fault { alert: HANDSHAKE_FAILURE } }
+    if !h.has_suite || e.srtp_mki || e.srtp.len() > 1 || (e.webrtc is .Some(_) && (e.webrtc != .Some(true) || e.protocols != 1)) {
+        fail Fault { alert: ILLEGAL_PARAMETER }
+    }
+    if !e.srtp.is_empty() {
+        let offered = false
+        for p in c.profiles { if p == e.srtp[0] { offered = true } }
+        if !offered { fail Fault { alert: ILLEGAL_PARAMETER } }
+        c.profile = .Some(e.srtp[0])
+    }
+    c.remote_random = h.random
+}
+
+priv fn Connection.on_certificate(mut c: Connection, body: [u8]) needs { rtc.crypto.Primitives } fails { Fault } {
+    let certificate = parse_certificate(body) ?? fail Fault { alert: DECODE_ERROR }
+    let hash = rtc.crypto.Primitives.sha256(certificate) catch { e => fail internal(e) }
+    if !rtc.crypto.same(hash, c.remote_fingerprint) { fail Fault { alert: BAD_CERTIFICATE } }
+    c.remote_point = public_point(certificate) ?? fail Fault { alert: UNSUPPORTED_CERTIFICATE }
+}
+
+priv fn Connection.on_key_exchange(mut c: Connection, body: [u8]) needs { rtc.crypto.Primitives } fails { Fault } {
+    let x = parse_key_exchange(body) ?? fail Fault { alert: DECODE_ERROR }
+    let message = c.signed_params(x.params)
+    verify(c.remote_point, message, x.signature)?
+    c.remote_ephemeral = x.point.clone()
+}
+
+priv fn Connection.answer_server_hello(mut c: Connection) needs { rtc.crypto.Primitives } fails { Fault } {
+    c.flight.clear()
+    let own = certificate_message(c.certificate)
+    c.say(CERTIFICATE, own)
+    let ephemeral = rtc.crypto.Primitives.p256_generate() catch { e => fail internal(e) }
+    c.ephemeral = .Some(ephemeral)
+    let point = rtc.crypto.Primitives.p256_public(ephemeral) catch { e => fail internal(e) }
+    c.say(CLIENT_KEY_EXCHANGE, client_key(point))
+    c.agree()?
+    let signature = rtc.crypto.Primitives.p256_sign(c.key, c.transcript) catch { e => fail internal(e) }
+    c.say(CERTIFICATE_VERIFY, signed(signature))
+    c.finish_flight()?
+}
+
+/// Adds the ChangeCipherSpec and our Finished.
+priv fn Connection.finish_flight(mut c: Connection) needs { rtc.crypto.Primitives } fails { Fault } {
+    c.flight.push(Outgoing { content: CHANGE_CIPHER_SPEC, protected: false, kind: 0, sequence: 0, body: [1u8] })
+    let data = c.verify_data(c.role == Role.Client)?
+    c.say(FINISHED, data)
+}
+
+/// Computes the master secret from the key agreement and the transcript up to and including the
+/// ClientKeyExchange (RFC 7627 section 4), and the keys for records.
+priv fn Connection.agree(mut c: Connection) needs { rtc.crypto.Primitives } fails { Fault } {
+    let .Some(ephemeral) = c.ephemeral else { fail Fault { alert: INTERNAL_ERROR } }
+    let shared = rtc.crypto.Primitives.p256_agree(ephemeral, c.remote_ephemeral) catch {
+        rtc.crypto.Error.Rejected => fail Fault { alert: ILLEGAL_PARAMETER }
+        e => fail internal(e)
+    }
+    rtc.crypto.Primitives.release(ephemeral)
+    c.ephemeral = .None
+    let session = rtc.crypto.Primitives.sha256(c.transcript) catch { e => fail internal(e) }
+    c.master = prf(shared, "extended master secret", session, 48) catch { e => fail internal(e) }
+    let block = prf(c.master, "key expansion", c.randoms(false), 40) catch { e => fail internal(e) }
+    let client = rtc.crypto.Primitives.gcm_key(block[0..16]) catch { e => fail internal(e) }
+    let server = rtc.crypto.Primitives.gcm_key(block[16..32]) catch { e => fail internal(e) }
+    let client_salt = [block[32], block[33], block[34], block[35]]
+    let server_salt = [block[36], block[37], block[38], block[39]]
+    c.cipher = .Some(if c.role == Role.Client {
+        Cipher { seal: client, seal_salt: client_salt, open: server, open_salt: server_salt }
+    } else {
+        Cipher { seal: server, seal_salt: server_salt, open: client, open_salt: client_salt }
+    })
+}
+
+/// The content of the client's or the server's Finished for the transcript so far.
+priv fn Connection.verify_data(c: Connection, client: bool) -> Vec<u8> needs { rtc.crypto.Primitives } fails { Fault } {
+    let hash = rtc.crypto.Primitives.sha256(c.transcript) catch { e => fail internal(e) }
+    prf(c.master, if client { "client finished" } else { "server finished" }, hash, 12) catch { e => fail internal(e) }
+}
+
+/// The pseudorandom function of TLS 1.2 (RFC 5246 section 5).
+pub fn prf(secret: [u8], label: str, seed: [u8], len: u64) -> Vec<u8> needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let input: Vec<u8> = Vec.with_capacity<u8>(label.len() + seed.len())
+    input.push_bytes(std.bytes.of_str(label))
+    input.push_bytes(seed)
+    let out: Vec<u8> = Vec.with_capacity<u8>(len + 32)
+    let a = rtc.crypto.Primitives.hmac_sha256(secret, input)?
+    while out.len() < len {
+        let block: Vec<u8> = a.to_vec()
+        block.push_bytes(input)
+        out.push_bytes(rtc.crypto.Primitives.hmac_sha256(secret, block)?)
+        a = rtc.crypto.Primitives.hmac_sha256(secret, a)?
+    }
+    out.truncate(len)
+    out
+}
+
+priv fn Connection.complete(mut c: Connection) needs { rtc.crypto.Primitives } fails { Fault } {
+    if c.profile is .Some(profile) {
+        let key = if profile == SRTP_AEAD_AES_256_GCM { 32u64 } else { 16u64 }
+        let salt = if profile == SRTP_AES128_CM_SHA1_80 { 14u64 } else { 12u64 }
+        // RFC 5764 section 4.2: both keys, then both salts, the client's first.
+        let b = prf(c.master, "EXTRACTOR-dtls_srtp", c.randoms(true), 2 * (key + salt)) catch { e => fail internal(e) }
+        let salts = 2 * key
+        let client_key = b[0..key].to_vec()
+        let server_key = b[key..salts].to_vec()
+        let client_salt = b[salts..salts + salt].to_vec()
+        let server_salt = b[salts + salt..salts + 2 * salt].to_vec()
+        c.srtp = .Some(if c.role == Role.Client {
+            SrtpKeys { profile, local_key: client_key, local_salt: client_salt, remote_key: server_key, remote_salt: server_salt }
+        } else {
+            SrtpKeys { profile, local_key: server_key, local_salt: server_salt, remote_key: client_key, remote_salt: client_salt }
+        })
+    }
+    c.master = []
+    c.transcript = []
+    c.incoming = []
+    c.resend_at = .None
+    c.state = State.Connected
+    c.events.push_back(Event.Connected)
+    let early = std.mem.replace(mut c.early_data, [])
+    for d in early { c.data.push_back(d.clone()) }
+}
+
+/// One record. Protected records carry an explicit nonce in front and a tag behind.
+priv fn Connection.record(mut c: Connection, content: u8, protected: bool, body: [u8]) -> Vec<u8> needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(body.len() + OVERHEAD)
+    out.push_byte(content)
+    out.push_u16_be(VERSION_1_2)
+    if !protected {
+        if c.plain_sequence > LAST_SEQUENCE { fail rtc.crypto.Error.BadInput }
+        out.push_u64_be(c.plain_sequence)
+        c.plain_sequence += 1
+        out.push_u16_be(body.len().to_u16())
+        out.push_bytes(body)
+        return out
+    }
+    let .Some(cipher) = c.cipher else { fail rtc.crypto.Error.BadInput }
+    if c.sealed_sequence > LAST_SEQUENCE { fail rtc.crypto.Error.BadInput }
+    let sequence = c.sealed_sequence
+    c.sealed_sequence += 1
+    let position = (1u64 << 48) | sequence
+    out.push_u64_be(position)
+    out.push_u16_be((body.len() + EXPLICIT_NONCE + rtc.crypto.TAG_LEN).to_u16())
+    out.push_u64_be(position)
+    let nonce: Vec<u8> = cipher.seal_salt.to_vec()
+    nonce.push_u64_be(position)
+    out.push_bytes(body)
+    out.push_bytes([0u8; 16])
+    let aad = additional(sequence, content, body.len())
+    rtc.crypto.Primitives.gcm_seal(cipher.seal, nonce, aad, mut out[HEADER + EXPLICIT_NONCE..out.len()])?
+    out
+}
+
+/// Sends the current flight, in datagrams of at most `MTU` bytes, and starts its timer.
+priv fn Connection.send_flight(mut c: Connection, now: u64) needs { rtc.crypto.Primitives } {
+    let flight = std.mem.replace(mut c.flight, [])
+    let packed = try c.pack(flight)
+    c.flight = flight
+    let .Ok(packets) = packed else {
+        c.give_up(INTERNAL_ERROR)
+        return
+    }
+    for p in packets { c.out.push_back(p.clone()) }
+    c.flight_sent = now
+    c.resend_at = if c.state == State.Handshaking { .Some(now + c.retry) } else { .None }
+}
+
+priv fn Connection.pack(mut c: Connection, flight: Vec<Outgoing>) -> Vec<Vec<u8>> needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let packets: Vec<Vec<u8>> = []
+    let packet: Vec<u8> = []
+    for m in flight {
+        let overhead = (if m.protected { OVERHEAD } else { HEADER }) + (if m.content == HANDSHAKE { MESSAGE_HEADER } else { 0 })
+        let offset = 0u64
+        loop {
+            let rest = m.body.len() - offset
+            // A new datagram rather than a tiny fragment.
+            if packet.len() + overhead + std.num.min(rest, 64) > MTU {
+                packets.push(std.mem.take(mut packet))
+            }
+            let count = std.num.min(rest, MTU - packet.len() - overhead)
+            let content: Vec<u8> = []
+            if m.content == HANDSHAKE {
+                put_message(mut content, m.kind, m.sequence, m.body, offset, count)
+            } else {
+                content.push_bytes(m.body)
+            }
+            packet.push_bytes(c.record(m.content, m.protected, content)?)
+            offset += count
+            if offset >= m.body.len() { break }
+        }
+    }
+    if !packet.is_empty() { packets.push(packet) }
+    packets
+}
+
+priv fn Connection.alert(mut c: Connection, level: u8, description: u8) needs { rtc.crypto.Primitives } {
+    let protected = c.state == State.Connected
+    if (try c.record(ALERT, protected, [level, description])) is .Ok(r) { c.out.push_back(r) }
+}
+
+priv fn Connection.give_up(mut c: Connection, alert: u8) needs { rtc.crypto.Primitives } {
+    c.alert(2, alert)
+    c.end()
+    c.events.push_back(Event.Failed(if alert == BAD_CERTIFICATE { Failure.WrongCertificate } else { Failure.Violation(alert) }))
+}
+
+/// Stops everything and erases the keys. Queued packets and events can still be polled.
+priv fn Connection.end(mut c: Connection) needs { rtc.crypto.Primitives } {
+    c.state = State.Closed
+    c.resend_at = .None
+    c.flight.clear()
+    c.incoming.clear()
+    c.early.clear()
+    c.early_data.clear()
+    c.transcript.clear()
+    c.master.clear()
+    c.srtp = .None
+    if c.ephemeral is .Some(k) { rtc.crypto.Primitives.release(k) }
+    c.ephemeral = .None
+    if c.cipher is .Some(k) {
+        rtc.crypto.Primitives.release(k.seal)
+        rtc.crypto.Primitives.release(k.open)
+    }
+    c.cipher = .None
+}

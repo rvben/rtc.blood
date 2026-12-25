@@ -1,0 +1,121 @@
+/// The offer to a browser and its answer. The browser is a second peer that reads the offer.
+namespace check
+
+/// The answer of a browser that wants everything in the offer, except for what `edit` changes.
+priv fn answer_to(offer: rtc.sdp.Description, browser: End, setup: rtc.sdp.Setup) -> rtc.sdp.Description {
+    let sections: Vec<rtc.sdp.Section> = []
+    for s in offer.sections {
+        let one = s.clone()
+        one.direction = if s.kind == rtc.sdp.Kind.Data { rtc.sdp.Direction.SendReceive } else { rtc.sdp.Direction.ReceiveOnly }
+        one.ssrc = .None
+        one.rtx_ssrc = .None
+        sections.push(one)
+    }
+    rtc.sdp.Description {
+        credentials: browser.peer.credentials(), fingerprint: browser.fingerprint, setup, sections
+        candidates: [rtc.ice.Candidate.host(browser.addr, 65535)]
+    }
+}
+
+priv fn read(text: str) -> rtc.sdp.Description fails { std.Malformed } { rtc.sdp.parse(text) ?? fail std.Malformed { at: 0 } }
+
+/// Connects the browser with the offer, as `Peer.accept` does on our side.
+priv fn Link.browse(mut n: Link, offer: rtc.sdp.Description, format: u8) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let video = offer.sections[0].clone()
+    let started = n.ends[1].peer.connect(n.now, rtc.peer.Remote {
+        credentials: offer.credentials.clone(), fingerprint: offer.fingerprint, role: .Client, sctp_port: 5000, max_message: 262_144
+    })?
+    assert started
+    for c in offer.candidates { n.ends[1].peer.add_remote(c) }
+    let rtx: Option<rtc.rtp.Rtx> = .Some(rtc.rtp.Rtx { ssrc: video.rtx_ssrc ?? 0, payload_type: format + 1 })
+    let _ = n.ends[1].peer.receive_stream(rtc.rtp.ReceiverConfig {
+        codec: .H264, payload_type: format, clock_rate: 90_000, ssrc: video.ssrc ?? 0, rtx, local: 0
+    })
+}
+
+test "offer: a browser that answers gets the video" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Link.new(seed)?
+        let offer = read(n.ends[0].peer.offer([rtc.peer.VideoFormat.H265Main, .H264High, .H264Baseline], true)?)?
+        assert offer.setup == rtc.sdp.Setup.Either && offer.sections.len() == 3 && offer.candidates.len() == 1
+        assert offer.sections[0].direction == rtc.sdp.Direction.SendOnly && offer.sections[0].cname != ""
+
+        // This browser has no H.265 and no playout delay.
+        let answer = answer_to(offer, n.ends[1], .Active)
+        answer.sections[0].codecs.retain({ c => c.payload < 102 })
+        answer.sections[0].extensions.retain({ e => e.id != 3 })
+        n.browse(offer, 96)?
+        let accepted = n.ends[0].peer.accept(n.now, answer.text(1, 1))?
+        assert accepted.format == .Some(rtc.peer.VideoFormat.H264High) && accepted.video == .Some(0) && accepted.audio == .Some(1)
+        n.run(2 * SECOND)?
+        assert n.ends[1].peer.is_connected()
+        n.film(30, 5000)?
+        let frames = 0u64
+        for e in n.ends[1].events {
+            if e is .Frame { receiver: _, frame } {
+                frames += 1
+                assert frame.playout_delay is .None
+            }
+        }
+        assert frames == 30
+
+        // A second round with new credentials, as after a change of network.
+        n.ends[0].peer.restart(n.now)?
+        n.ends[1].peer.restart(n.now)?
+        for i in 0..2u64 {
+            let addr = n.ends[i].addr
+            n.ends[i].peer.add_local(rtc.ice.Candidate.host(addr, 65535))
+        }
+        let again = read(n.ends[0].peer.offer([], false)?)?
+        assert again.credentials != offer.credentials && again.sections == offer.sections
+        let second = answer_to(again, n.ends[1], .Active).text(1, 2)
+        assert n.ends[1].peer.reconnect(n.now, again.credentials.clone())?
+        for c in again.candidates { n.ends[1].peer.add_remote(c) }
+        assert n.ends[0].peer.accept(n.now, second)?.video is .None
+        n.run(2 * SECOND)?
+        assert n.ends[0].peer.is_connected() && n.ends[1].peer.is_connected()
+        assert n.ends[0].peer.path(n.now) is .Some(_)
+    }
+}
+
+priv fn refusal(change: |mut rtc.sdp.Description| -> ()) -> Option<rtc.peer.Refusal> needs { rtc.crypto.Primitives } fails { rtc.crypto.Error, std.Malformed } {
+    let n = Link.new(1)?
+    let offer = read(n.ends[0].peer.offer([rtc.peer.VideoFormat.H264High], false)?)?
+    let answer = answer_to(offer, n.ends[1], .Passive)
+    change(mut answer)
+    try {
+        let _ = n.ends[0].peer.accept(n.now, answer.text(1, 1))?
+        .None
+    } catch {
+        rtc.peer.Refusal.BadAnswer => .Some(rtc.peer.Refusal.BadAnswer)
+        rtc.peer.Refusal.NoFormat => .Some(rtc.peer.Refusal.NoFormat)
+        rtc.peer.Refusal.NotPossible => .Some(rtc.peer.Refusal.NotPossible)
+        _ => ?
+    }
+}
+
+test "offer: refuses answers that do not fit" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        assert refusal({ _d => () })? is .None
+        assert refusal({ d => { d.setup = .Either } })? == .Some(rtc.peer.Refusal.BadAnswer)
+        assert refusal({ d => { d.sections.truncate(1) } })? == .Some(rtc.peer.Refusal.BadAnswer)
+        assert refusal({ d => { d.sections[0].mid = "other" } })? == .Some(rtc.peer.Refusal.BadAnswer)
+        assert refusal({ d => { d.sections[0].rejected = true } })? == .Some(rtc.peer.Refusal.NoFormat)
+        assert refusal({ d => { d.sections[0].direction = .Inactive } })? == .Some(rtc.peer.Refusal.NoFormat)
+        assert refusal({ d => { d.sections[0].codecs[0].name = "VP8" } })? == .Some(rtc.peer.Refusal.NoFormat)
+    }
+}
+
+test "offer: the time between checks is read for the whole session, and is 50 ms without a word" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Link.new(3)?
+        let text = n.ends[0].peer.offer([.H264High], false)?
+        let line = "a=ice-pacing:10\r\n"
+        let at = try text.find(line)
+        assert at is .Ok(_)
+        assert read(text)?.credentials.pacing == 10
+        assert read(text.replace(line, ""))?.credentials.pacing == 50
+        assert rtc.sdp.parse(text.replace(line, "a=ice-pacing:fast\r\n")) is .None
+        assert rtc.sdp.parse(text.replace(line, "a=ice-pacing:9999999999\r\n")) is .None
+    }
+}

@@ -1,0 +1,17 @@
+/// Tells the protocols apart that share one socket (RFC 7983 section 7, RFC 5761 section 4).
+namespace rtc.rtp
+
+@derive(Copy, Eq, Show)
+pub enum Protocol { Stun, Dtls, TurnChannel, Rtp, Rtcp }
+
+/// What a datagram claims to be, from its first two bytes. `.None` means: drop it.
+pub fn classify(datagram: [u8]) -> Option<Protocol> {
+    if datagram.len() < 2 { return .None }
+    let first = datagram[0]
+    if first <= 3 { return .Some(.Stun) }
+    if first >= 20 && first <= 63 { return .Some(.Dtls) }
+    if first >= 64 && first <= 79 { return .Some(.TurnChannel) }
+    if first < 128 || first > 191 { return .None }
+    let kind = datagram[1]
+    .Some(if kind >= 192 && kind <= 223 { Protocol.Rtcp } else { Protocol.Rtp })
+}

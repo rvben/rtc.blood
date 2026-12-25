@@ -1,0 +1,412 @@
+/// Receives one stream and delivers its frames.
+///
+/// A frame comes out the moment it is complete and can be decoded: when all before it have been
+/// delivered, or when it is a keyframe. There is no jitter buffer and no added delay. Lost packets
+/// are asked for at once. When they stay away, the receiver asks for a keyframe and holds back
+/// everything until it is there, so a decoder never sees a frame that refers to a missing one.
+///
+/// Opus frames come out in the order in which they arrive, each at once. Bringing them in order and
+/// covering gaps is up to the playout, which knows how much it has left to play.
+namespace rtc.rtp
+
+@derive(Copy, Eq, Show)
+pub struct ReceiverConfig {
+    pub codec: Codec
+    pub payload_type: u8
+    pub clock_rate: u32
+    /// The stream to receive.
+    pub ssrc: u32
+    pub rtx: Option<Rtx>
+    /// Our own SSRC, which signs the feedback.
+    pub local: u32
+}
+
+@derive(Eq, Show)
+pub struct Frame {
+    pub data: Vec<u8>
+    pub keyframe: bool
+    pub timestamp: u32
+    /// The full sequence number of the last packet.
+    pub sequence: u64
+    /// When its first packet arrived, and when the frame was delivered.
+    pub first_arrival: u64
+    pub delivered: u64
+    pub playout_delay: Option<PlayoutDelay>
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct ReceiverStats {
+    pub packets: u64
+    pub bytes: u64
+    /// Packets that came as a retransmission and filled a gap.
+    pub repaired: u64
+    /// Packets that nothing was waiting for: too late, or twice.
+    pub useless: u64
+    pub frames: u64
+    pub keyframes: u64
+    /// Frames that were complete but could not be decoded.
+    pub withheld: u64
+    pub nacks: u64
+    pub keyframe_requests: u64
+}
+
+/// How many packets can wait. At 150 Mbit/s this is half a second.
+priv const SLOTS: u64 = 8192
+/// The most bytes that can wait.
+priv const MAX_HELD: u64 = 67_108_864
+/// Frames that the caller has not fetched yet.
+priv const MAX_READY: u64 = 256
+priv const MAX_CANDIDATES: u64 = 16
+/// How often a keyframe is asked for, at most.
+priv const MIN_REQUEST_INTERVAL: u64 = 200_000
+
+priv struct Slot {
+    sequence: u64
+    timestamp: u32
+    marker: bool
+    arrival: u64
+    payload: Vec<u8>
+}
+
+/// Follows the packets of one frame as they come in.
+@derive(Copy)
+priv struct Cursor {
+    start: u64
+    /// All packets in `start..at` are there.
+    at: u64
+    timestamp: Option<u32>
+}
+
+pub struct Receiver {
+    config: ReceiverConfig
+    slots: Vec<Option<Slot>>
+    held: u64
+    /// The highest full sequence number that is known to exist.
+    highest: Option<u64>
+    /// The frame that is next in line. Everything before it is dealt with.
+    next: Cursor
+    /// `next` may start in the middle of a frame.
+    partial: bool
+    /// The decoder can go on with the frame at `next`.
+    intact: bool
+    /// The decoder has had parameter sets.
+    has_parameters: bool
+    /// Later places where a keyframe starts.
+    candidates: Vec<Cursor>
+    missing: MissingList
+    ready: std.VecDeque<Frame>
+    reception: Reception
+    rtx_reception: Reception
+    rtt: u64
+    last_arrival: u64
+    requested: Option<u64>
+    playout_delay: Option<PlayoutDelay>
+    stats: ReceiverStats
+}
+
+pub fn Receiver.new(config: ReceiverConfig) -> Receiver {
+    let slots: Vec<Option<Slot>> = []
+    if config.codec != .Opus { for _ in 0..SLOTS { slots.push(.None) } }
+    let rtx_ssrc = if config.rtx is .Some(x) { x.ssrc } else { 0 }
+    Receiver {
+        config, slots, held: 0, highest: .None
+        next: Cursor { start: 0, at: 0, timestamp: .None }
+        partial: false, intact: false, has_parameters: false, candidates: []
+        missing: MissingList.new(), ready: std.VecDeque.new()
+        reception: Reception.new(config.ssrc, config.clock_rate)
+        rtx_reception: Reception.new(rtx_ssrc, config.clock_rate)
+        rtt: 50_000, last_arrival: 0, requested: .None, playout_delay: .None
+        stats: ReceiverStats {
+            packets: 0, bytes: 0, repaired: 0, useless: 0, frames: 0, keyframes: 0, withheld: 0, nacks: 0, keyframe_requests: 0
+        }
+    }
+}
+
+pub fn Receiver.stats(r: Receiver) -> ReceiverStats { r.stats }
+
+/// Sets the round-trip time in microseconds, for example the one that ICE measures.
+pub fn Receiver.set_rtt(mut r: Receiver, rtt: u64) { r.rtt = std.num.clamp(rtt, 1000u64, 1_000_000u64) }
+
+/// How long a packet may stay away before we give up on it.
+priv fn patience(r: Receiver) -> u64 { std.num.clamp(r.rtt * 5, 200_000u64, 1_000_000u64) }
+
+/// Whether the packet belongs to this receiver.
+pub fn Receiver.wants(r: Receiver, ssrc: u32) -> bool {
+    ssrc == r.config.ssrc || (if r.config.rtx is .Some(x) { x.ssrc == ssrc } else { false })
+}
+
+/// Takes in one decrypted packet and what `parse` made of it.
+pub fn Receiver.receive(mut r: Receiver, now: u64, bytes: [u8], p: Packet) {
+    let h = p.header
+    if h.ssrc == r.config.ssrc && h.payload_type == r.config.payload_type {
+        let .Some(full) = r.reception.add(now, h.sequence, h.timestamp) else { return }
+        r.stats.packets += 1
+        r.stats.bytes += p.payload.len()
+        if h.playout_delay is .Some(d) { r.playout_delay = .Some(d) }
+        if r.config.codec == .Opus {
+            deliver_audio(mut r, now, full, h.timestamp, p.payload.of(bytes))
+            return
+        }
+        insert(mut r, now, full, h.timestamp, h.marker, p.payload.of(bytes), false)
+        return
+    }
+    let .Some(rtx) = r.config.rtx else { return }
+    if h.ssrc != rtx.ssrc || h.payload_type != rtx.payload_type || r.config.codec == .Opus { return }
+    let _ = r.rtx_reception.add(now, h.sequence, h.timestamp)
+    let .Some((sequence, payload)) = original_of(bytes, p.payload) else { return }
+    // Without any original packet there is nothing to place it by.
+    let .Some(highest) = r.highest else { return }
+    let .Some(full) = extend(highest, sequence) else { return }
+    insert(mut r, now, full, h.timestamp, h.marker, payload.of(bytes), true)
+}
+
+priv fn deliver_audio(mut r: Receiver, now: u64, sequence: u64, timestamp: u32, payload: [u8]) {
+    if payload.len() == 0 { return }
+    if r.ready.len() >= MAX_READY { let _ = r.ready.pop_front() }
+    r.stats.frames += 1
+    r.ready.push_back(Frame {
+        data: payload.to_vec(), keyframe: true, timestamp, sequence, first_arrival: now, delivered: now, playout_delay: r.playout_delay
+    })
+}
+
+priv fn insert(mut r: Receiver, now: u64, sequence: u64, timestamp: u32, marker: bool, payload: [u8], repair: bool) {
+    let opens = starts_keyframe(r.config.codec, payload)
+    if r.highest is .Some(highest) {
+        if sequence < r.next.start || has(r, sequence) || (sequence <= highest && r.held + payload.len() > MAX_HELD) {
+            r.stats.useless += 1
+            return
+        }
+        if sequence > highest {
+            r.highest = .Some(sequence)
+            let full = sequence - r.next.start >= SLOTS || r.held + payload.len() > MAX_HELD
+            if full || !r.missing.add(now, highest + 1, sequence) {
+                // Too much is gone or waiting. Starts afresh with this packet.
+                r.candidates.clear()
+                r.missing.drop_below(sequence)
+                restart(mut r, sequence, !opens)
+            }
+        } else {
+            r.missing.arrived(sequence)
+            if repair { r.stats.repaired += 1 }
+        }
+    } else {
+        r.highest = .Some(sequence)
+        r.next = Cursor { start: sequence, at: sequence, timestamp: .None }
+        r.partial = !opens
+    }
+    r.last_arrival = now
+    r.held += payload.len()
+    r.slots[sequence % SLOTS] = .Some(Slot { sequence, timestamp, marker, arrival: now, payload: payload.to_vec() })
+    if opens && sequence != r.next.start && r.candidates.len() < MAX_CANDIDATES {
+        r.candidates.push(Cursor { start: sequence, at: sequence, timestamp: .None })
+    } else if opens {
+        r.partial = false
+    }
+    advance_frames(mut r, now)
+}
+
+priv fn has(r: Receiver, sequence: u64) -> bool {
+    if r.slots[sequence % SLOTS] is .Some(s) { s.sequence == sequence } else { false }
+}
+
+/// Drops everything before `sequence` and goes on there. Nothing is delivered until a keyframe.
+priv fn restart(mut r: Receiver, sequence: u64, partial: bool) {
+    drop_until(mut r, sequence)
+    r.partial = partial
+    r.intact = false
+}
+
+priv fn drop_until(mut r: Receiver, sequence: u64) {
+    let from = r.next.start
+    let to = if sequence - from > SLOTS { from + SLOTS } else { sequence }
+    for i in from..to {
+        if r.slots[i % SLOTS] is .Some(s) { r.held -= s.payload.len() }
+        r.slots[i % SLOTS] = .None
+    }
+    r.next = Cursor { start: sequence, at: sequence, timestamp: .None }
+    r.candidates.retain({ c => c.start > sequence })
+}
+
+/// Moves the cursor over the packets that are there. True when it is at the end of a frame.
+priv fn follow(slots: Vec<Option<Slot>>, mut c: Cursor) -> bool {
+    while true {
+        let .Some(s) = slots[c.at % SLOTS] else { return false }
+        if s.sequence != c.at { return false }
+        if s.payload.is_empty() {
+            // Padding between frames can have any timestamp.
+            c.at += 1
+            if c.timestamp is .None { c.start = c.at }
+            continue
+        }
+        if c.timestamp is .Some(t) {
+            // The marker is only a hint (RFC 6184 section 5.1). A new timestamp also ends a frame.
+            if t != s.timestamp { return true }
+        } else {
+            c.timestamp = .Some(s.timestamp)
+        }
+        c.at += 1
+        if s.marker { return true }
+    }
+    false
+}
+
+/// Delivers all frames that can be delivered now.
+priv fn advance_frames(mut r: Receiver, now: u64) {
+    while true {
+        let c = r.next
+        let done = follow(r.slots, mut c)
+        if c.start > r.next.start {
+            // Only padding was in front.
+            let kept = c
+            drop_until(mut r, c.start)
+            r.next = kept
+        }
+        r.next = c
+        if !done { break }
+        if r.partial {
+            r.partial = false
+            drop_until(mut r, c.at)
+        } else {
+            take_frame(mut r, now, c)
+        }
+    }
+    // Something in front is missing, but a whole keyframe makes it unnecessary.
+    let i = r.candidates.len()
+    while i > 0 {
+        i -= 1
+        let c = r.candidates[i]
+        let done = follow(r.slots, mut c)
+        r.candidates[i] = c
+        if done {
+            // Restores the start, which `drop_until` needs.
+            drop_until(mut r, c.start)
+            r.missing.drop_below(c.start)
+            r.partial = false
+            r.intact = false
+            take_frame(mut r, now, c)
+            advance_frames(mut r, now)
+            return
+        }
+    }
+}
+
+/// Takes the complete frame at `c` out of the slots, and delivers it when it can be decoded.
+priv fn take_frame(mut r: Receiver, now: u64, c: Cursor) {
+    let a = Assembler.new(r.config.codec)
+    let sound = true
+    let first = now
+    for i in c.start..c.at {
+        if r.slots[i % SLOTS] is .Some(s) {
+            if s.payload.is_empty() { continue }
+            first = std.num.min(first, s.arrival)
+            if sound && (try a.push(s.payload)) is .Err(_) { sound = false }
+        }
+    }
+    drop_until(mut r, c.at)
+    let frame = a.finish() catch { Error.Malformed => {
+        withhold(mut r)
+        return
+    } }
+    let decodable = if frame.keyframe { frame.has_parameters || r.has_parameters } else { r.intact }
+    if !sound || !decodable || r.ready.len() >= MAX_READY {
+        withhold(mut r)
+        return
+    }
+    if frame.keyframe {
+        r.stats.keyframes += 1
+        r.requested = .None
+    }
+    if frame.has_parameters { r.has_parameters = true }
+    r.intact = true
+    r.stats.frames += 1
+    r.ready.push_back(Frame {
+        keyframe: frame.keyframe, data: frame.data, timestamp: c.timestamp.unwrap_or(0), sequence: c.at - 1
+        first_arrival: first, delivered: now, playout_delay: r.playout_delay
+    })
+}
+
+priv fn withhold(mut r: Receiver) {
+    r.stats.withheld += 1
+    r.intact = false
+}
+
+/// The next frame to decode.
+pub fn Receiver.next_frame(mut r: Receiver) -> Option<Frame> { r.ready.pop_front() }
+
+/// Tells that the decoder failed. Frames are held back until a keyframe comes.
+pub fn Receiver.decoder_failed(mut r: Receiver) {
+    r.intact = false
+    r.ready.clear()
+}
+
+/// When to call `poll` next, if no packet comes before.
+pub fn Receiver.deadline(r: Receiver) -> Option<u64> {
+    let asks = r.missing.deadline(patience(r))
+    let .Some(keyframe) = keyframe_due(r) else { return asks }
+    .Some(if asks is .Some(a) { std.num.min(a, keyframe) } else { keyframe })
+}
+
+/// When to ask for a keyframe. `.None` when none is needed.
+priv fn keyframe_due(r: Receiver) -> Option<u64> {
+    if r.intact || r.highest is .None || r.config.codec == .Opus { return .None }
+    // While a keyframe is coming in, there is no point in asking for another.
+    let coming = !r.candidates.is_empty() || (!r.partial && starts(r, r.next.start))
+    let from = if coming { r.last_arrival + patience(r) } else { r.last_arrival }
+    let interval = std.num.max(r.rtt * 2, MIN_REQUEST_INTERVAL)
+    .Some(if r.requested is .Some(at) { std.num.max(at + interval, from) } else { from })
+}
+
+priv fn starts(r: Receiver, sequence: u64) -> bool {
+    if r.slots[sequence % SLOTS] is .Some(s) { starts_keyframe(r.config.codec, s.payload) } else { false }
+}
+
+/// The feedback to send now. Goes out at once, in a packet of reduced size when that is agreed.
+pub fn Receiver.poll(mut r: Receiver, now: u64) -> Vec<Rtcp> {
+    let out: Vec<Rtcp> = []
+    if r.missing.expired(now, patience(r)) is .Some(gone) { give_up(mut r, now, gone) }
+    while true {
+        let lost = r.missing.due(now, r.rtt)
+        if lost.is_empty() { break }
+        r.stats.nacks += lost.len()
+        out.push(.Nack { sender: r.config.local, media: r.config.ssrc, lost })
+    }
+    if keyframe_due(r) is .Some(at) {
+        if at <= now {
+            r.requested = .Some(now)
+            r.stats.keyframe_requests += 1
+            out.push(.PictureLoss { sender: r.config.local, media: r.config.ssrc })
+        }
+    }
+    out
+}
+
+/// Stops waiting for `gone` and all before it. Goes on with a keyframe that is coming in, or else
+/// after everything that has arrived.
+priv fn give_up(mut r: Receiver, now: u64, gone: u64) {
+    r.candidates.retain({ c => c.start > gone })
+    let highest = r.highest.unwrap_or(gone)
+    let target = highest + 1
+    let partial = if r.slots[highest % SLOTS] is .Some(s) { !(s.sequence == highest && s.marker) } else { true }
+    for c in r.candidates {
+        if c.start < target {
+            target = c.start
+            partial = false
+        }
+    }
+    r.missing.drop_below(target)
+    restart(mut r, target, partial)
+    advance_frames(mut r, now)
+}
+
+/// Takes in the report of the stream's sender.
+pub fn Receiver.sender_report(mut r: Receiver, now: u64, ssrc: u32, info: SenderInfo) {
+    if ssrc == r.config.ssrc { r.reception.sender_report(now, info) } else if r.wants(ssrc) { r.rtx_reception.sender_report(now, info) }
+}
+
+/// The blocks for the next receiver report.
+pub fn Receiver.reports(mut r: Receiver, now: u64) -> Vec<ReportBlock> {
+    let out: Vec<ReportBlock> = []
+    if r.reception.report(now) is .Some(b) { out.push(b) }
+    if r.rtx_reception.report(now) is .Some(b) { out.push(b) }
+    out
+}

@@ -1,0 +1,615 @@
+/// A TURN client (RFC 8656) with the long-term credentials of STUN (RFC 8489 section 9.2). One client
+/// holds one allocation on one server, for datagrams over IPv4 or IPv6 between the server and the
+/// peers.
+///
+/// It does no I/O and does not know how it reaches the server. The caller sends what `poll_transmit`
+/// returns to the server, passes what comes from the server to `receive`, and calls `handle_timeout`
+/// at `deadline`. All times are microseconds on one clock that never runs backwards.
+namespace rtc.turn
+
+/// A user of a TURN server. Time-limited credentials made from a shared secret look the same to a
+/// client.
+@derive(Eq)
+pub struct Credentials { pub username: str, pub password: str }
+
+/// Whether the credentials fit in the attributes that carry them (RFC 8489 section 14).
+pub fn Credentials.is_valid(c: Credentials) -> bool {
+    c.username.len() >= 1 && c.username.len() <= 508 && c.password.len() <= 508
+}
+
+/// Why there is no allocation, or no longer one.
+@derive(Copy, Eq, Show)
+pub enum Failure {
+    /// The server does not accept the user name and password.
+    Unauthorized
+    /// The server refused to allocate, with this error code. 437 asks for a try from another local
+    /// port, 486 and 508 for a try after a minute.
+    Refused(u16)
+    /// The server names another one to ask instead (error 300).
+    Redirect(std.sys.SocketAddr)
+    /// The server did not answer.
+    Timeout
+    /// The server gave up the allocation, with this error code.
+    Lost(u16)
+    /// The server answered in a way that this client cannot work with.
+    BadServer
+    /// The connection to the server could not be made, or broke.
+    Unreachable
+}
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    /// Peers can reach this client at `relayed`. `mapped` is the address that the server saw us at.
+    Allocated { relayed: std.sys.SocketAddr, mapped: Option<std.sys.SocketAddr> }
+    /// Nothing more comes of this client.
+    Failed(Failure)
+    /// The server has confirmed the end of the allocation after `close`.
+    Released
+}
+
+/// A datagram that a peer sent to the relayed address.
+pub struct Received { pub peer: std.sys.SocketAddr, pub data: Vec<u8> }
+
+@derive(Copy, Eq, Show)
+priv enum State { Allocating, Open, Closing, Done }
+
+@derive(Copy, Eq, Show)
+priv enum Ask {
+    Allocate
+    Refresh(u32)
+    Permit(std.sys.IpAddr)
+    Bind { number: u16, peer: std.sys.SocketAddr }
+}
+
+/// A request that waits for its answer.
+priv struct Transaction {
+    id: [u8; 12]
+    ask: Ask
+    packet: Vec<u8>
+    signed: bool
+    /// Copies sent so far, the initial timeout and the time of the next copy or of giving up.
+    sent: u64
+    next: u64
+    /// How often the server called the nonce stale for this request.
+    stale: u64
+}
+
+/// The right of one peer IP address to reach the relayed address (RFC 8656 section 9).
+@derive(Copy)
+priv struct Permission {
+    ip: std.sys.IpAddr
+    /// When to ask for it, again. `.None` while a request is out, or after a refusal for good.
+    due: Option<u64>
+    refused: bool
+}
+
+/// A channel number that stands for one peer address (RFC 8656 section 12). A number is never given
+/// to a second peer.
+@derive(Copy)
+priv struct Channel {
+    number: u16
+    peer: std.sys.SocketAddr
+    /// The server holds the binding until then. 0 before it has confirmed one.
+    until: u64
+    due: Option<u64>
+}
+
+pub struct Client {
+    credentials: Credentials
+    /// Whether the way to the server delivers everything in order, as TCP does.
+    reliable: bool
+    random: rtc.wire.Random
+    state: State
+    realm: Vec<u8>
+    nonce: Vec<u8>
+    /// The key of the message integrity. Empty until the server has named its realm.
+    key: Vec<u8>
+    /// The server's `PASSWORD-ALGORITHMS`, to be repeated back. Empty when it sent none.
+    algorithms: Vec<u8>
+    algorithm: u16
+    relayed: Option<std.sys.SocketAddr>
+    expires: u64
+    /// When to refresh the allocation. `.None` while a refresh is out.
+    refresh: Option<u64>
+    permissions: Vec<Permission>
+    channels: Vec<Channel>
+    transactions: Vec<Transaction>
+    out: std.VecDeque<Vec<u8>>
+    events: std.VecDeque<Event>
+}
+
+priv const METHOD_UDP: u32 = 0x1100_0000
+priv const MD5: u16 = 0x0001
+priv const SHA256: u16 = 0x0002
+/// Initial retransmission timeout, copies of a request and the wait after the last, in initial
+/// timeouts (RFC 8489 section 6.2.1).
+priv const RTO: u64 = 500_000
+priv const COPIES: u64 = 7
+priv const LAST_WAIT: u64 = 16
+/// How long to wait for an answer over a reliable transport (RFC 8489 section 6.2.2).
+priv const RELIABLE_WAIT: u64 = 39_500_000
+/// The lifetime to ask for, the permission and channel lifetimes of RFC 8656, and how long before the
+/// end each is renewed.
+priv const LIFETIME: u32 = 600
+priv const PERMISSION_REFRESH: u64 = 240_000_000
+priv const CHANNEL_LIFETIME: u64 = 600_000_000
+priv const CHANNEL_REFRESH: u64 = 540_000_000
+priv const RETRY_LATER: u64 = 30_000_000
+priv const MAX_PERMISSIONS: u64 = 64
+priv const MAX_CHANNELS: u64 = 16
+priv const FIRST_CHANNEL: u16 = 0x4000
+/// The most data that one indication or channel message carries here.
+priv const MAX_DATA: u64 = 0xff00
+/// The longest realm and nonce (RFC 8489 sections 14.9 and 14.10).
+priv const MAX_QUOTED: u64 = 763
+/// How often one request is repeated with a new nonce before the server is given up.
+priv const MAX_STALE: u64 = 3
+
+/// Asks for an allocation at once. `credentials` must be valid. `seed` must come from the operating
+/// system and serve this client only.
+pub fn Client.new(now: u64, move credentials: Credentials, reliable: bool, seed: [u8; 32]) -> Client needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } requires credentials.is_valid() {
+    let c = Client {
+        credentials, reliable, random: rtc.wire.Random.new(seed), state: State.Allocating, realm: [], nonce: [], key: [], algorithms: [], algorithm: MD5
+        relayed: .None, expires: 0, refresh: .None, permissions: [], channels: [], transactions: [], out: std.VecDeque.new<Vec<u8>>(), events: std.VecDeque.new<Event>()
+    }
+    c.ask(now, Ask.Allocate, 0)?
+    c
+}
+
+pub fn Client.poll_transmit(mut c: Client) -> Option<Vec<u8>> { c.out.pop_front() }
+
+pub fn Client.poll_event(mut c: Client) -> Option<Event> { c.events.pop_front() }
+
+/// The address that peers send to, while there is an allocation.
+pub fn Client.relayed(c: Client) -> Option<std.sys.SocketAddr> { if c.state == State.Open { c.relayed } else { .None } }
+
+/// Whether the client still waits to hear whether it gets an allocation.
+pub fn Client.is_allocating(c: Client) -> bool { c.state == State.Allocating }
+
+/// The credentials it was made with, for another client after a redirection.
+pub fn Client.credentials(c: Client) -> Credentials { c.credentials.clone() }
+
+/// Whether the client has nothing more to send or to wait for.
+pub fn Client.is_done(c: Client) -> bool { c.state == State.Done }
+
+/// Lets `ip` reach the relayed address, from now on until the end of the allocation. Calling it again
+/// for the same address changes nothing.
+pub fn Client.permit(mut c: Client, now: u64, ip: std.sys.IpAddr) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    if c.state == State.Closing || c.state == State.Done { return }
+    for p in c.permissions { if p.ip == ip { return } }
+    if c.permissions.len() >= MAX_PERMISSIONS { return }
+    c.permissions.push(Permission { ip, due: .Some(now), refused: false })
+    c.renew(now)?
+}
+
+/// Gives `peer` a channel, which makes each datagram to and from it shorter.
+pub fn Client.bind(mut c: Client, now: u64, peer: std.sys.SocketAddr) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    if c.state == State.Closing || c.state == State.Done { return }
+    for h in c.channels { if h.peer == peer { return } }
+    if c.channels.len() >= MAX_CHANNELS { return }
+    c.permit(now, peer.ip())?
+    let number = FIRST_CHANNEL + c.channels.len().to_u16()
+    c.channels.push(Channel { number, peer, until: 0, due: .Some(now) })
+    c.renew(now)?
+}
+
+/// Sends `data` to `peer` through the relay. False without an allocation or for data too long for one
+/// message. The server drops it while it has no permission for the peer.
+pub fn Client.send(mut c: Client, now: u64, peer: std.sys.SocketAddr, data: [u8]) -> bool needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    if c.state != State.Open || data.len() > MAX_DATA { return false }
+    for h in c.channels {
+        if h.peer != peer || h.until <= now { continue }
+        let m: Vec<u8> = Vec.with_capacity<u8>(data.len() + 8)
+        m.push_u16_be(h.number)
+        m.push_u16_be(data.len().to_u16())
+        m.push_bytes(data)
+        // A stream needs the padding to find the next message (RFC 8656 section 12.5).
+        if c.reliable { while m.len() % 4 != 0 { m.push_byte(0) } }
+        c.out.push_back(m)
+        return true
+    }
+    c.permit(now, peer.ip())?
+    let w = rtc.stun.Writer.new(rtc.stun.Class.Indication, rtc.stun.SEND, c.fresh_id()?)
+    w.address(rtc.stun.XOR_PEER_ADDRESS, peer)
+    w.bytes(rtc.stun.DATA, data)
+    c.out.push_back(w.finish())
+    true
+}
+
+/// Takes in one message from the server: a datagram, or one message of a stream. Gives what a peer
+/// sent, if it is that. The caller has checked that the bytes came from the server.
+pub fn Client.receive(mut c: Client, now: u64, packet: [u8]) -> Option<Received> needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    if packet.len() < 4 || c.state == State.Done { return .None }
+    if packet[0] >= 0x40 && packet[0] <= 0x4f { return c.channel_data(now, packet) }
+    let .Ok(m) = try rtc.stun.decode(packet) else { return .None }
+    match m.class {
+        .Indication => {
+            if m.method != rtc.stun.DATA_INDICATION || c.state != State.Open { return .None }
+            let peer = m.address(packet, rtc.stun.XOR_PEER_ADDRESS)?
+            let data = m.find(packet, rtc.stun.DATA)?
+            // Without a permission for the address, the server has nothing to say from it (RFC 8656
+            // section 11.6).
+            if !c.permissions.any({ p => p.ip == peer.ip() && !p.refused }) { return .None }
+            .Some(Received { peer, data: data.to_vec() })
+        }
+        .Success | .Failure => {
+            c.response(now, m, packet)?
+            .None
+        }
+        .Request => .None
+    }
+}
+
+priv fn Client.channel_data(c: Client, now: u64, packet: [u8]) -> Option<Received> {
+    if c.state != State.Open { return .None }
+    let r = std.bytes.Reader.new(packet)
+    let number = r.u16_be()?
+    let size = r.u16_be()?.to_u64()
+    if 4 + size > packet.len() { return .None }
+    for h in c.channels {
+        // The first message can overtake the answer that confirms the channel.
+        if h.number == number && (h.until > now || (h.until == 0 && h.due is .None)) {
+            return .Some(Received { peer: h.peer, data: packet[4..4 + size].to_vec() })
+        }
+    }
+    .None
+}
+
+/// Ends the allocation. `poll_transmit` has the request to the server, and `Released` follows its
+/// answer.
+pub fn Client.close(mut c: Client, now: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    if c.state == State.Closing || c.state == State.Done { return }
+    // Without a key no allocation can exist on the server.
+    if c.key.is_empty() {
+        c.finish()
+        return
+    }
+    c.state = State.Closing
+    c.transactions.clear()
+    c.permissions.clear()
+    c.channels.clear()
+    c.ask(now, Ask.Refresh(0), 0)?
+}
+
+pub fn Client.deadline(c: Client) -> Option<u64> {
+    if c.state == State.Done { return .None }
+    let t: Option<u64> = .None
+    for x in c.transactions { t = sooner(t, .Some(x.next)) }
+    if c.state == State.Open {
+        t = sooner(sooner(t, .Some(c.expires)), c.refresh)
+        for p in c.permissions { t = sooner(t, p.due) }
+        for h in c.channels { t = sooner(t, h.due) }
+    }
+    t
+}
+
+priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(std.num.min(x, y))
+}
+
+pub fn Client.handle_timeout(mut c: Client, now: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    if c.state == State.Done { return }
+    if c.state == State.Open && now >= c.expires {
+        c.fail(.Timeout)
+        return
+    }
+    let i = 0u64
+    while i < c.transactions.len() {
+        if c.transactions[i].next > now {
+            i += 1
+            continue
+        }
+        if c.reliable || c.transactions[i].sent >= COPIES {
+            let .Ok(gone) = try c.transactions.remove(i) else { return }
+            c.unanswered(now, gone.ask)
+            if c.state == State.Done { return }
+            continue
+        }
+        let sent = c.transactions[i].sent + 1
+        c.transactions[i].sent = sent
+        // The wait doubles with every copy, except after the last.
+        c.transactions[i].next = now + (if sent == COPIES { RTO * LAST_WAIT } else { RTO << (sent - 1) })
+        c.out.push_back(c.transactions[i].packet.clone())
+        i += 1
+    }
+    c.renew(now)?
+}
+
+/// Sends the requests that are due for the allocation, its permissions and its channels.
+priv fn Client.renew(mut c: Client, now: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    if c.state != State.Open { return }
+    if c.refresh is .Some(t) && t <= now {
+        c.refresh = .None
+        c.ask(now, Ask.Refresh(LIFETIME), 0)?
+    }
+    let .Some(relayed) = c.relayed else { return }
+    for i in 0..c.permissions.len() {
+        let p = c.permissions[i]
+        let .Some(due) = p.due else { continue }
+        if due > now { continue }
+        c.permissions[i].due = .None
+        // The server has no permissions across address families (RFC 8656 section 10.2).
+        if relayed.is_v4() != std.sys.SocketAddr.from_ip(p.ip, 0).is_v4() {
+            c.permissions[i].refused = true
+            continue
+        }
+        c.ask(now, Ask.Permit(p.ip), 0)?
+    }
+    for i in 0..c.channels.len() {
+        let h = c.channels[i]
+        let .Some(due) = h.due else { continue }
+        if due > now { continue }
+        c.channels[i].due = .None
+        if relayed.is_v4() != h.peer.is_v4() { continue }
+        c.ask(now, Ask.Bind { number: h.number, peer: h.peer }, 0)?
+    }
+}
+
+priv fn Client.unanswered(mut c: Client, now: u64, ask: Ask) {
+    match ask {
+        .Allocate => c.fail(.Timeout)
+        .Refresh(lifetime) => { if lifetime == 0 { c.finish() } else { c.fail(.Timeout) } }
+        .Permit(ip) => {
+            for i in 0..c.permissions.len() { if c.permissions[i].ip == ip { c.permissions[i].due = .Some(now + RETRY_LATER) } }
+        }
+        .Bind { number, peer: _ } => {
+            for i in 0..c.channels.len() { if c.channels[i].number == number { c.channels[i].due = .Some(now + RETRY_LATER) } }
+        }
+    }
+}
+
+priv fn Client.fail(mut c: Client, why: Failure) {
+    if c.state == State.Closing {
+        c.finish()
+        return
+    }
+    c.state = State.Done
+    c.transactions.clear()
+    c.events.push_back(.Failed(why))
+}
+
+/// The end after `close`.
+priv fn Client.finish(mut c: Client) {
+    c.state = State.Done
+    c.transactions.clear()
+    c.events.push_back(.Released)
+}
+
+priv fn Client.fresh_id(mut c: Client) -> [u8; 12] needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let bytes = c.random.block()?
+    let id: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 { id[i] = bytes[i] }
+    id
+}
+
+priv fn method_of(ask: Ask) -> u16 {
+    match ask {
+        .Allocate => rtc.stun.ALLOCATE
+        .Refresh(_) => rtc.stun.REFRESH
+        .Permit(_) => rtc.stun.CREATE_PERMISSION
+        .Bind { number: _, peer: _ } => rtc.stun.CHANNEL_BIND
+    }
+}
+
+/// Writes and sends a request.
+priv fn Client.ask(mut c: Client, now: u64, ask: Ask, stale: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let id = c.fresh_id()?
+    let w = rtc.stun.Writer.new(rtc.stun.Class.Request, method_of(ask), id)
+    match ask {
+        .Allocate => w.u32(rtc.stun.REQUESTED_TRANSPORT, METHOD_UDP)
+        .Refresh(lifetime) => w.u32(rtc.stun.LIFETIME, lifetime)
+        .Permit(ip) => w.address(rtc.stun.XOR_PEER_ADDRESS, std.sys.SocketAddr.from_ip(ip, 0))
+        .Bind { number, peer } => {
+            w.u32(rtc.stun.CHANNEL_NUMBER, number.to_u32() << 16)
+            w.address(rtc.stun.XOR_PEER_ADDRESS, peer)
+        }
+    }
+    let signed = !c.key.is_empty()
+    if signed {
+        w.bytes(rtc.stun.USERNAME, std.bytes.of_str(c.credentials.username))
+        w.bytes(rtc.stun.REALM, c.realm)
+        w.bytes(rtc.stun.NONCE, c.nonce)
+        if c.algorithms.is_empty() {
+            w.authenticate(c.key)?
+        } else {
+            w.bytes(rtc.stun.PASSWORD_ALGORITHMS, c.algorithms)
+            // The algorithm and the length of its parameters, which neither has.
+            w.u32(rtc.stun.PASSWORD_ALGORITHM, c.algorithm.to_u32() << 16)
+            w.authenticate_sha256(c.key)?
+        }
+    }
+    let packet = w.finish()
+    c.out.push_back(packet.clone())
+    let next = now + (if c.reliable { RELIABLE_WAIT } else { RTO })
+    c.transactions.push(Transaction { id, ask, packet, signed, sent: 1, next, stale })
+}
+
+/// Handles an answer to one of our requests. One that does not prove that it comes from the server is
+/// dropped, and the request stays open (RFC 8489 section 9.2.5).
+priv fn Client.response(mut c: Client, now: u64, m: rtc.stun.Message, packet: [u8]) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let at: Option<u64> = .None
+    for i in 0..c.transactions.len() { if c.transactions[i].id == m.transaction { at = .Some(i) } }
+    let .Some(i) = at else { return }
+    let ask = c.transactions[i].ask
+    if m.method != method_of(ask) { return }
+    let code: u16 = if m.class == rtc.stun.Class.Failure { m.error_code(packet) ?? return } else { 0u16 }
+    let challenge = code == 401 || code == 438
+    if c.transactions[i].signed && !challenge {
+        let proven = if c.algorithms.is_empty() { try m.check_integrity(packet, c.key) } else { try m.check_integrity_sha256(packet, c.key) }
+        if proven is .Err(_) { return }
+    }
+    let signed = c.transactions[i].signed
+    let stale = c.transactions[i].stale
+    if (try c.transactions.remove(i)) is .Err(_) { return }
+    if challenge {
+        c.authenticate(now, ask, signed, stale, code, m, packet)?
+    } else if code == 0 {
+        c.granted(now, ask, m, packet)?
+    } else {
+        c.refused(ask, code, m, packet)
+    }
+}
+
+/// Answers a 401 or 438: takes the realm and nonce of the server and asks again.
+priv fn Client.authenticate(mut c: Client, now: u64, ask: Ask, signed: bool, stale: u64, code: u16, m: rtc.stun.Message, packet: [u8]) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let nonce = m.find(packet, rtc.stun.NONCE) ?? {
+        c.fail(.BadServer)
+        return
+    }
+    let realm = m.find(packet, rtc.stun.REALM) ?? c.realm
+    let offered = m.find(packet, rtc.stun.PASSWORD_ALGORITHMS)
+    if nonce.len() > MAX_QUOTED || realm.len() > MAX_QUOTED || realm.is_empty() {
+        c.fail(.BadServer)
+        return
+    }
+    // A nonce that promises the list of algorithms must come with it, or someone took it out to
+    // force the weaker key (RFC 8489 section 9.2.1).
+    if offers_algorithms(nonce) && offered is .None {
+        c.fail(.BadServer)
+        return
+    }
+    // The same user name and password again would get the same answer.
+    if code == 401 && signed && rtc.crypto.same(realm, c.realm) {
+        c.fail(.Unauthorized)
+        return
+    }
+    let again = if code == 438 { stale + 1 } else { stale }
+    if again > MAX_STALE {
+        c.fail(.Refused(code))
+        return
+    }
+    let algorithms: Vec<u8> = []
+    let algorithm = MD5
+    if offered is .Some(list) {
+        if list.len() > 64 {
+            c.fail(.BadServer)
+            return
+        }
+        algorithm = choose_algorithm(list) ?? {
+            c.fail(.BadServer)
+            return
+        }
+        algorithms = list.to_vec()
+    }
+    let new_realm = realm.to_vec()
+    let new_nonce = nonce.to_vec()
+    let text: Vec<u8> = []
+    text.push_bytes(std.bytes.of_str(c.credentials.username))
+    text.push_byte(':')
+    text.push_bytes(new_realm)
+    text.push_byte(':')
+    text.push_bytes(std.bytes.of_str(c.credentials.password))
+    c.key = if algorithm == SHA256 { rtc.crypto.Primitives.sha256(text)?.to_vec() } else { rtc.crypto.Primitives.md5(text)?.to_vec() }
+    c.realm = new_realm
+    c.nonce = new_nonce
+    c.algorithms = algorithms
+    c.algorithm = algorithm
+    c.ask(now, ask, again)?
+}
+
+/// Whether the nonce starts with the cookie of RFC 8489 and has the "Password algorithms" bit, the
+/// first of the 24 bits in base64 after it.
+priv fn offers_algorithms(nonce: [u8]) -> bool {
+    let cookie = b"obMatJos2"
+    if nonce.len() < 13 || !rtc.crypto.same(nonce[0..9], cookie) { return false }
+    let first = nonce[9]
+    // The base64 characters whose value is 32 or more have the first bit set.
+    (first >= 'g' && first <= 'z') || (first >= '0' && first <= '9') || first == '+' || first == '/'
+}
+
+/// SHA-256 when the list has it, else MD5 (RFC 8489 section 9.2.5). `.None` for neither.
+priv fn choose_algorithm(list: [u8]) -> Option<u16> {
+    let r = std.bytes.Reader.new(list)
+    let found: Option<u16> = .None
+    while !r.is_empty() {
+        let kind = r.u16_be()?
+        let size = r.u16_be()?.to_u64()
+        let _ = r.skip((size + 3) / 4 * 4)?
+        if kind == SHA256 { return .Some(SHA256) }
+        if kind == MD5 { found = .Some(MD5) }
+    }
+    found
+}
+
+priv fn Client.granted(mut c: Client, now: u64, ask: Ask, m: rtc.stun.Message, packet: [u8]) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    match ask {
+        .Allocate => {
+            if c.state != State.Allocating { return }
+            let .Some(relayed) = m.address(packet, rtc.stun.XOR_RELAYED_ADDRESS) else {
+                c.fail(.BadServer)
+                return
+            }
+            let lifetime = (m.u32_of(packet, rtc.stun.LIFETIME) ?? LIFETIME).to_u64()
+            if lifetime == 0 {
+                c.fail(.BadServer)
+                return
+            }
+            c.state = State.Open
+            c.relayed = .Some(relayed)
+            c.lasts(now, lifetime)
+            c.events.push_back(.Allocated { relayed, mapped: m.address(packet, rtc.stun.XOR_MAPPED_ADDRESS) })
+            c.renew(now)?
+        }
+        .Refresh(asked) => {
+            if asked == 0 {
+                c.finish()
+                return
+            }
+            let lifetime = (m.u32_of(packet, rtc.stun.LIFETIME) ?? LIFETIME).to_u64()
+            if lifetime == 0 {
+                c.fail(.Lost(0))
+                return
+            }
+            c.lasts(now, lifetime)
+        }
+        .Permit(ip) => {
+            for i in 0..c.permissions.len() { if c.permissions[i].ip == ip { c.permissions[i].due = .Some(now + PERMISSION_REFRESH) } }
+        }
+        .Bind { number, peer: _ } => {
+            for i in 0..c.channels.len() {
+                if c.channels[i].number != number { continue }
+                c.channels[i].until = now + CHANNEL_LIFETIME
+                c.channels[i].due = .Some(now + CHANNEL_REFRESH)
+            }
+        }
+    }
+}
+
+/// The allocation lasts `seconds` from now: refresh it a minute before, or halfway when it is short.
+priv fn Client.lasts(mut c: Client, now: u64, seconds: u64) {
+    // An hour is the longest that RFC 8656 section 7.2 lets a server give.
+    let life = std.num.min(seconds, 3600) * 1_000_000
+    c.expires = now + life
+    c.refresh = .Some(now + (if life > 120_000_000 { life - 60_000_000 } else { life / 2 }))
+}
+
+priv fn Client.refused(mut c: Client, ask: Ask, code: u16, m: rtc.stun.Message, packet: [u8]) {
+    match ask {
+        .Allocate => {
+            if code == 300 {
+                let .Some(other) = m.plain_address(packet, rtc.stun.ALTERNATE_SERVER) else {
+                    c.fail(.BadServer)
+                    return
+                }
+                c.fail(.Redirect(other))
+                return
+            }
+            c.fail(.Refused(code))
+        }
+        .Refresh(asked) => {
+            // 437 to a request to end it says that it has ended (RFC 8656 section 8.3).
+            if asked == 0 { c.finish() } else { c.fail(.Lost(code)) }
+        }
+        // The permission is not asked for again: the server said no, or cannot have this address.
+        .Permit(ip) => {
+            for i in 0..c.permissions.len() { if c.permissions[i].ip == ip { c.permissions[i].refused = true } }
+        }
+        // Data goes on in indications. A channel that was bound ends with its lifetime, and the
+        // client stops using it now.
+        .Bind { number, peer: _ } => {
+            for i in 0..c.channels.len() { if c.channels[i].number == number { c.channels[i].until = 0 } }
+        }
+    }
+}

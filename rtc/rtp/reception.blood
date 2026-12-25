@@ -1,0 +1,84 @@
+/// What a receiver reports about one stream (RFC 3550 section 6.4 and appendix A).
+namespace rtc.rtp
+
+pub struct Reception {
+    ssrc: u32
+    clock_rate: u32
+    first: u64
+    /// The highest full sequence number. `.None` before the first packet.
+    highest: Option<u64>
+    received: u64
+    expected_before: u64
+    received_before: u64
+    /// Relative transit time of the last packet, in units of the timestamp.
+    transit: Option<u32>
+    /// The jitter times 16.
+    jitter: u64
+    last_sender_report: u32
+    sender_report_at: Option<u64>
+}
+
+pub fn Reception.new(ssrc: u32, clock_rate: u32) -> Reception {
+    Reception {
+        ssrc, clock_rate, first: 0, highest: .None, received: 0, expected_before: 0, received_before: 0
+        transit: .None, jitter: 0, last_sender_report: 0, sender_report_at: .None
+    }
+}
+
+/// Counts a packet and gives its full sequence number. The first one becomes 65536 or more, which
+/// leaves room for packets that it has overtaken. `.None` for a packet from before that.
+pub fn Reception.add(mut s: Reception, now: u64, sequence: u16, timestamp: u32) -> Option<u64> {
+    let full = if s.highest is .Some(h) {
+        let n = extend(h, sequence)?
+        s.highest = .Some(std.num.max(n, h))
+        n
+    } else {
+        s.first = 0x1_0000 + sequence.to_u64()
+        s.highest = .Some(s.first)
+        s.first
+    }
+    s.received += 1
+    // Appendix A.8.
+    let arrival = clock_ticks(now, s.clock_rate)
+    let transit = elapsed(arrival, timestamp)
+    if s.transit is .Some(before) {
+        let ahead = elapsed(transit, before).to_u64()
+        let d = if ahead < 0x8000_0000 { ahead } else { 0x1_0000_0000 - ahead }
+        s.jitter = s.jitter + d - ((s.jitter + 8) >> 4)
+    }
+    s.transit = .Some(transit)
+    .Some(full)
+}
+
+/// Notes the sender report that the next blocks refer to.
+pub fn Reception.sender_report(mut s: Reception, now: u64, info: SenderInfo) {
+    s.last_sender_report = ntp_middle(info.ntp)
+    s.sender_report_at = .Some(now)
+}
+
+/// The block for the next report. The fraction lost counts from the previous call. `.None` before
+/// the first packet.
+pub fn Reception.report(mut s: Reception, now: u64) -> Option<ReportBlock> {
+    let highest = s.highest?
+    // Appendix A.3. Late packets from before the first one count as received only.
+    let expected = highest - s.first + 1
+    let new = expected - s.expected_before
+    let arrived = s.received - s.received_before
+    s.expected_before = expected
+    s.received_before = s.received
+    let fraction = if new == 0 || arrived >= new { 0 } else { std.num.min((new - arrived) * 256 / new, 255u64) }
+    let lost = std.num.clamp(expected.to_i64() - s.received.to_i64(), -0x80_0000i64, 0x7f_ffffi64)
+    let delay = if s.sender_report_at is .Some(at) {
+        let since = std.num.min(if now > at { now - at } else { 0 }, 65_535_000_000u64)
+        (since * 65_536 / 1_000_000).to_u32()
+    } else { 0 }
+    .Some(ReportBlock {
+        ssrc: s.ssrc
+        fraction_lost: fraction.to_u8()
+        lost: lost.to_i32()
+        highest: (highest - 0x1_0000 & 0xffff_ffff).to_u32()
+        jitter: std.num.min(s.jitter >> 4, 0xffff_ffffu64).to_u32()
+        last_sender_report: s.last_sender_report
+        delay
+    })
+}

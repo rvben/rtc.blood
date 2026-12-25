@@ -1,0 +1,16 @@
+[package]
+name = "rtc-peer"
+description = "The other side in tests of rtc: str0m behind a line-based control port"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+str0m = { version = "=0.26.0", default-features = false }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+str0m = { version = "=0.26.0", default-features = false, features = ["apple-crypto"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+str0m = { version = "=0.26.0", default-features = false, features = ["openssl"] }

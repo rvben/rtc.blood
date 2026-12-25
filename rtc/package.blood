@@ -1,0 +1,10 @@
+/// `rtc`: a WebRTC transport as a state machine. It does no I/O and reads no clock: the caller
+/// passes in packets, the time and random bytes, and asks what to send. The caller also provides
+/// `rtc.crypto.Primitives`.
+Package {
+    name: "rtc"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: []
+}

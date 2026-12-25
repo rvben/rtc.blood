@@ -1,0 +1,734 @@
+/// Two SCTP associations over a simulated network that loses, delays, reorders and repeats packets
+/// from a seed. The network keeps no order, which DTLS over UDP does not either.
+namespace check
+
+priv struct SctpParcel { at: u64, to_b: bool, packet: Vec<u8> }
+
+/// What one side reported, in order of arrival.
+priv struct Log {
+    messages: Vec<Letter>
+    connected: u64
+    restarted: u64
+    opened: Vec<u16>
+    incoming: Vec<u16>
+    labels: Vec<str>
+    closed: Vec<u16>
+    low: Vec<u16>
+    ended: Vec<rtc.sctp.Reason>
+}
+
+/// Losses in a row in one direction, apart from `Net.cut`.
+priv const MAX_LOST: u64 = 2
+
+priv struct Letter { channel: u16, text: bool, data: Vec<u8>, at: u64 }
+
+priv struct Net {
+    a: rtc.sctp.Association
+    b: rtc.sctp.Association
+    now: u64
+    seed: u64
+    /// Out of 100.
+    loss: u64
+    /// Losses since the last packet that got through, to b and to a. An association may give up after
+    /// too many, and data that arrives does not help while every acknowledgement is lost.
+    lost_to_b: u64
+    lost_to_a: u64
+    repeats: u64
+    delay: u64
+    jitter: u64
+    cut: bool
+    /// `b` does not take its events.
+    asleep: bool
+    air: Vec<SctpParcel>
+    sent: u64
+    largest: u64
+    /// The packets that `a` sent, for looking inside.
+    tape: Vec<Vec<u8>>
+    log_a: Log
+    log_b: Log
+}
+
+priv fn Log.new() -> Log {
+    Log { messages: [], connected: 0, restarted: 0, opened: [], incoming: [], labels: [], closed: [], low: [], ended: [] }
+}
+
+priv fn Log.add(mut l: Log, now: u64, move e: rtc.sctp.Event) {
+    match e {
+        .Connected => { l.connected += 1 }
+        .Restarted => { l.restarted += 1 }
+        .Opened { channel } => l.opened.push(channel)
+        .Incoming { channel, settings } => {
+            l.incoming.push(channel)
+            l.labels.push(settings.label.clone())
+        }
+        .Message { channel, kind, data } => l.messages.push(Letter { channel, text: kind == .Text, data: data.clone(), at: now })
+        .Low { channel } => l.low.push(channel)
+        .Closed { channel } => l.closed.push(channel)
+        .Ended { reason } => l.ended.push(reason)
+    }
+}
+
+priv fn Net.with(seed: u64, move a: rtc.sctp.Config, move b: rtc.sctp.Config) -> Net needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    Net {
+        a: rtc.sctp.Association.new(true, seed_of(seed, 11), move a)?
+        b: rtc.sctp.Association.new(false, seed_of(seed, 12), move b)?
+        now: 5_000_000, seed: (seed % 0x7fff_ffff * 2_654_435 + 88_172_645) % 0x7fff_ffff + 1, loss: 0, lost_to_b: 0, lost_to_a: 0, repeats: 0, delay: 10_000, jitter: 0, cut: false, asleep: false
+        air: [], sent: 0, largest: 0, tape: [], log_a: Log.new(), log_b: Log.new()
+    }
+}
+
+priv fn Net.new(seed: u64) -> Net needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    Net.with(seed, rtc.sctp.Config {}, rtc.sctp.Config {})?
+}
+
+/// A bad network: 10 in 100 packets lost, 5 repeated, and delays that vary by more than their base.
+priv fn Net.spoil(mut w: Net) {
+    w.loss = 10
+    w.repeats = 5
+    w.jitter = 30_000
+}
+
+/// Xorshift of 32 bits. A linear congruence gives runs of losses that 10 in 100 does not explain.
+priv fn Net.chance(mut w: Net, n: u64) -> u64 {
+    let x = w.seed
+    x = x ^ x << 13 & 0xffff_ffff
+    x = x ^ x >> 17
+    x = x ^ x << 5 & 0xffff_ffff
+    w.seed = x
+    x % n
+}
+
+priv fn Net.collect(mut w: Net) {
+    while w.a.poll_transmit(w.now) is .Some(p) {
+        w.tape.push(p.clone())
+        w.launch(true, p)
+    }
+    while w.b.poll_transmit(w.now) is .Some(p) { w.launch(false, p) }
+    while w.a.poll_event() is .Some(e) { w.log_a.add(w.now, e) }
+    if !w.asleep { while w.b.poll_event() is .Some(e) { w.log_b.add(w.now, e) } }
+    // Taking events can open the window, which the peer must hear.
+    while w.b.poll_transmit(w.now) is .Some(p) { w.launch(false, p) }
+}
+
+priv fn Net.launch(mut w: Net, to_b: bool, packet: Vec<u8>) {
+    w.sent += 1
+    w.largest = std.num.max(w.largest, packet.len())
+    let lost = if to_b { w.lost_to_b } else { w.lost_to_a }
+    let copies = if w.chance(100) < w.loss && lost < MAX_LOST { 0u64 } else if w.chance(100) < w.repeats { 2u64 } else { 1u64 }
+    let now_lost = if copies == 0 { lost + 1 } else { 0u64 }
+    if to_b { w.lost_to_b = now_lost } else { w.lost_to_a = now_lost }
+    if w.cut { return }
+    for _ in 0..copies {
+        let at = w.now + w.delay + (if w.jitter > 0 { w.chance(w.jitter) } else { 0u64 })
+        w.air.push(SctpParcel { at, to_b, packet: packet.clone() })
+    }
+}
+
+/// Runs both sides until `end`. Fails when one asks to be called without making progress.
+priv fn Net.run(mut w: Net, end: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    w.collect()
+    let stalls = 0u64
+    while true {
+        let next = end
+        let arrival: Option<u64> = .None
+        for i in 0..w.air.len() { if w.air[i].at < next { next = w.air[i].at; arrival = .Some(i) } }
+        if w.a.deadline() is .Some(t) { if t < next { next = t; arrival = .None } }
+        if w.b.deadline() is .Some(t) { if t < next { next = t; arrival = .None } }
+        if next >= end { break }
+        // Many packets can arrive in one moment, but a timer may not come back at once.
+        stalls = if next <= w.now && arrival is .None { stalls + 1 } else { 0u64 }
+        assert stalls < 20
+        w.now = std.num.max(w.now, next)
+        if arrival is .Some(i) {
+            let p = std.mem.replace(mut w.air[i].packet, move [])
+            let to_b = w.air[i].to_b
+            let _ = try w.air.remove(i)
+            if to_b { let _ = w.b.handle_packet(w.now, p)? } else { let _ = w.a.handle_packet(w.now, p)? }
+        } else {
+            w.a.handle_timeout(w.now)
+            w.b.handle_timeout(w.now)
+        }
+        w.collect()
+    }
+    w.now = end
+}
+
+priv fn Net.wait(mut w: Net, time: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } { w.run(w.now + time)? }
+
+/// Connects from both sides, which is what WebRTC does.
+priv fn Net.join(mut w: Net) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    w.a.connect(w.now)
+    w.b.connect(w.now)
+    w.wait(SECOND)?
+    assert w.a.is_connected() && w.b.is_connected()
+}
+
+/// Contents that show a wrong order, a hole and a mixture.
+priv fn filler(n: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len + 8)
+    out.push_u64_be(n)
+    for i in 8..len { out.push_byte(((i * 31 + n * 7) % 251).to_u8()) }
+    out
+}
+
+priv fn number(b: [u8]) -> u64 {
+    let n = 0u64
+    if b.len() >= 8 { for i in 0..8u64 { n = (n << 8) | b[i].to_u64() } }
+    n
+}
+
+/// Whether the messages of a channel are numbers `from..to` of `filler(_, len)`, in order.
+priv fn Log.has_all(l: Log, channel: u16, from: u64, to: u64, len: u64) -> bool {
+    let next = from
+    for m in l.messages {
+        if m.channel != channel { continue }
+        if m.data != filler(next, len) { return false }
+        next += 1
+    }
+    next == to
+}
+
+/// Whether nothing on a channel arrived twice, broken or, if `ordered`, out of order. Holes are fine.
+priv fn Log.is_clean(l: Log, channel: u16, len: u64, ordered: bool) -> bool {
+    let seen: Vec<u64> = []
+    for m in l.messages {
+        if m.channel != channel { continue }
+        let n = number(m.data)
+        if m.data != filler(n, len) || seen.contains(n) { return false }
+        if ordered && !seen.is_empty() && seen[seen.len() - 1] > n { return false }
+        seen.push(n)
+    }
+    true
+}
+
+priv fn Log.count(l: Log, channel: u16) -> u64 {
+    let n = 0u64
+    for m in l.messages { if m.channel == channel { n += 1 } }
+    n
+}
+
+priv fn settings(label: str, ordered: bool, reliability: rtc.sctp.Reliability) -> rtc.sctp.Settings {
+    rtc.sctp.Settings { label: label.clone(), ordered, reliability }
+}
+
+test "SCTP: one side or both can start" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        for way in 0..4u64 {
+            let w = Net.new(seed)?
+            if way != 1 { w.a.connect(w.now) }
+            if way == 3 { w.wait(15_000)? }
+            if way != 0 { w.b.connect(w.now) }
+            w.wait(SECOND / 2)?
+            assert w.a.is_connected() && w.b.is_connected()
+            assert w.log_a.connected == 1 && w.log_b.connected == 1 && w.log_a.restarted == 0 && w.log_b.restarted == 0
+            let c = w.a.open(w.now, settings("way", true, .Reliable))?
+            w.a.send(w.now, c, .Text, b"hello")?
+            w.wait(SECOND)?
+            assert w.log_b.messages.len() == 1 && w.log_b.messages[0].text && w.log_b.messages[0].data == b"hello"
+        }
+    }
+}
+
+test "SCTP: setup survives a bad network" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = Net.new(seed)?
+        w.spoil()
+        w.loss = 20
+        w.a.connect(w.now)
+        w.b.connect(w.now)
+        // The waits double up to a minute, so nine tries take four.
+        w.wait(400 * SECOND)?
+        assert w.log_a.connected == 1 && w.log_b.connected == 1
+        assert w.a.is_connected() && w.b.is_connected()
+    }
+}
+
+test "SCTP: channels open from both sides before the association is up" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = Net.new(3)?
+        let a = w.a.open(w.now, settings("from a", true, .Reliable))?
+        let b = w.b.open(w.now, settings("from b", false, .Lifetime { ms: 100 }))?
+        assert a == 0 && b == 1
+        w.a.send(w.now, a, .Binary, [])?
+        w.a.send(w.now, a, .Text, [])?
+        w.join()?
+        assert w.log_a.opened == [0u16] && w.log_b.opened == [1u16]
+        assert w.log_a.incoming == [1u16] && w.log_b.incoming == [0u16]
+        assert w.log_a.labels[0] == "from b" && w.log_b.labels[0] == "from a"
+        // An empty message arrives empty and keeps its kind.
+        assert w.log_b.messages.len() == 2 && w.log_b.messages[0].data.is_empty() && !w.log_b.messages[0].text && w.log_b.messages[1].text
+        assert w.a.open(w.now, rtc.sctp.Settings {})? == 2 && w.b.open(w.now, rtc.sctp.Settings {})? == 3
+    }
+}
+
+test "SCTP: a negotiated channel needs no OPEN" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = Net.new(4)?
+        w.a.open_negotiated(7, settings("n", false, .Reliable))?
+        w.b.open_negotiated(7, settings("n", false, .Reliable))?
+        let again = try w.a.open_negotiated(7, rtc.sctp.Settings {})
+        assert again is .Err(_)
+        w.join()?
+        w.b.send(w.now, 7, .Text, b"x")?
+        w.wait(SECOND)?
+        assert w.log_a.opened == [7u16] && w.log_b.opened == [7u16] && w.log_a.incoming.is_empty()
+        assert w.log_a.messages.len() == 1 && w.log_a.messages[0].channel == 7
+    }
+}
+
+test "SCTP: reliable messages arrive once and in order over a bad network" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = Net.new(seed)?
+        w.join()?
+        w.spoil()
+        let c = w.a.open(w.now, settings("ordered", true, .Reliable))?
+        let u = w.b.open(w.now, settings("unordered", false, .Reliable))?
+        for i in 0..60u64 {
+            w.a.send(w.now, c, .Binary, filler(i, 3000))?
+            w.b.send(w.now, u, .Binary, filler(i, 700))?
+        }
+        w.wait(120 * SECOND)?
+        assert w.log_b.has_all(c, 0, 60, 3000)
+        assert w.log_a.is_clean(u, 700, false) && w.log_a.count(u) == 60
+        assert w.log_a.ended.is_empty() && w.log_b.ended.is_empty()
+        assert w.largest <= 1200 && w.a.buffered(c) == 0
+    }
+}
+
+test "SCTP: the largest message arrives whole over a bad network" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = Net.with(seed, rtc.sctp.Config { peer_max_message: 262_144, first_tsn: .Some(0xffff_fff0) }, rtc.sctp.Config {})?
+        w.join()?
+        w.spoil()
+        w.loss = 3
+        let c = w.a.open(w.now, settings("large", true, .Reliable))?
+        w.a.send(w.now, c, .Binary, filler(0, 262_144))?
+        let more = try w.a.send(w.now, c, .Binary, filler(1, 262_145))
+        assert more is .Err(.TooBig)
+        w.wait(120 * SECOND)?
+        assert w.log_b.has_all(c, 0, 1, 262_144)
+    }
+}
+
+test "SCTP: a message over the limit ends the association" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = Net.with(6, rtc.sctp.Config { peer_max_message: 0 }, rtc.sctp.Config { max_message: 1000 })?
+        w.join()?
+        let c = w.a.open(w.now, rtc.sctp.Settings {})?
+        // The largest OPEN sets a floor below which the limit has no effect.
+        w.a.send(w.now, c, .Binary, filler(0, 400_000))?
+        w.wait(10 * SECOND)?
+        assert w.log_b.ended == [rtc.sctp.Reason.Violation] && w.log_a.ended == [rtc.sctp.Reason.Aborted]
+        assert w.log_b.messages.is_empty()
+    }
+}
+
+test "SCTP: sequence numbers wrap" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = Net.with(7, rtc.sctp.Config { first_tsn: .Some(0xffff_ff00) }, rtc.sctp.Config { first_tsn: .Some(0xffff_ffff) })?
+        w.join()?
+        w.delay = 1000
+        w.loss = 1
+        w.jitter = 1500
+        let c = w.a.open(w.now, settings("wrap", true, .Reliable))?
+        let i = 0u64
+        // More messages than a stream has sequence numbers.
+        while i < 66_000 {
+            let batch = 0u64
+            while batch < 1000 {
+                w.a.send(w.now, c, .Binary, filler(i, 8))?
+                i += 1
+                batch += 1
+            }
+            w.wait(SECOND / 2)?
+        }
+        w.wait(20 * SECOND)?
+        let next = 0u64
+        for m in w.log_b.messages { if number(m.data) == next { next += 1 } }
+        assert w.log_b.messages.len() == 66_000 && next == 66_000
+    }
+}
+
+test "SCTP: old messages are given up on" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = Net.with(seed, rtc.sctp.Config { first_tsn: .Some(0xffff_ffe0) }, rtc.sctp.Config {})?
+        w.join()?
+        w.spoil()
+        w.loss = 25
+        let kinds: Vec<rtc.sctp.Reliability> = [.Retransmits { count: 0 }, .Retransmits { count: 1 }, .Lifetime { ms: 80 }, .Reliable]
+        let ids: Vec<u16> = []
+        for k in kinds {
+            ids.push(w.a.open(w.now, settings("ordered", true, k))?)
+            ids.push(w.a.open(w.now, settings("unordered", false, k))?)
+        }
+        w.wait(120 * SECOND)?
+        assert w.log_a.opened.len() == 8
+        for i in 0..80u64 {
+            for c in ids { w.a.send(w.now, c, .Binary, filler(i, if i % 4 == 0 { 2500u64 } else { 40u64 }))? }
+            w.wait(20_000)?
+        }
+        // A quarter lost in both directions means many timeouts of a second and more.
+        w.wait(300 * SECOND)?
+        // Nothing hangs, repeats or changes order, and what was reliable is complete.
+        let some = 0u64
+        for k in 0..ids.len() {
+            let last: Option<u64> = .None
+            let seen: Vec<u64> = []
+            let right = true
+            for m in w.log_b.messages {
+                if m.channel != ids[k] { continue }
+                let n = number(m.data)
+                if m.data != filler(n, if n % 4 == 0 { 2500u64 } else { 40u64 }) || seen.contains(n) { right = false }
+                if last is .Some(l) { if k % 2 == 0 && n < l { right = false } }
+                last = .Some(n)
+                seen.push(n)
+            }
+            assert right
+            if k >= 6 { assert seen.len() == 80 } else { some += 80 - seen.len() }
+            assert w.a.buffered(ids[k]) == 0
+        }
+        assert some > 0
+        // The channels still work.
+        w.loss = 0
+        w.a.send(w.now, ids[0], .Binary, filler(1000, 40))?
+        w.wait(5 * SECOND)?
+        assert number(w.log_b.messages[w.log_b.messages.len() - 1].data) == 1000
+        assert w.log_a.ended.is_empty()
+    }
+}
+
+test "SCTP: a lifetime that ends in the queue costs nothing on the wire" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = Net.new(9)?
+        w.join()?
+        let c = w.a.open(w.now, settings("live", false, .Lifetime { ms: 50 }))?
+        w.wait(SECOND)?
+        w.cut = true
+        for i in 0..100u64 { w.a.send(w.now, c, .Binary, filler(i, 1100))? }
+        w.wait(SECOND / 2)?
+        w.cut = false
+        w.wait(10 * SECOND)?
+        w.a.send(w.now, c, .Binary, filler(500, 1100))?
+        w.wait(SECOND)?
+        assert w.log_b.count(c) == 1 && number(w.log_b.messages[0].data) == 500 && w.a.buffered(c) == 0
+    }
+}
+
+test "SCTP: a long outage does not slow the recovery from the next loss" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = Net.new(22)?
+        w.join()?
+        let c = w.a.open(w.now, rtc.sctp.Settings {})?
+        w.wait(SECOND)?
+        // The timeout doubles until it is 32 seconds.
+        w.cut = true
+        w.a.send(w.now, c, .Text, filler(0, 20))?
+        w.wait(20 * SECOND)?
+        w.cut = false
+        while w.log_b.messages.is_empty() {
+            w.wait(10_000)?
+            assert w.now < 60 * SECOND
+        }
+        w.wait(100_000)?
+        // Only the repeated chunk was acknowledged, which measures nothing.
+        w.cut = true
+        let at = w.now
+        w.a.send(w.now, c, .Text, filler(1, 20))?
+        w.wait(100_000)?
+        w.cut = false
+        w.wait(60 * SECOND)?
+        assert w.log_b.has_all(c, 0, 2, 20)
+        assert w.log_b.messages[1].at - at < 5 * SECOND
+    }
+}
+
+test "SCTP: a closed channel gives its number back" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = Net.new(seed)?
+        w.join()?
+        w.spoil()
+        for round in 0..4u64 {
+            let c = w.a.open(w.now, settings("round", true, .Reliable))?
+            assert c == 0
+            for i in 0..10u64 { w.a.send(w.now, c, .Binary, filler(round * 100 + i, 2000))? }
+            // What was sent before the close still arrives, whichever side closes.
+            if round % 2 == 0 {
+                w.a.close(w.now, c)
+                let after = try w.a.send(w.now, c, .Binary, [1])
+                assert after is .Err(.NotOpen)
+            } else {
+                w.wait(60 * SECOND)?
+                w.b.close(w.now, c)
+            }
+            // Each repeat waits twice as long, up to a minute. This leaves time for all that can get lost.
+            w.wait(300 * SECOND)?
+            assert w.log_a.closed.len() == round + 1 && w.log_b.closed.len() == round + 1
+            assert w.log_b.has_all(c, round * 100, round * 100 + 10, 2000)
+            w.log_b.messages.clear()
+        }
+        assert w.log_b.incoming == [0u16, 0, 0, 0] && w.log_a.ended.is_empty() && w.log_b.ended.is_empty()
+    }
+}
+
+test "SCTP: both sides close at once and reopen at once" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = Net.new(seed)?
+        w.join()?
+        w.spoil()
+        let c = w.a.open(w.now, settings("first", true, .Reliable))?
+        w.wait(30 * SECOND)?
+        w.a.close(w.now, c)
+        w.b.close(w.now, c)
+        // The first moment that the number is free, a new channel takes it.
+        let waited = 0u64
+        while w.log_a.closed.is_empty() {
+            w.wait(5000)?
+            waited += 1
+            assert waited < 20_000
+        }
+        let d = w.a.open(w.now, settings("second", true, .Reliable))?
+        assert d == c
+        w.a.send(w.now, d, .Text, b"again")?
+        w.wait(60 * SECOND)?
+        assert w.log_b.closed == [c] && w.log_b.incoming == [c, d] && w.log_b.labels[1] == "second"
+        assert w.log_b.messages.len() == 1 && w.log_b.messages[0].data == b"again"
+        assert w.log_a.closed.len() == 1 && w.a.is_connected()
+    }
+}
+
+test "SCTP: an urgent message overtakes a file transfer" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        // The window keeps the transfer going for as long as the test measures.
+        let w = Net.with(12, rtc.sctp.Config { send_window: 200_000 }, rtc.sctp.Config {})?
+        let file = w.a.open(w.now, rtc.sctp.Settings { label: "file", priority: rtc.sctp.PRIORITY_BELOW_NORMAL })?
+        let input = w.a.open(w.now, rtc.sctp.Settings { label: "input", priority: rtc.sctp.PRIORITY_EXTRA_HIGH })?
+        w.join()?
+        for i in 0..900u64 { w.a.send(w.now, file, .Binary, filler(i, 16_384))? }
+        w.wait(50_000)?
+        let worst = 0u64
+        for i in 0..10u64 {
+            let before = w.log_b.count(input)
+            let at = w.now
+            w.a.send(w.now, input, .Text, filler(i, 20))?
+            w.wait(100_000)?
+            assert w.log_b.count(input) == before + 1
+            for m in w.log_b.messages { if m.channel == input && number(m.data) == i { worst = std.num.max(worst, m.at - at) } }
+        }
+        // One way takes 10 ms. The wait for the rest of a file message and for room is one round trip more at most.
+        assert worst <= 50_000
+        assert w.a.buffered(file) > 0
+        w.wait(60 * SECOND)?
+        assert w.log_b.has_all(file, 0, 900, 16_384)
+    }
+}
+
+test "SCTP: a message that has not started waits for a more urgent one" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = Net.new(21)?
+        let file = w.a.open(w.now, rtc.sctp.Settings { priority: rtc.sctp.PRIORITY_BELOW_NORMAL })?
+        let input = w.a.open(w.now, rtc.sctp.Settings { priority: rtc.sctp.PRIORITY_EXTRA_HIGH })?
+        w.join()?
+        for i in 0..20u64 { w.a.send(w.now, file, .Binary, filler(i, 1100))? }
+        // The first packets are on the way, and the next message of the file was refused by the window.
+        w.collect()
+        let before = w.a.buffered(file) / 1100
+        assert before > 0 && before < 20
+        w.a.send(w.now, input, .Text, filler(0, 20))?
+        w.wait(SECOND)?
+        assert w.log_b.messages.len() == 21
+        assert w.log_b.messages.find_index({ m => m.channel == input }) == .Some(20 - before)
+        assert w.log_b.has_all(file, 0, 20, 1100)
+    }
+}
+
+test "SCTP: channels of equal priority take turns" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = Net.new(13)?
+        let x = w.a.open(w.now, rtc.sctp.Settings {})?
+        let y = w.a.open(w.now, rtc.sctp.Settings {})?
+        w.join()?
+        for i in 0..200u64 { w.a.send(w.now, x, .Binary, filler(i, 5000))? }
+        for i in 0..200u64 { w.a.send(w.now, y, .Binary, filler(i, 5000))? }
+        w.wait(200_000)?
+        let (nx, ny) = (w.log_b.count(x), w.log_b.count(y))
+        assert nx > 5 && ny > 5 && nx <= ny + 2 && ny <= nx + 2
+    }
+}
+
+test "SCTP: buffered and Low let the caller pace a transfer" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = Net.with(14, rtc.sctp.Config { send_buffer: 100_000 }, rtc.sctp.Config {})?
+        w.join()?
+        let c = w.a.open(w.now, rtc.sctp.Settings {})?
+        w.wait(SECOND)?
+        w.a.set_low(c, 20_000)
+        let n = 0u64
+        while try { w.a.send(w.now, c, .Binary, filler(n, 10_000))? } is .Ok(_) { n += 1 }
+        assert n == 10 && w.a.buffered(c) == 100_000
+        let refused = try w.a.send(w.now, c, .Binary, [1])
+        assert refused is .Err(.Full)
+        w.wait(5 * SECOND)?
+        assert w.log_a.low == [c] && w.a.buffered(c) == 0 && w.log_b.has_all(c, 0, 10, 10_000)
+    }
+}
+
+test "SCTP: a receiver that does not read closes the window, and opens it again" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = Net.new(15)?
+        w.join()?
+        let c = w.a.open(w.now, rtc.sctp.Settings {})?
+        w.wait(SECOND)?
+        w.asleep = true
+        for i in 0..200u64 { w.a.send(w.now, c, .Binary, filler(i, 16_384))? }
+        w.wait(20 * SECOND)?
+        // 3.2 MB were sent, and 1 MiB fits.
+        assert w.a.buffered(c) > 2_000_000 && w.a.is_connected()
+        // The probes are rare, and they keep the association alive for as long as it takes.
+        let before = w.sent
+        w.wait(1000 * SECOND)?
+        assert w.sent - before < 2500 && w.sent - before > 10 && w.a.is_connected()
+        w.asleep = false
+        w.wait(60 * SECOND)?
+        assert w.log_b.has_all(c, 0, 200, 16_384)
+    }
+}
+
+test "SCTP: shutdown delivers everything first" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = Net.new(seed)?
+        w.join()?
+        w.spoil()
+        let c = w.a.open(w.now, rtc.sctp.Settings {})?
+        for i in 0..40u64 { w.a.send(w.now, c, .Binary, filler(i, 3000))? }
+        w.a.shutdown(w.now)
+        if seed % 2 == 0 { w.b.shutdown(w.now) }
+        let late = try w.a.send(w.now, c, .Binary, [1])
+        assert late is .Err(.Ended)
+        w.wait(280 * SECOND)?
+        assert w.log_b.has_all(c, 0, 40, 3000)
+        assert w.log_a.ended == [rtc.sctp.Reason.Finished] && w.log_b.ended.len() == 1
+        assert w.log_a.closed == [c] && w.a.deadline() is .None
+    }
+}
+
+test "SCTP: abort ends both sides at once" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = Net.new(17)?
+        w.join()?
+        w.a.abort()
+        w.wait(SECOND)?
+        assert w.log_a.ended == [rtc.sctp.Reason.Cancelled] && w.log_b.ended == [rtc.sctp.Reason.Aborted]
+        assert w.a.deadline() is .None && w.b.deadline() is .None
+    }
+}
+
+test "SCTP: a peer that vanishes is noticed" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = Net.new(18)?
+        w.join()?
+        let c = w.a.open(w.now, rtc.sctp.Settings {})?
+        w.cut = true
+        w.a.send(w.now, c, .Text, b"anyone?")?
+        w.wait(1000 * SECOND)?
+        assert w.log_a.ended == [rtc.sctp.Reason.TimedOut] && w.a.deadline() is .None
+        // And one that never was.
+        let v = Net.new(19)?
+        v.cut = true
+        v.a.connect(v.now)
+        v.wait(1000 * SECOND)?
+        assert v.log_a.ended == [rtc.sctp.Reason.TimedOut]
+    }
+}
+
+test "SCTP: a peer that starts over is a new association" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = Net.new(20)?
+        w.join()?
+        let c = w.a.open(w.now, rtc.sctp.Settings {})?
+        w.a.send(w.now, c, .Text, b"one")?
+        w.wait(SECOND)?
+        w.b = rtc.sctp.Association.new(false, seed_of(99, 13), rtc.sctp.Config {})?
+        w.b.connect(w.now)
+        w.wait(5 * SECOND)?
+        assert w.log_a.restarted == 1 && w.log_a.closed == [c] && w.log_a.ended.is_empty()
+        assert w.a.is_connected() && w.b.is_connected()
+        let d = w.a.open(w.now, rtc.sctp.Settings {})?
+        w.a.send(w.now, d, .Text, b"two")?
+        w.wait(SECOND)?
+        assert w.log_b.messages[w.log_b.messages.len() - 1].data == b"two"
+    }
+}
+
+/// A packet to `b` with one chunk, as if from `a`.
+priv fn Net.forge(w: Net, kind: u8, flags: u8, value: [u8]) -> Vec<u8> {
+    let tag = 0u32
+    for p in w.tape { if try { rtc.sctp.decode(p)? } is .Ok(d) { if d.tag != 0 { tag = d.tag } } }
+    let p = rtc.sctp.start(5000, 5000, tag)
+    rtc.sctp.put_chunk(mut p, kind, flags, value)
+    rtc.sctp.seal(mut p)
+    p
+}
+
+/// The chunks of a kind among the packets that `b` has ready, with their values.
+priv fn Net.answers(mut w: Net, kind: u8) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    while w.b.poll_transmit(w.now) is .Some(p) {
+        let .Ok(d) = try rtc.sctp.decode(p) else { continue }
+        for c in d.chunks { if c.kind == kind { out.push(p[c.from..c.to].to_vec()) } }
+    }
+    out
+}
+
+test "SCTP: a heartbeat gets its contents back" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = Net.new(21)?
+        w.join()?
+        let info: Vec<u8> = [0, 1, 0, 8, 9, 8, 7, 6]
+        assert w.b.handle_packet(w.now, w.forge(4, 0, info))?
+        assert w.answers(5) == [info]
+    }
+}
+
+test "SCTP: a packet with a wrong tag or port changes nothing" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = Net.new(22)?
+        w.join()?
+        let abort = w.forge(6, 0, [])
+        abort[5] = abort[5] ^ 1
+        rtc.sctp.seal(mut abort)
+        assert !w.b.handle_packet(w.now, abort)? && w.b.is_connected()
+        let other = w.forge(6, 0, [])
+        other[3] = other[3] ^ 1
+        rtc.sctp.seal(mut other)
+        assert !w.b.handle_packet(w.now, other)? && w.b.is_connected()
+        // The control: the same chunk with the right header does end it.
+        assert w.b.handle_packet(w.now, w.forge(6, 0, []))? && w.b.is_ended()
+    }
+}
+
+test "SCTP: a cookie that this side did not make is refused" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = Net.new(23)?
+        w.a.connect(w.now)
+        // INIT to b, INIT ACK to a, and then the COOKIE ECHO, which stays in our hands.
+        let init = w.a.poll_transmit(w.now) ?? []
+        assert w.b.handle_packet(w.now, init)?
+        let ack = w.b.poll_transmit(w.now) ?? []
+        assert w.a.handle_packet(w.now, ack)?
+        let echo = w.a.poll_transmit(w.now) ?? []
+        assert echo.len() > 60 && echo[12] == 10
+        let accepted = 0u64
+        for i in 16..echo.len() {
+            let forged = echo.clone()
+            forged[i] = forged[i] ^ 1
+            rtc.sctp.seal(mut forged)
+            let _ = w.b.handle_packet(w.now, forged)?
+            if w.b.is_connected() { accepted += 1 }
+        }
+        assert accepted == 0
+        // Too late: the cookie lives for 60 seconds.
+        let _ = w.b.handle_packet(w.now + 61 * SECOND, echo)?
+        assert !w.b.is_connected()
+        assert w.b.handle_packet(w.now + 59 * SECOND, echo)? && w.b.is_connected()
+    }
+}

@@ -1,0 +1,10 @@
+/// Two peers that talk over a data channel, without sockets: `make example`.
+Package {
+    name: "example"
+    src: "."
+    caps: [.Stdio, .Random]
+    deps: [
+        Dep { name: "rtc" }
+        Dep { name: "rtc.openssl", allow_ffi: true }
+    ]
+}

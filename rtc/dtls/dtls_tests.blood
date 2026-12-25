@@ -1,0 +1,179 @@
+namespace rtc.dtls
+
+/// Stand-ins for the cryptographic operations that take little time and keep no secrets. They let
+/// tests with random input get past signatures and tags without native code. Contents stay readable.
+layer Toy: rtc.crypto.Primitives {
+    fn sha256(data: [u8]) -> [u8; 32] fails { rtc.crypto.Error } { spread(mix(1, data)) }
+    fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] fails { rtc.crypto.Error } { spread(mix(mix(2, key), data)) }
+    fn hmac_sha1(key: [u8], data: [u8]) -> [u8; 20] fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+
+    fn md5(data: [u8]) -> [u8; 16] fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+    fn gcm_key(key: [u8]) -> rtc.crypto.Key fails { rtc.crypto.Error } { rtc.crypto.Key { id: mix(3, key) } }
+    fn gcm_seal(key: rtc.crypto.Key, nonce: [u8], aad: [u8], mut body: [u8]) fails { rtc.crypto.Error } {
+        let end = body.len() - rtc.crypto.TAG_LEN
+        let tag = spread(mix(mix(mix(key.id, nonce), aad), body[0..end]))
+        for i in 0..rtc.crypto.TAG_LEN { body[end + i] = tag[i] }
+    }
+    fn gcm_open(key: rtc.crypto.Key, nonce: [u8], aad: [u8], mut body: [u8]) fails { rtc.crypto.Error } {
+        let end = body.len() - rtc.crypto.TAG_LEN
+        let tag = spread(mix(mix(mix(key.id, nonce), aad), body[0..end]))
+        if !rtc.crypto.same(tag[0..rtc.crypto.TAG_LEN], body[end..body.len()]) { fail rtc.crypto.Error.Rejected }
+    }
+    fn gcm_seal_packet(key: rtc.crypto.Key, nonce: [u8], mut packet: [u8], aad_len: u64) fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+    fn gcm_open_packet(key: rtc.crypto.Key, nonce: [u8], mut packet: [u8], aad_len: u64) fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+
+    fn ctr_key(key: [u8]) -> rtc.crypto.Key fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+    fn ctr_xor(key: rtc.crypto.Key, iv: [u8], mut data: [u8]) fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+    fn mac_key(key: [u8]) -> rtc.crypto.Key fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+    fn mac_sha1(key: rtc.crypto.Key, head: [u8], tail: [u8]) -> [u8; 20] fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+
+    fn p256_generate() -> rtc.crypto.Key fails { rtc.crypto.Error } { rtc.crypto.Key { id: 0x1234_5678_9abc_def0 } }
+    fn p256_import(secret: [u8]) -> rtc.crypto.Key fails { rtc.crypto.Error } { rtc.crypto.Key { id: mix(4, secret) } }
+    fn p256_public(key: rtc.crypto.Key) -> [u8; 65] fails { rtc.crypto.Error } {
+        let half = spread(key.id)
+        let out = [4u8; 65]
+        for i in 0..64u64 { out[1 + i] = half[i % 32] }
+        out
+    }
+    fn p256_agree(key: rtc.crypto.Key, peer: [u8]) -> [u8; 32] fails { rtc.crypto.Error } {
+        if peer.len() != rtc.crypto.POINT_LEN || peer[0] != 4 { fail rtc.crypto.Error.Rejected }
+        let out = spread(key.id)
+        for i in 0..32u64 { out[i] = out[i] ^ peer[1 + i] }
+        out
+    }
+    fn p256_sign(key: rtc.crypto.Key, message: [u8]) -> Vec<u8> fails { rtc.crypto.Error } {
+        let half = spread(key.id)
+        spread(mix(mix(5, half), message)).to_vec()
+    }
+    fn p256_verify(public: [u8], message: [u8], signature: [u8]) fails { rtc.crypto.Error } {
+        if public.len() != rtc.crypto.POINT_LEN { fail rtc.crypto.Error.BadInput }
+        if !rtc.crypto.same(spread(mix(mix(5, public[1..33]), message)), signature) { fail rtc.crypto.Error.Rejected }
+    }
+    fn release(key: rtc.crypto.Key) {}
+}
+
+@overflow(wrap)
+priv fn mix(start: u64, data: [u8]) -> u64 {
+    let h = start ^ 0xcbf2_9ce4_8422_2325
+    for b in data { h = (h ^ b.to_u64()) * 0x100_0000_01b3 }
+    h ^ (h >> 29)
+}
+
+@overflow(wrap)
+priv fn spread(x: u64) -> [u8; 32] {
+    let out = [0u8; 32]
+    let h = x
+    for i in 0..32u64 {
+        h = h * 0x5851_f42d_4c95_7f2d + 0x1405_7b7e_f767_814f
+        out[i] = (h >> 56).to_u8()
+    }
+    out
+}
+
+test "DTLS: arbitrary handshake messages never trap a parser" (seed: u64, mut t: std.Tape) {
+    let random = [7u8; 32]
+    let point = [4u8; 65]
+    let body = match t.pick(8) {
+        0 => client_hello(random, b"cookie", [SRTP_AEAD_AES_128_GCM])
+        1 => certificate_message(b"certificate")
+        2 => signed(b"signature")
+        3 => certificate_request()
+        4 => client_key(point)
+        5 => key_params(point)
+        _ => t.bytes(200)
+    }
+    assert parse_client_hello(client_hello(random, b"cookie", PROFILES)) is .Some(_)
+    if body.len() > 0 {
+        for _ in 0..t.pick(5) { body[t.pick(body.len())] = t.pick(256).to_u8() }
+        if t.pick(4) == 0 { body.truncate(t.pick(body.len())) }
+    }
+    if parse_client_hello(body) is .Some(h) {
+        // Our reply to anything that parses is itself valid.
+        let reply = server_hello(random, h.extensions, .Some(SRTP_AEAD_AES_128_GCM))
+        assert parse_server_hello(reply) is .Some(s) && s.has_suite && !s.extensions.unknown && s.extensions.extended_master_secret
+    }
+    let _ = parse_server_hello(body)
+    let _ = parse_verify_request(body)
+    let _ = parse_certificate(body)
+    let _ = parse_key_exchange(body)
+    let _ = parse_certificate_verify(body)
+    let _ = parse_client_key(body)
+    let _ = accepts_our_certificate(body)
+}
+
+test "DTLS: arbitrary certificates and fingerprints never trap" (seed: u64, mut t: std.Tape) {
+    provide { Toy } {
+        let key = rtc.crypto.Key { id: 5 }
+        let d = if t.pick(4) == 0 { t.bytes(200) } else { certificate(key, [1u8; 8])? }
+        if d.len() > 0 {
+            for _ in 0..t.pick(4) { d[t.pick(d.len())] = t.pick(256).to_u8() }
+        }
+        if public_point(d) is .Some(p) { assert p.len() == rtc.crypto.POINT_LEN && p[0] == 4 }
+        let text: Vec<u8> = []
+        text.push_bytes(std.bytes.of_str(fingerprint_text([0xabu8; 32])))
+        for _ in 0..t.pick(4) { text[t.pick(text.len())] = t.pick(128).to_u8() }
+        if t.pick(4) == 0 { text.truncate(t.pick(text.len())) }
+        let _ = parse_fingerprint(std.bytes.to_str(text)?)
+    }
+}
+
+priv const PROFILES: [u16; 2] = [SRTP_AEAD_AES_128_GCM, SRTP_AES128_CM_SHA1_80]
+
+/// A started client and server that expect each other.
+priv fn toy_sides() -> Vec<Connection> needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let client_key = rtc.crypto.Key { id: 11 }
+    let server_key = rtc.crypto.Key { id: 22 }
+    let client_certificate = certificate(client_key, [1u8; 8])?
+    let server_certificate = certificate(server_key, [2u8; 8])?
+    let sides = [
+        Connection.new(Role.Client, client_key, client_certificate, rtc.crypto.Primitives.sha256(server_certificate)?, PROFILES, [1u8; 32], 100_000)?
+        Connection.new(Role.Server, server_key, server_certificate, rtc.crypto.Primitives.sha256(client_certificate)?, PROFILES, [2u8; 32], 100_000)?
+    ]
+    for side in mut sides { side.start(0) }
+    sides
+}
+
+/// The test with an attacker says something only if the stand-ins let a handshake succeed.
+test "DTLS: a handshake succeeds with the stand-ins for cryptography" {
+    provide { Toy } {
+        let sides = toy_sides()?
+        for _ in 0..4u64 {
+            while sides[0].poll_transmit() is .Some(p) { sides[1].handle_packet(0, p) }
+            while sides[1].poll_transmit() is .Some(p) { sides[0].handle_packet(0, p) }
+        }
+        assert sides[0].is_connected() && sides[1].is_connected()
+        assert sides[0].srtp_keys() is .Some(_)
+    }
+}
+
+test "DTLS: an attacker on the path never traps a side or makes the keys differ" (seed: u64, mut t: std.Tape) {
+    provide { Toy } {
+        let sides = toy_sides()?
+        let now = 0u64
+        // Datagrams on their way, with the side they go to.
+        let air: Vec<(u64, Vec<u8>)> = []
+        for _ in 0..60u64 {
+            for i in 0..2u64 {
+                while sides[i].poll_transmit() is .Some(p) { if air.len() < 40 { air.push((1 - i, p)) } }
+            }
+            let action = t.pick(8)
+            if air.is_empty() || action == 0 {
+                now += 1 + t.pick(200_000)
+                for side in mut sides { side.handle_timeout(now) }
+                continue
+            }
+            let place = if t.pick(4) == 0 { t.pick(air.len()) } else { 0u64 }
+            let (to, p) = air[place].clone()
+            // Dropping, repeating, changing and inventing, among honest deliveries.
+            if action != 1 { air.remove(place)? }
+            if action == 2 { continue }
+            if action == 3 { for _ in 0..1 + t.pick(3) { p[t.pick(p.len())] = t.pick(256).to_u8() } }
+            if action == 4 { p.truncate(t.pick(p.len())) }
+            if action == 5 { p = t.bytes(100) }
+            sides[to].handle_packet(now, p)
+        }
+        if sides[0].srtp_keys() is .Some(a) && sides[1].srtp_keys() is .Some(b) {
+            assert a.profile == b.profile && a.local_key == b.remote_key && a.remote_salt == b.local_salt
+        }
+    }
+}

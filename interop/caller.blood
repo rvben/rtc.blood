@@ -1,0 +1,156 @@
+/// The connection with str0m, whose program in `str0m/` returns every frame and every message.
+namespace interop
+
+priv const PAYLOAD: u8 = 96
+
+/// The longest message that comes back, as str0m sends no longer ones. The other side returns a longer one in parts, and an
+/// empty one as a word.
+priv const MAX_BACK: u64 = 60_000
+
+/// The messages to send. One needs many packets, and one is empty.
+priv fn messages() -> Vec<Vec<u8>> {
+    let large: Vec<u8> = []
+    for i in 0..120_000u64 { large.push((i * 31 % 251).to_u8()) }
+    [bytes("hello"), large, []]
+}
+
+fn bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str(text))
+    out
+}
+
+/// What comes back of them.
+fn answers(sent: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for m in sent {
+        if m.is_empty() { out.push(bytes("empty")) }
+        for i in 0..(m.len() + MAX_BACK - 1) / MAX_BACK { out.push(m[i * MAX_BACK..std.num.min((i + 1) * MAX_BACK, m.len())].to_vec()) }
+    }
+    out
+}
+
+/// Sends our description to the control port and waits for the other one.
+priv fn exchange(control: std.sys.SocketAddr, hello: str) -> str needs { std.sys.Net, std.sys.Poll } fails { Failed, std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.socket(.V4, .Datagram)?
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = std.sys.Net.send_to(fd, control, std.bytes.of_str(hello))?
+    if !readable(fd, 5_000_000_000)? { fail Failed { why: "no answer from the other side" } }
+    let buffer = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_from(fd, mut buffer, 65_536)?
+    buffer.to_str()?.clone()
+}
+
+/// The numbers of one of our own streams.
+struct Stream { ssrc: u32, rtx: u32 }
+
+/// The addresses to use towards `other`: all of this machine, or only the loopback address.
+fn addresses_for(other: std.sys.SocketAddr) -> Vec<std.sys.IpAddr> needs { std.sys.Net } fails { std.sys.IoError } {
+    let home = std.sys.SocketAddr.localhost(0).ip()
+    if other.ip() == home { return [home] }
+    let out: Vec<std.sys.IpAddr> = []
+    for a in std.sys.Net.local_addrs()? { if a.octets()[0] != 127 { out.push(.V4(a)) } }
+    out
+}
+
+/// What the other side has to know about this one.
+fn describe(peer: rtc.peer.Peer, fingerprint: [u8; 32], stream: Stream) -> str {
+    let c = peer.credentials()
+    let out = "ufrag ${c.ufrag}\npwd ${c.pwd}\nfingerprint ${rtc.dtls.fingerprint_text(fingerprint)}\nvideo ${stream.ssrc} ${stream.rtx}\n"
+    for candidate in peer.local_candidates() { out = "${out}candidate ${candidate.text()}\n" }
+    out
+}
+
+/// Starts the connection that `text` describes. Gives the stream to send with.
+fn begin(mut peer: rtc.peer.Peer, text: str, role: rtc.dtls.Role, ours: Stream) -> u64 needs { std.sys.Clock, rtc.crypto.Primitives } fails { Failed, rtc.crypto.Error, std.Malformed, std.Overflow } {
+    let theirs = value(text, "video")?
+    let gap = std.text.find(theirs, " ") ?? fail std.Malformed { at: 0 }
+    let started = peer.connect(micros(), rtc.peer.Remote {
+        credentials: rtc.ice.Credentials { ufrag: value(text, "ufrag")?, pwd: value(text, "pwd")? }
+        fingerprint: rtc.dtls.parse_fingerprint(value(text, "fingerprint")?) ?? fail std.Malformed { at: 0 }
+        role, sctp_port: 5000, max_message: 262_144
+    })?
+    if !started { fail Failed { why: "the peer refused the description" } }
+    for line in text.split("\n") {
+        if line.starts_with("candidate ") { peer.add_remote(rtc.ice.Candidate.parse(line[10..line.len()]) ?? fail std.Malformed { at: 0 }) }
+    }
+    let _ = peer.receive_stream(rtc.rtp.ReceiverConfig {
+        codec: .H264, payload_type: PAYLOAD, clock_rate: 90_000, ssrc: std.text.parse_u64(theirs[0..gap])?.to_u32()
+        rtx: .Some(rtc.rtp.Rtx { ssrc: std.text.parse_u64(theirs[gap + 1..theirs.len()])?.to_u32(), payload_type: PAYLOAD + 1 }), local: 0
+    })
+    peer.send_stream(rtc.rtp.StreamConfig {
+        codec: .H264, payload_type: PAYLOAD, clock_rate: 90_000, ssrc: ours.ssrc, rtx: .Some(rtc.rtp.Rtx { ssrc: ours.rtx, payload_type: PAYLOAD + 1 })
+        mid: bytes("video"), first_sequence: 100, first_timestamp: 5000
+    }) ?? fail Failed { why: "no stream" }
+}
+
+fn call(address: str, controlling: bool, client: bool, path: str) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, rtc.crypto.Primitives } fails { Failed, std.sys.IoError, std.os.Errno, rtc.crypto.Error, std.Malformed, std.Overflow, rtc.sctp.Refused } {
+    let clip = Clip.read(path)?
+    let control = std.sys.SocketAddr.parse(address)?
+    let start = micros()
+    let (config, fingerprint) = identity(controlling)?
+    let peer = rtc.peer.Peer.new(start, config, random_seed()?)?
+    let endpoint = Endpoint.open(addresses_for(control)?)?
+    defer Endpoint.close(move endpoint)
+    endpoint.offer_to(mut peer)
+    let ours = Stream { ssrc: peer.random_u32()?, rtx: peer.random_u32()? }
+    let role = if client { rtc.dtls.Role.Client } else { rtc.dtls.Role.Server }
+    let answer = exchange(control, "controlling ${if controlling { 1u8 } else { 0u8 }}\ndtls ${if client { "client" } else { "server" }}\n${describe(peer, fingerprint, ours)}")?
+    let stream = begin(mut peer, answer, role, ours)?
+
+    let sending = messages()
+    let expected = answers(sending)
+    let sent = 0u64
+    let back = 0u64
+    let answered = 0u64
+    let first = 0u64
+    let delays: Vec<u64> = []
+    let times: Vec<u64> = []
+    let channels: Vec<u16> = []
+    while back < clip.frames.len() || answered < expected.len() {
+        let now = micros()
+        if now > start + LIMIT { fail Failed { why: "after ${LIMIT / 1_000_000} seconds ${sent} frames were sent, ${back} came back, and ${answered} messages; ${peer.stats()}" } }
+        let next = start + LIMIT
+        if peer.is_connected() {
+            if first == 0 { first = now }
+            if sent < clip.frames.len() {
+                if now >= first + sent * FRAME_TIME {
+                    if !peer.send_frame(now, stream, now, clip.frame(sent))? { fail Failed { why: "frame ${sent} was not taken" } }
+                    times.push(now)
+                    sent += 1
+                }
+                next = first + sent * FRAME_TIME
+            }
+        }
+        endpoint.turn(mut peer, next)?
+        while peer.poll_event() is .Some(e) {
+            match e {
+                .Connected => say("connected after ${micros() - start} us")?
+                .Frame { receiver: _, frame } => {
+                    if back >= sent || !same_units(frame.data, clip.frame(back)) { fail Failed { why: "frame ${back} came back different" } }
+                    delays.push(micros() - times[back])
+                    back += 1
+                }
+                .Media(.Stopped(why)) => fail Failed { why: "the sender stopped: ${why}" }
+                .Data(.Connected) => { let _ = peer.open_channel(micros(), rtc.sctp.Settings { label: "echo" })? }
+                .Data(.Opened { channel }) => {
+                    channels.push(channel)
+                    for m in sending { peer.send_message(micros(), channel, .Binary, m)? }
+                }
+                .Data(.Message { channel: _, kind: _, data }) => {
+                    if answered >= expected.len() || data != expected[answered] { fail Failed { why: "message ${answered} came back different" } }
+                    answered += 1
+                }
+                .Data(.Ended { reason }) => fail Failed { why: "the data channels ended: ${reason}" }
+                .Failed(why) => fail Failed { why: "the connection failed: ${why}" }
+                .Closed => fail Failed { why: "the other side closed the connection" }
+                _ => ()
+            }
+        }
+    }
+    peer.close(micros())?
+    endpoint.flush(mut peer)
+    delays.sort()
+    say("${back} frames and ${answered} messages came back. There and back took ${delays[delays.len() / 2]} us (median), ${delays[delays.len() * 99 / 100]} us (99%)")?
+    say("sent ${peer.sent(stream)}, received ${peer.received(0)}, target ${peer.target()}, datagrams ${peer.stats()}")?
+}

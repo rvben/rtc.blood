@@ -1,0 +1,78 @@
+/// The UDP sockets of one connection. `rtc` does no I/O, so this is what a program adds: it sends what
+/// the peer has ready, waits for a datagram or a timer, and hands over what came.
+namespace interop
+
+priv struct Socket { fd: std.os.Fd, addr: std.sys.SocketAddr }
+
+/// One socket for each local address, so that the socket says over which network a datagram came.
+struct Endpoint { sockets: Vec<Socket>, poller: std.sys.Poller, ready: Vec<std.sys.PollEvent>, buffer: std.bytes.Bytes }
+
+/// The most datagrams to take from one socket before the others and the timers get their turn.
+priv const BATCH: u64 = 128
+/// Longer than any datagram that a peer sends. What is longer is cut off, and then refused.
+priv const MAX_DATAGRAM: u64 = 2048
+
+/// The time in microseconds, on a clock that never goes back.
+fn micros() -> u64 { std.perf.now_ns() / 1000 }
+
+/// Opens a socket on each address. The system picks the ports.
+fn Endpoint.open(addresses: [std.sys.IpAddr]) -> Endpoint needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let e = Endpoint { sockets: [], poller: std.sys.Poll.open()?, ready: [], buffer: std.bytes.Bytes.new() }
+    errdefer Endpoint.close(move e)
+    for ip in addresses { e.listen(ip)? }
+    e
+}
+
+priv fn Endpoint.listen(mut e: Endpoint, ip: std.sys.IpAddr) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(ip.family(), .Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.bind(fd, std.sys.SocketAddr.from_ip(ip, 0))?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let addr = std.sys.SocketAddr.from_ip(ip, std.sys.Net.local_port(fd)?)
+    std.sys.Poll.register(mut e.poller, fd.borrow().raw_fd(), std.sys.Token { raw: e.sockets.len() }, std.sys.Interest.of(.Readable))?
+    e.sockets.push(Socket { fd, addr })
+}
+
+fn Endpoint.close(move e: Endpoint) needs { std.sys.Net, std.sys.Poll } {
+    let Endpoint { sockets, poller, .. } = e
+    std.sys.Poll.close(mut poller) ?? ()
+    for s in move sockets { std.sys.Net.close_quiet(move s.fd) }
+}
+
+/// Lets the peer look for a path from all sockets. The first address is the preferred one.
+fn Endpoint.offer_to(e: Endpoint, mut p: rtc.peer.Peer) {
+    for i in 0..e.sockets.len() { p.add_local(rtc.ice.Candidate.host(e.sockets[i].addr, (65535 - i).to_u16())) }
+}
+
+/// Sends what waits, waits for a datagram, a timer of the peer or the time `until`, and handles what
+/// came. The caller then takes the events of the peer.
+fn Endpoint.turn(mut e: Endpoint, mut p: rtc.peer.Peer, until: u64) needs { std.sys.Net, std.sys.Poll, rtc.crypto.Primitives } fails { std.sys.IoError, rtc.crypto.Error } {
+    e.flush(mut p)
+    let time = micros()
+    let next = std.num.min(p.deadline() ?? until, until)
+    let _ = std.sys.Poll.wait(mut e.poller, mut e.ready, .Some(if next > time { (next - time) * 1000 } else { 0 }))?
+    for s in e.sockets {
+        for _n in 0..BATCH {
+            // Besides "nothing there", the system reports that the other machine refused an earlier
+            // datagram. Neither says anything about the next ones.
+            e.buffer.clear()
+            let got = try std.sys.Net.recv_from(s.fd, mut e.buffer, MAX_DATAGRAM)
+            let .Ok(info) = got else { break }
+            p.handle_packet(micros(), s.addr, info.addr, e.buffer.view_of())?
+        }
+    }
+    let after = micros()
+    if p.deadline() is .Some(t) {
+        if t <= after { p.handle_timeout(after)? }
+    }
+    e.flush(mut p)
+}
+
+/// Sends everything that the peer has ready. A failure is a loss, which the protocols repair.
+fn Endpoint.flush(e: Endpoint, mut p: rtc.peer.Peer) needs { std.sys.Net } {
+    while p.poll_transmit() is .Some(t) {
+        for s in e.sockets {
+            if s.addr == t.path.local { let _ = try std.sys.Net.send_to(s.fd, t.path.remote, t.packet) }
+        }
+    }
+}

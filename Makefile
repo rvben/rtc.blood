@@ -1,0 +1,61 @@
+# Every check runs locally with the same command as in CI.
+BLOOD ?= blood
+JOBS ?= 6
+# How long `make fuzz` spends on each test.
+FUZZ ?= 30s
+# The seeds of `make seeds`, as START:COUNT.
+SEEDS ?= 0:200
+
+# Blood refuses links inside a package, which some cargo setups make for `target`.
+export CARGO_TARGET_DIR := $(CURDIR)/.build/rust
+
+.PHONY: check lint pure test fuzz seeds example outside interop-build str0m chrome firefox safari deny
+
+check: pure lint test example
+
+# The library itself has no I/O, clock, randomness or native code.
+pure:
+	./scripts/check-pure.sh
+
+# This covers every package of the workspace, like `test`.
+lint:
+	$(BLOOD) check .
+	$(BLOOD) lint .
+
+test:
+	$(BLOOD) test .
+
+# Hostile bytes for every parser and state machine.
+fuzz:
+	$(BLOOD) test . -k trap --fuzz $(FUZZ)
+
+# The tests with random packets, losses and delays, on more seeds than `make test` takes.
+seeds:
+	$(BLOOD) test . --seeds $(SEEDS)
+
+example:
+	mkdir -p .build
+	cd example && $(BLOOD) build example.main -o ../.build/example --dev
+	.build/example
+
+# Uses the last commit from another project.
+outside:
+	./scripts/outside.sh $(BLOOD)
+
+# The runs against other implementations.
+interop-build:
+	mkdir -p .build
+	cd interop && $(BLOOD) build interop.main -o ../.build/interop
+
+# Needs Rust.
+str0m: interop-build
+	cargo build --release --locked --manifest-path interop/str0m/Cargo.toml -j $(JOBS)
+	./scripts/str0m.sh .build/interop interop/clip.h264 .build/rust/release/rtc-peer
+
+# On macOS, with the browser installed.
+chrome firefox safari: interop-build
+	./scripts/browser.sh .build/interop interop/clip.h264 $@
+
+# The licenses of what the str0m program uses.
+deny:
+	cd interop/str0m && cargo deny check licenses bans sources

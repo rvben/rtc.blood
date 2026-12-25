@@ -1,0 +1,274 @@
+/// Hostile and random input to a whole association. The cryptography is a stand-in without strength,
+/// so that these tests can draw their input from a tape, which native code would forbid. The tests with
+/// real cryptography are in `check`.
+namespace rtc.sctp
+
+priv fn weak(key: [u8], data: [u8]) -> [u8; 32] {
+    let out = [0u8; 32]
+    let sum = 2_166_136_261u64
+    for b in key { sum = ((sum ^ b.to_u64()) * 16_777_619) % 0x1_0000_0000 }
+    for b in data { sum = ((sum ^ b.to_u64()) * 16_777_619) % 0x1_0000_0000 }
+    for i in 0..32u64 {
+        sum = ((sum ^ i) * 16_777_619) % 0x1_0000_0000
+        out[i] = (sum >> 11 & 0xff).to_u8()
+    }
+    out
+}
+
+priv layer Weak: rtc.crypto.Primitives {
+    fn sha256(data: [u8]) -> [u8; 32] fails { rtc.crypto.Error } { weak([], data) }
+    fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] fails { rtc.crypto.Error } { weak(key, data) }
+    fn hmac_sha1(key: [u8], data: [u8]) -> [u8; 20] fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+    fn md5(data: [u8]) -> [u8; 16] fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+    fn gcm_key(key: [u8]) -> rtc.crypto.Key fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+    fn gcm_seal(key: rtc.crypto.Key, nonce: [u8], aad: [u8], mut body: [u8]) fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+    fn gcm_open(key: rtc.crypto.Key, nonce: [u8], aad: [u8], mut body: [u8]) fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+    fn gcm_seal_packet(key: rtc.crypto.Key, nonce: [u8], mut packet: [u8], aad_len: u64) fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+    fn gcm_open_packet(key: rtc.crypto.Key, nonce: [u8], mut packet: [u8], aad_len: u64) fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+    fn ctr_key(key: [u8]) -> rtc.crypto.Key fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+    fn ctr_xor(key: rtc.crypto.Key, iv: [u8], mut data: [u8]) fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+    fn mac_key(key: [u8]) -> rtc.crypto.Key fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+    fn mac_sha1(key: rtc.crypto.Key, head: [u8], tail: [u8]) -> [u8; 20] fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+    fn p256_generate() -> rtc.crypto.Key fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+    fn p256_import(secret: [u8]) -> rtc.crypto.Key fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+    fn p256_public(key: rtc.crypto.Key) -> [u8; 65] fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+    fn p256_agree(key: rtc.crypto.Key, peer: [u8]) -> [u8; 32] fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+    fn p256_sign(key: rtc.crypto.Key, message: [u8]) -> Vec<u8> fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+    fn p256_verify(public: [u8], message: [u8], signature: [u8]) fails { rtc.crypto.Error } { fail rtc.crypto.Error.Internal }
+    fn release(key: rtc.crypto.Key) {}
+}
+
+priv fn pattern(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    for i in 0..len { out.push_byte((i * 7 % 251).to_u8()) }
+    out
+}
+
+/// What must hold after every call, once the events are taken out.
+priv fn Association.is_sound(a: Association) -> bool {
+    let flight = 0u64
+    let lost = 0u64
+    for o in a.sent {
+        if o.state == .Flying { flight += o.bytes.len() }
+        if o.state == .Lost { lost += 1 }
+    }
+    let used = 0u64
+    for h in a.held { used += h.bytes.len() }
+    let pieces = a.held.len()
+    let queued = 0u64
+    let last: Option<u16> = .None
+    let sorted = true
+    for s in a.streams {
+        queued += s.queued
+        pieces += s.waiting.len()
+        for w in s.waiting { used += w.bytes.len() }
+        if last is .Some(l) { if l >= s.id { sorted = false } }
+        last = .Some(s.id)
+    }
+    let timed = a.flight == 0 && a.lost == 0 || a.retransmit is .Some(_)
+    let counted = a.ended || ahead(a.acked, a.next_tsn).to_u64() == a.sent.len() + 1 || !a.is_up()
+    flight == a.flight && lost == a.lost && used == a.used && pieces == a.pieces && queued == a.queued && sorted && timed && counted
+}
+
+priv fn drain(mut a: Association, now: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    while a.poll_transmit(now) is .Some(p) {
+        out.push(p)
+        assert out.len() < 200
+    }
+    while a.poll_event() is .Some(_) {}
+    out
+}
+
+/// A packet that passes the checks of the header, so that its chunks are looked at.
+priv fn hostile(mut t: std.Tape, a: Association) -> Vec<u8> {
+    let tag = match t.pick(8) { 0 => 0u32, 1 => a.peer_tag, _ => a.my_tag }
+    let p = start(5000, 5000, tag)
+    for _ in 0..1 + t.pick(4) {
+        let near = plus(a.cum, t.pick(8).to_u32())
+        let stream = t.pick(5).to_u16()
+        let small = t.pick(4).to_u16()
+        match t.pick(13) {
+            0 | 1 | 2 => {
+                let ppid = [50u32, 51, 53, 56, 57, 9][t.pick(6)]
+                let bytes = if ppid == 50 && t.bool() { encode_open(Settings { label: "x" }) } else { t.bytes(20) }
+                put_data(mut p, t.pick(16).to_u8(), Data { tsn: near, stream, ssn: small, ppid }, bytes)
+            }
+            3 | 4 => {
+                let from = t.pick(6).to_u32()
+                let s = Sack { tsn: plus(a.acked, t.pick(5).to_u32()), window: [0u32, 100, 100_000][t.pick(3)], gaps: [Gap { from, to: from + t.pick(4).to_u32() }], duplicates: [] }
+                put_chunk(mut p, SACK, 0, encode_sack(s))
+            }
+            5 => put_chunk(mut p, FORWARD_TSN, 0, encode_forward(Forward { tsn: near, skipped: [Skipped { stream, ssn: small }] }))
+            6 | 7 => {
+                let request = plus(a.peer_request, t.pick(3).to_u32())
+                let streams: Vec<u16> = if t.bool() { [] } else { [stream] }
+                put_chunk(mut p, RE_CONFIG, 0, encode_outgoing_reset(plus(request, 0xffff_ffff), 0, near, streams))
+            }
+            8 => put_chunk(mut p, RE_CONFIG, 0, encode_reset_response(plus(a.my_request, 0xffff_ffff), t.pick(8).to_u32()))
+            9 => put_chunk(mut p, [SHUTDOWN, SHUTDOWN_ACK, SHUTDOWN_COMPLETE, COOKIE_ACK, HEARTBEAT, ABORT][t.pick(6)], t.pick(2).to_u8(), t.bytes(8))
+            10 => {
+                let i = Init { tag: t.pick(3).to_u32(), window: 100_000, outbound: 9, inbound: 9, tsn: near, cookie: t.bytes(8), forward: t.bool(), reset: t.bool(), host_name: false, unrecognized: [] }
+                put_chunk(mut p, if t.bool() { INIT } else { INIT_ACK }, 0, encode_init(i))
+            }
+            11 => put_chunk(mut p, ERROR, 0, t.bytes(16))
+            _ => put_chunk(mut p, t.pick(256).to_u8(), t.pick(256).to_u8(), t.bytes(40))
+        }
+    }
+    seal(mut p)
+    p
+}
+
+test "SCTP: hostile packets never trap an association in any state" (seed: u64, mut t: std.Tape) {
+    provide { Weak } {
+        let tsn: Option<u32> = if t.bool() { .Some(0xffff_fffd) } else { .None }
+        let a = Association.new(true, [1u8; 32], Config { first_tsn: tsn, receive_buffer: 600_000, max_message: 100, max_channels: 2 })?
+        let b = Association.new(false, [2u8; 32], Config { first_tsn: tsn })?
+        let now = 1_000_000u64
+        // How far the setup gets before the attack.
+        let steps = t.pick(5)
+        a.connect(now)
+        if t.bool() { b.connect(now) }
+        for _ in 0..steps {
+            for p in drain(mut a, now) { let _ = b.handle_packet(now, p)? }
+            for p in drain(mut b, now) { let _ = a.handle_packet(now, p)? }
+        }
+        let unsound = 0u64
+        for _ in 0..t.pick(24) {
+            now += t.pick(4) * 300_000
+            let channel = t.pick(5).to_u16()
+            match t.pick(12) {
+                0 => { let _ = try a.open(now, Settings { ordered: t.bool(), reliability: .Retransmits { count: t.pick(2).to_u32() } }) }
+                1 => { let _ = try a.send(now, channel, .Text, pattern(t.pick(3000))) }
+                2 => a.close(now, channel)
+                3 => a.shutdown(now)
+                4 | 5 => a.handle_timeout(now)
+                6 => {
+                    for p in drain(mut a, now) { let _ = b.handle_packet(now, p)? }
+                    for p in drain(mut b, now) { let _ = a.handle_packet(now, p)? }
+                }
+                _ => { let _ = a.handle_packet(now, hostile(mut t, a))? }
+            }
+            let _ = drain(mut a, now)
+            if !a.is_sound() { unsound += 1 }
+        }
+        assert unsound == 0
+        // Whatever happened, time alone brings it to rest or to an end, and never spins.
+        let calls = 0u64
+        while a.deadline() is .Some(d) {
+            assert calls < 400
+            calls += 1
+            now = std.num.max(now, d)
+            a.handle_timeout(now)
+            let _ = drain(mut a, now)
+            if a.deadline() is .Some(e) { assert e > now }
+        }
+        assert a.is_sound()
+    }
+}
+
+test "SCTP: FORWARD TSN drops what lost its start, and nothing of a later message" {
+    provide { Weak } {
+        // One message has TSNs 2 to 4, and 3 arrives first. The peer gives up on what comes before it,
+        // or on its start too.
+        for cut in 1..3u32 {
+            let now = 1_000_000u64
+            let a = Association.new(true, [1u8; 32], Config {})?
+            let b = Association.new(false, [2u8; 32], Config {})?
+            a.connect(now)
+            let c = a.open(now, Settings {})?
+            for _ in 0..4 {
+                for p in drain(mut a, now) { let _ = b.handle_packet(now, p)? }
+                for p in drain(mut b, now) { let _ = a.handle_packet(now, p)? }
+            }
+            let base = a.cum
+            let pieces: [(u32, u8); 3] = [(3, UNORDERED), (2, UNORDERED | FIRST), (4, UNORDERED | LAST)]
+            for i in 0..3u64 {
+                let (tsn, flags) = pieces[i]
+                let p = start(5000, 5000, a.my_tag)
+                put_data(mut p, flags, Data { tsn: plus(base, tsn), stream: c, ssn: 0, ppid: 53 }, [tsn.to_u8()])
+                seal(mut p)
+                assert a.handle_packet(now, p)?
+                if i == 0 {
+                    assert a.used == 1
+                    let f = start(5000, 5000, a.my_tag)
+                    put_chunk(mut f, FORWARD_TSN, 0, encode_forward(Forward { tsn: plus(base, cut), skipped: [] }))
+                    seal(mut f)
+                    assert a.handle_packet(now, f)?
+                    assert a.used == 2 - cut.to_u64()
+                }
+            }
+            assert a.cum == plus(base, 4) && a.held.is_empty()
+            let got: Vec<Vec<u8>> = []
+            while a.poll_event() is .Some(e) { if e is .Message { channel: _, kind: _, data } { got.push(data.clone()) } }
+            if cut == 1 { assert got == [[2u8, 3, 4]] } else { assert got.is_empty() }
+            assert a.used == 0 && a.pieces == 0
+        }
+    }
+}
+
+test "SCTP: an ABORT after the last step of a shutdown is not a failure" {
+    provide { Weak } {
+        let now = 1_000_000u64
+        let a = Association.new(true, [1u8; 32], Config {})?
+        let b = Association.new(false, [2u8; 32], Config {})?
+        a.connect(now)
+        for _ in 0..4 {
+            for p in drain(mut a, now) { let _ = b.handle_packet(now, p)? }
+            for p in drain(mut b, now) { let _ = a.handle_packet(now, p)? }
+        }
+        a.shutdown(now)
+        for p in drain(mut a, now) { let _ = b.handle_packet(now, p)? }
+        assert b.state == .ShutdownAckSent
+        let p = start(5000, 5000, b.my_tag)
+        put_chunk(mut p, ABORT, 0, [])
+        seal(mut p)
+        assert b.handle_packet(now, p)?
+        let ends: Vec<Reason> = []
+        while b.poll_event() is .Some(e) { if e is .Ended { reason } { ends.push(reason) } }
+        assert ends == [Reason.Finished]
+    }
+}
+
+test "SCTP: answers that nobody can send do not pile up" {
+    provide { Weak } {
+        let a = Association.new(true, [1u8; 32], Config {})?
+        let tag = a.my_tag
+        for i in 0..1000u32 {
+            let p = start(5000, 5000, 0)
+            put_chunk(mut p, INIT, 0, encode_init(Init { tag: i + 1, window: 100_000, outbound: 9, inbound: 9, tsn: 1, cookie: [], forward: true, reset: true, host_name: false, unrecognized: [] }))
+            seal(mut p)
+            let _ = a.handle_packet(1000 + i.to_u64(), p)?
+        }
+        assert a.out.len() == MAX_ALONE && a.my_tag == tag
+        // Once there is a way, they go out.
+        assert drain(mut a, 3000).len() == MAX_ALONE
+    }
+}
+
+test "SCTP: a reset in the middle of a message leaves what other channels wait for" {
+    provide { Weak } {
+        let a = Association.new(true, [1u8; 32], Config {})?
+        let b = Association.new(false, [2u8; 32], Config {})?
+        let now = 1_000_000u64
+        a.connect(now)
+        for _ in 0..4 {
+            for p in drain(mut a, now) { let _ = b.handle_packet(now, p)? }
+            for p in drain(mut b, now) { let _ = a.handle_packet(now, p)? }
+        }
+        let cut = a.open(now, Settings {})?
+        let other = a.open(now, Settings {})?
+        a.send(now, cut, .Binary, pattern(60_000))?
+        a.send(now, cut, .Binary, pattern(500))?
+        a.send(now, other, .Binary, pattern(700))?
+        let _ = drain(mut a, now)
+        let left = a.buffered(cut) - 500
+        assert left > 0 && left < 60_000
+        let p = start(5000, 5000, a.my_tag)
+        put_chunk(mut p, RE_CONFIG, 0, encode_outgoing_reset(a.peer_request, 0, a.cum, [cut]))
+        seal(mut p)
+        let _ = a.handle_packet(now, p)?
+        assert a.buffered(cut) == left && a.buffered(other) == 700 && a.queued == left + 700
+        assert a.is_sound()
+    }
+}

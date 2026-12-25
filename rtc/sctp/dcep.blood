@@ -1,0 +1,71 @@
+/// Data channels on SCTP streams: payload protocol identifiers (RFC 8831 section 8) and the two
+/// messages of the establishment protocol (RFC 8832 section 5).
+namespace rtc.sctp
+
+const PPID_DCEP: u32 = 50
+const PPID_TEXT: u32 = 51
+const PPID_BINARY: u32 = 53
+const PPID_TEXT_EMPTY: u32 = 56
+const PPID_BINARY_EMPTY: u32 = 57
+
+/// How hard to try to deliver the messages of a channel.
+@derive(Copy, Eq, Show)
+pub enum Reliability {
+    Reliable
+    /// Give up on a message when one of its parts would be sent again more than `count` times.
+    Retransmits { count: u32 }
+    /// Give up on a message `ms` milliseconds after `send`.
+    Lifetime { ms: u32 }
+}
+
+/// Priorities that RFC 8831 section 6.4 names. A higher number goes first.
+pub const PRIORITY_BELOW_NORMAL: u16 = 128
+pub const PRIORITY_NORMAL: u16 = 256
+pub const PRIORITY_HIGH: u16 = 512
+pub const PRIORITY_EXTRA_HIGH: u16 = 1024
+
+pub struct Settings {
+    pub label: str = ""
+    pub protocol: str = ""
+    pub ordered: bool = true
+    pub reliability: Reliability = .Reliable
+    pub priority: u16 = 256
+}
+
+const OPEN_MESSAGE: u8 = 3
+const ACK_MESSAGE: u8 = 2
+
+/// The DATA_CHANNEL_OPEN message.
+pub fn encode_open(s: Settings) -> Vec<u8> requires s.label.len() <= 65535 && s.protocol.len() <= 65535 {
+    let out: Vec<u8> = [OPEN_MESSAGE]
+    let (kind, parameter) = match s.reliability {
+        .Reliable => (0u8, 0u32)
+        .Retransmits { count } => (1u8, count)
+        .Lifetime { ms } => (2u8, ms)
+    }
+    out.push_byte(if s.ordered { kind } else { kind | 0x80 })
+    out.push_u16_be(s.priority)
+    out.push_u32_be(parameter)
+    out.push_u16_be(s.label.len().to_u16())
+    out.push_u16_be(s.protocol.len().to_u16())
+    out.push_str(s.label)
+    out.push_str(s.protocol)
+    out
+}
+
+/// `.None` when the message is not a well formed DATA_CHANNEL_OPEN.
+pub fn decode_open(b: [u8]) -> Option<Settings> {
+    if b.len() < 12 || b[0] != OPEN_MESSAGE { return .None }
+    let label = u16_at(b, 8).to_u64()
+    let protocol = u16_at(b, 10).to_u64()
+    if b.len() != 12 + label + protocol { return .None }
+    let parameter = u32_at(b, 4)
+    let kind = b[1] & 0x7f
+    if kind > 2 { return .None }
+    let .Ok(label_text) = try std.text.from_utf8_slice(b[12..12 + label]) else { return .None }
+    let .Ok(protocol_text) = try std.text.from_utf8_slice(b[12 + label..b.len()]) else { return .None }
+    .Some(Settings {
+        label: label_text, protocol: protocol_text, ordered: b[1] & 0x80 == 0, priority: u16_at(b, 2)
+        reliability: if kind == 0 { Reliability.Reliable } else if kind == 1 { Reliability.Retransmits { count: parameter } } else { Reliability.Lifetime { ms: parameter } }
+    })
+}

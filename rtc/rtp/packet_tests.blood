@@ -1,0 +1,141 @@
+namespace rtc.rtp
+
+priv fn packet(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in hex.split(" ") { assert (try out.push_hex_decoded(part)) is .Ok(_) }
+    out
+}
+
+priv fn all_ids() -> ExtensionIds {
+    ExtensionIds { mid: .Some(1), transport_sequence: .Some(3), playout_delay: .Some(4), abs_send_time: .Some(5) }
+}
+
+/// Changes up to `n` bytes, and sometimes the length.
+priv fn damage(mut p: Vec<u8>, mut t: std.Tape, n: u64) {
+    if p.len() == 0 { return }
+    for _ in 0..t.pick(n) { p[t.pick(p.len())] = t.pick(256).to_u8() }
+    if t.pick(4) == 0 { p.truncate(t.pick(p.len() + 1)) }
+}
+
+test "demultiplexes by the first two bytes (RFC 7983)" {
+    assert classify(packet("0001")) == .Some(.Stun)
+    assert classify(packet("0301")) == .Some(.Stun)
+    assert classify(packet("0401")) == .None
+    assert classify(packet("1301")) == .None
+    assert classify(packet("14fe")) == .Some(.Dtls)
+    assert classify(packet("3ffe")) == .Some(.Dtls)
+    assert classify(packet("4000")) == .Some(.TurnChannel)
+    assert classify(packet("4f00")) == .Some(.TurnChannel)
+    assert classify(packet("5000")) == .None
+    assert classify(packet("8060")) == .Some(.Rtp)
+    assert classify(packet("80e0")) == .Some(.Rtp)
+    assert classify(packet("80bf")) == .Some(.Rtp)
+    assert classify(packet("80c8")) == .Some(.Rtcp)
+    assert classify(packet("8fcd")) == .Some(.Rtcp)
+    assert classify(packet("bfdf")) == .Some(.Rtcp)
+    assert classify(packet("c000")) == .None
+    assert classify(packet("80")) == .None
+}
+
+test "writes and reads the one-byte extensions" {
+    let h = Header.new(96, 0xfffe, 0xffff_fff0, 0x0102_0304)
+    h.marker = true
+    h.mid = [0x76u8]
+    h.transport_sequence = .Some(0x1234)
+    h.playout_delay = .Some(PlayoutDelay { min: 0x123, max: 0x456 })
+    h.abs_send_time = .Some(0xabcdef)
+    let out: Vec<u8> = []
+    write(mut out, h, all_ids(), packet("aabb"))
+    assert out == packet("90e0fffe fffffff0 01020304 bede0004 1076 311234 42123456 52abcdef 000000 aabb")
+    let p = parse(out, all_ids())?
+    assert p.header == h
+    assert p.payload.of(out).to_vec() == packet("aabb")
+}
+
+test "uses two-byte extensions for a high identifier" {
+    let ids = ExtensionIds.none()
+    ids.transport_sequence = .Some(15)
+    let h = Header.new(96, 1, 2, 3)
+    h.transport_sequence = .Some(0x1234)
+    let out: Vec<u8> = []
+    write(mut out, h, ids, packet("aa"))
+    assert out == packet("90600001 00000002 00000003 10000001 0f021234 aa")
+    assert parse(out, ids)?.header == h
+}
+
+test "reads around contributing sources, padding and unknown extensions" {
+    // Two sources, extension 9 of two bytes that we do not know, padding elements, then the MID.
+    let p = packet("b2600001 00000002 00000003 11111111 22222222 bede0002 91ffff00 00107600 c0c1c2 000003")
+    let read = parse(p, all_ids())?
+    assert read.header.mid == [0x76u8]
+    assert read.payload.of(p).to_vec() == packet("c0c1c2")
+}
+
+test "refuses packets that lie about their length" {
+    let ids = all_ids()
+    let bad = [
+        "80600001 00000002 000000"
+        "40600001 00000002 00000003"
+        "81600001 00000002 00000003 1111"
+        "90600001 00000002 00000003 bede"
+        "90600001 00000002 00000003 bede0002 00000000"
+        "a0600001 00000002 00000003"
+        "a0600001 00000002 00000003 00"
+        "a0600001 00000002 00000003 02"
+    ]
+    for b in bad { assert (try parse(packet(b), ids)) is .Err(_) }
+    // An element that is longer than its block ends the list and leaves the packet usable.
+    assert parse(packet("90600001 00000002 00000003 bede0001 1f000000 aa"), ids)?.header.mid.is_empty()
+}
+
+test "a packet reads back as written" (seed: u64, mut t: std.Tape) {
+    let h = Header.new(t.pick(128).to_u8(), t.pick(0x1_0000).to_u16(), t.pick(0x1_0000_0000).to_u32(), t.pick(0x1_0000_0000).to_u32())
+    h.marker = t.bool()
+    h.mid = t.bytes(32)
+    if t.bool() { h.transport_sequence = .Some(t.pick(0x1_0000).to_u16()) }
+    if t.bool() { h.playout_delay = .Some(PlayoutDelay { min: t.pick(4096).to_u16(), max: t.pick(4096).to_u16() }) }
+    if t.bool() { h.abs_send_time = .Some(t.pick(0x100_0000).to_u32()) }
+    let ids = all_ids()
+    if t.bool() { ids.mid = .Some(200) }
+    let payload = t.bytes(100)
+    let out: Vec<u8> = []
+    write(mut out, h, ids, payload)
+    let p = parse(out, ids)?
+    assert p.header == h
+    assert p.payload.of(out).to_vec() == payload
+}
+
+test "arbitrary RTP bytes never trap" (seed: u64, mut t: std.Tape) {
+    let p = if t.bool() { t.bytes(100) } else {
+        packet("b2600001 00000002 00000003 11111111 22222222 bede0004 1076 311234 42123456 52abcdef 000000 c0c1c2 000003")
+    }
+    if t.bool() && p.len() > 21 {
+        p[20] = 0x10
+        p[21] = 0
+    }
+    damage(mut p, mut t, 6)
+    let _ = classify(p)
+    let read = try parse(p, all_ids())
+    let inside = if read is .Ok(m) { m.payload.start <= m.payload.end && m.payload.end <= p.len() } else { true }
+    assert inside
+}
+
+test "sequence numbers and timestamps wrap" {
+    assert newer(0, 0xffff)
+    assert !newer(0xffff, 0)
+    assert !newer(5, 5)
+    assert later(3, 0xffff_fff0)
+    assert !later(0xffff_fff0, 3)
+    assert elapsed(3, 0xffff_ffff) == 4
+    assert advance(0xffff_ffff, 4) == 3
+    assert extend(0x1_ffff, 0) == .Some(0x2_0000)
+    assert extend(0x2_0000, 0xffff) == .Some(0x1_ffff)
+    assert extend(5, 0xffff) == .None
+}
+
+test "the send time is a fixed point number of 24 bits that wraps each 64 seconds" {
+    assert abs_send_time_of(0) == 0
+    assert abs_send_time_of(1_000_000) == 0x4_0000
+    assert abs_send_time_of(64_500_000) == 0x2_0000
+    assert abs_send_time_of(63_999_999) == 0xff_ffff
+}

@@ -1,0 +1,317 @@
+namespace rtc.rtp
+
+priv const VIDEO: u32 = 0x1111
+priv const REPAIR: u32 = 0x2222
+
+priv fn video_receiver() -> Receiver {
+    Receiver.new(ReceiverConfig {
+        codec: .H264, payload_type: 96, clock_rate: 90_000, ssrc: VIDEO, rtx: .Some(Rtx { ssrc: REPAIR, payload_type: 97 }), local: 0x3333
+    })
+}
+
+/// Makes the packets of numbered frames, starting just below the wrap of the sequence number.
+priv struct Source { sequence: u16, repairs: u16, frame: u64 }
+
+priv fn Source.new() -> Source { Source { sequence: 65_530, repairs: 0, frame: 0 } }
+
+priv struct Sent { sequence: u16, timestamp: u32, marker: bool, payload: Vec<u8> }
+
+/// A frame of about `size` bytes. A delta frame names the frame before it, which it needs.
+priv fn Source.frame(mut s: Source, key: bool, size: u64) -> Vec<Sent> {
+    let slice: Vec<u8> = [if key { 0x65 } else { 0x41 }]
+    // The number, without zeros.
+    for k in 0..4u64 { slice.push_byte(((s.frame >> (k * 7)) & 0x7f).to_u8() | 0x80) }
+    while slice.len() < size { slice.push_byte(7) }
+    let units: Vec<Vec<u8>> = if key { [packet("6742c01f"), packet("68ce3c80")] } else { [] }
+    units.push(slice)
+    let timestamp = advance(0xffff_f000, ((s.frame * 1500) & 0xffff_ffff).to_u32())
+    s.frame += 1
+    let payloads = packetize(.H264, stream(units), 100)
+    let out: Vec<Sent> = []
+    for i in 0..payloads.len() {
+        out.push(Sent { sequence: s.sequence, timestamp, marker: i + 1 == payloads.len(), payload: payloads[i].clone() })
+        s.sequence = nth(s.sequence, 1)
+    }
+    out
+}
+
+priv fn number_of(f: Frame) -> u64 {
+    let at = 5u64
+    if f.keyframe { at = 21 }
+    let n = 0u64
+    for k in 0..4u64 { n |= (f.data[at + k] & 0x7f).to_u64() << (k * 7) }
+    n
+}
+
+priv fn give(mut r: Receiver, now: u64, p: Sent) {
+    let h = Header.new(96, p.sequence, p.timestamp, VIDEO)
+    h.marker = p.marker
+    let bytes: Vec<u8> = []
+    write(mut bytes, h, ExtensionIds.none(), p.payload)
+    let read = parse(bytes, ExtensionIds.none()) catch { Error.Malformed => return }
+    r.receive(now, bytes, read)
+}
+
+priv fn repair(mut r: Receiver, now: u64, mut s: Source, p: Sent) {
+    let h = Header.new(97, s.repairs, p.timestamp, REPAIR)
+    h.marker = p.marker
+    s.repairs = nth(s.repairs, 1)
+    let bytes: Vec<u8> = []
+    write_parts(mut bytes, h, ExtensionIds.none(), original_bytes(p.sequence), p.payload)
+    let read = parse(bytes, ExtensionIds.none()) catch { Error.Malformed => return }
+    r.receive(now, bytes, read)
+}
+
+priv fn numbers(mut r: Receiver) -> Vec<u64> {
+    let out: Vec<u64> = []
+    while r.next_frame() is .Some(f) { out.push(number_of(f)) }
+    out
+}
+
+priv fn nacked(feedback: Vec<Rtcp>) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for f in feedback { if f is .Nack { lost } { for n in lost { out.push(n) } } }
+    out
+}
+
+priv fn asks_keyframe(feedback: Vec<Rtcp>) -> bool { feedback.any({ f => f is .PictureLoss { .. } }) }
+
+test "each frame comes out with its last packet, across the wrap" {
+    let r = video_receiver()
+    let s = Source.new()
+    for n in 0..50u64 {
+        let sent = s.frame(n == 0, 400)
+        let last = sent.len() - 1
+        for i in 0..sent.len() {
+            assert numbers(mut r).is_empty()
+            give(mut r, n * 1000 + i, sent[i])
+            assert r.poll(n * 1000 + i).is_empty()
+            assert r.deadline() is .None || n == 0
+        }
+        let f = r.next_frame() ?? fail Error.Malformed
+        assert number_of(f) == n
+        assert f.first_arrival == n * 1000 && f.delivered == n * 1000 + last
+    }
+    assert r.stats().frames == 50 && r.stats().keyframes == 1
+}
+
+test "a gap is asked for at once and the repair releases all frames behind it" {
+    let r = video_receiver()
+    let s = Source.new()
+    for p in s.frame(true, 300) { give(mut r, 0, p) }
+    assert numbers(mut r) == [0]
+    let hurt = s.frame(false, 300)
+    let after = s.frame(false, 50)
+    give(mut r, 1000, hurt[0])
+    give(mut r, 1000, hurt[2])
+    let lost = hurt[1].sequence
+    assert nacked(r.poll(1000)) == [lost]
+    for i in 3..hurt.len() { give(mut r, 1100, hurt[i]) }
+    for p in after { give(mut r, 1200, p) }
+    assert numbers(mut r).is_empty()
+    // Not again before a round trip has passed.
+    assert r.poll(1200).is_empty()
+    let due = r.deadline() ?? fail Error.Malformed
+    assert due == 1000 + 62_500
+    assert nacked(r.poll(due)) == [lost]
+    repair(mut r, 70_000, mut s, hurt[1])
+    assert numbers(mut r) == [1, 2]
+    assert r.deadline() is .None
+    // The same packet again does nothing.
+    repair(mut r, 70_001, mut s, hurt[1])
+    assert numbers(mut r).is_empty()
+    assert r.stats().repaired == 1 && r.stats().useless == 1
+}
+
+test "gives up on a packet that stays away, asks for a keyframe, and holds back until it comes" {
+    let r = video_receiver()
+    let s = Source.new()
+    for p in s.frame(true, 300) { give(mut r, 0, p) }
+    assert numbers(mut r) == [0]
+    let hurt = s.frame(false, 300)
+    give(mut r, 0, hurt[0])
+    for i in 2..hurt.len() { give(mut r, 0, hurt[i]) }
+    let requests: Vec<u64> = []
+    let polls = 0u64
+    let now = 0u64
+    while now < 1_000_000 {
+        if asks_keyframe(r.poll(now)) { requests.push(now) }
+        now = r.deadline() ?? break
+        polls += 1
+        assert polls < 100
+    }
+    assert requests == [250_000, 450_000, 650_000, 850_000]
+    for p in s.frame(false, 200) { give(mut r, 1_000_000, p) }
+    assert numbers(mut r).is_empty()
+    for p in s.frame(true, 200) { give(mut r, 1_010_000, p) }
+    for p in s.frame(false, 200) { give(mut r, 1_020_000, p) }
+    assert numbers(mut r) == [3, 4]
+    assert r.deadline() is .None
+}
+
+test "a whole keyframe makes the gap before it unimportant" {
+    let r = video_receiver()
+    let s = Source.new()
+    for p in s.frame(true, 300) { give(mut r, 0, p) }
+    let hurt = s.frame(false, 300)
+    give(mut r, 0, hurt[1])
+    for p in s.frame(false, 300) { give(mut r, 0, p) }
+    for p in s.frame(true, 300) { give(mut r, 0, p) }
+    for p in s.frame(false, 300) { give(mut r, 0, p) }
+    assert numbers(mut r) == [0, 3, 4]
+    assert r.deadline() is .None
+}
+
+test "asks for a keyframe when it joins in the middle" {
+    let r = video_receiver()
+    let s = Source.new()
+    let _ = s.frame(true, 300)
+    assert r.deadline() is .None
+    for p in s.frame(false, 300) { give(mut r, 5, p) }
+    assert asks_keyframe(r.poll(5))
+    assert !asks_keyframe(r.poll(6))
+    for p in s.frame(true, 300) { give(mut r, 50_000, p) }
+    assert numbers(mut r) == [2]
+}
+
+test "an outage longer than the list asks for a keyframe at once" {
+    let r = video_receiver()
+    let s = Source.new()
+    for p in s.frame(true, 300) { give(mut r, 0, p) }
+    assert numbers(mut r) == [0]
+    let _ = s.frame(false, 98 * (MAX_MISSING + 5))
+    for p in s.frame(false, 300) { give(mut r, 1000, p) }
+    let feedback = r.poll(1000)
+    assert asks_keyframe(feedback) && nacked(feedback).is_empty()
+    for p in s.frame(true, 300) { give(mut r, 2000, p) }
+    assert numbers(mut r) == [3]
+}
+
+test "padding between frames does not hold them up" {
+    let r = video_receiver()
+    let s = Source.new()
+    for n in 0..5u64 {
+        for p in s.frame(n == 0, 300) { give(mut r, 0, p) }
+        for _ in 0..3 {
+            give(mut r, 0, Sent { sequence: s.sequence, timestamp: 1, marker: false, payload: [] })
+            s.sequence = nth(s.sequence, 1)
+        }
+    }
+    assert numbers(mut r) == [0, 1, 2, 3, 4]
+}
+
+test "Opus comes out at once, whatever is missing" {
+    let r = Receiver.new(ReceiverConfig { codec: .Opus, payload_type: 111, clock_rate: 48_000, ssrc: 5, rtx: .None, local: 6 })
+    for n in [1u16, 2, 5, 4] {
+        let bytes: Vec<u8> = []
+        write(mut bytes, Header.new(111, n, n.to_u32() * 960, 5), ExtensionIds.none(), [0xfcu8, n.to_u8()])
+        r.receive(n.to_u64(), bytes, parse(bytes, ExtensionIds.none())?)
+        let f = r.next_frame() ?? fail Error.Malformed
+        assert f.data == [0xfcu8, n.to_u8()]
+    }
+    assert r.deadline() is .None && r.poll(100).is_empty()
+}
+
+test "no frame is delivered without the one it needs" (seed: u64) {
+    let dice = std.rand.seeded(seed + 100)
+    let r = video_receiver()
+    let s = Source.new()
+    let now = 0u64
+    let key = true
+    // Packets on their way, with the time of arrival.
+    let flying: Vec<(u64, Sent)> = []
+    let history: Vec<Sent> = []
+    let before: Option<u64> = .None
+    let delivered = 0u64
+    let polls = 0u64
+    for n in 0..600u64 {
+        for p in s.frame(key, 50 + dice.below(900)) {
+            if dice.below(100) >= 5 { flying.push((now + 10_000 + dice.below(4000), copy_of(p))) }
+            history.push(copy_of(p))
+        }
+        key = false
+        let end = now + 16_000
+        while now < end {
+            // The next event: an arrival, the receiver's own deadline, or the next frame.
+            let next = end
+            for (at, _) in flying { next = std.num.min(next, at) }
+            if r.deadline() is .Some(d) { next = std.num.min(next, d) }
+            now = std.num.max(now, next)
+            polls += 1
+            while flying.find_index({ x => x.0 <= now }) is .Some(i) {
+                let (_, p) = flying.swap_remove(i)?
+                give(mut r, now, p)
+            }
+            let feedback = r.poll(now)
+            assert if r.deadline() is .Some(d) { d > now } else { true }
+            if asks_keyframe(feedback) { key = true }
+            for lost in nacked(feedback) {
+                let i = history.find_index({ p => p.sequence == lost }) ?? continue
+                // The repair takes a round trip, and one in five is lost too.
+                if dice.below(5) != 0 { flying.push((now + 20_000, copy_of(history[i]))) }
+            }
+            while r.next_frame() is .Some(f) {
+                let number = number_of(f)
+                assert f.keyframe || before == .Some(number - 1)
+                assert if before is .Some(b) { number > b } else { true }
+                before = .Some(number)
+                delivered += 1
+            }
+        }
+        if history.len() > 2000 { history.drop_front(1000) }
+    }
+    assert delivered > 500
+    assert polls < 60_000
+    let b = r.reports(now)[0]
+    assert distance(s.sequence, (b.highest & 0xffff).to_u16()) < 100
+}
+
+priv fn copy_of(p: Sent) -> Sent { Sent { sequence: p.sequence, timestamp: p.timestamp, marker: p.marker, payload: p.payload.clone() } }
+
+test "report blocks follow RFC 3550 appendix A" {
+    let s = Reception.new(7, 90_000)
+    assert s.report(0) is .None
+    // Ten packets, of which the fourth and fifth are lost, across the wrap.
+    for i in 0..10u64 {
+        if i == 3 || i == 4 { continue }
+        assert s.add(i * 10_000, nth(65_533, i), (i * 900).to_u32()) == .Some(0x1_0000 + 65_533 + i)
+    }
+    s.sender_report(100_000, SenderInfo { ntp: 0x0102_0304_0506_0708, rtp: 0, packets: 0, octets: 0 })
+    let b = s.report(1_100_000) ?? fail Error.Malformed
+    assert b == ReportBlock {
+        ssrc: 7, fraction_lost: 51, lost: 2, highest: 0x1_0006, jitter: 0, last_sender_report: 0x0304_0506, delay: 0x1_0000
+    }
+    // Nothing new: no loss in this interval, but the total stays.
+    let c = s.report(1_200_000) ?? fail Error.Malformed
+    assert c.fraction_lost == 0 && c.lost == 2
+    // A packet that is 16 ms late adds a sixteenth of that: 1440 / 16 = 90.
+    let _ = s.add(116_000, nth(65_533, 10), 9000)
+    let d = s.report(1_300_000) ?? fail Error.Malformed
+    assert d.jitter == 90
+}
+
+test "arbitrary packets never trap the receiver" (seed: u64, mut t: std.Tape) {
+    let r = video_receiver()
+    let now = 0u64
+    let bounded = true
+    for _ in 0..t.pick(30) {
+        now += t.pick(300_000)
+        let bytes: Vec<u8> = []
+        let repair = t.bool()
+        let sequence = (65_530 + t.pick(20)) % 65_536
+        if t.pick(20) == 0 { sequence = t.pick(65_536) }
+        let h = Header.new(if repair { 97 } else { 96 }, sequence.to_u16(), t.pick(4).to_u32(), if repair { REPAIR } else { VIDEO })
+        h.marker = t.bool()
+        let payload = if t.bool() { packet("78000467 42c01f0003 68ce3c 000365aabb") } else { t.bytes(6) }
+        if repair && payload.len() > 1 {
+            payload[0] = 0xff
+            payload[1] = 0xfa + t.pick(6).to_u8()
+        }
+        write(mut bytes, h, ExtensionIds.none(), payload)
+        if (try parse(bytes, ExtensionIds.none())) is .Ok(p) { r.receive(now, bytes, p) }
+        for f in r.poll(now) { if written(f).len() > 1200 { bounded = false } }
+        if r.deadline() is .Some(d) { if d <= now { bounded = false } }
+        while r.next_frame() is .Some(f) { if f.data.is_empty() { bounded = false } }
+    }
+    assert bounded
+}

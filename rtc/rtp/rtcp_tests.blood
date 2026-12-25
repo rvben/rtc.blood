@@ -1,0 +1,169 @@
+namespace rtc.rtp
+
+priv fn written(p: Rtcp) -> Vec<u8> {
+    let out: Vec<u8> = []
+    write_rtcp(mut out, p)
+    out
+}
+
+priv fn feedback_of(base: u16, count: u16, reference: i64, move arrivals: Vec<Arrival>) -> TransportFeedback {
+    TransportFeedback { sender: 1, media: 2, base, count, reference, number: 5, arrivals }
+}
+
+/// One packet of each type, with the bytes that the RFCs prescribe. All bytes are worked out by hand.
+priv fn known() -> Vec<(Rtcp, str)> {
+    let block = ReportBlock { ssrc: 7, fraction_lost: 64, lost: -2, highest: 0x1_0002, jitter: 9, last_sender_report: 0xaabb_ccdd, delay: 0x1_0000 }
+    [
+        (.SenderReport { ssrc: 1, info: SenderInfo { ntp: 0x0102_0304_0506_0708, rtp: 3, packets: 4, octets: 5 }, reports: [block] },
+            "81c8000c 00000001 01020304 05060708 00000003 00000004 00000005 00000007 40fffffe 00010002 00000009 aabbccdd 00010000")
+        (.ReceiverReport { ssrc: 1, reports: [] }, "80c90001 00000001")
+        (.Names([Name { ssrc: 1, cname: "abc" }]), "81ca0003 00000001 01036162 63000000")
+        (.Bye([1, 2]), "82cb0002 00000001 00000002")
+        (.Nack { sender: 1, media: 2, lost: [10, 11, 26, 27] }, "81cd0004 00000001 00000002 000a8001 001b0000")
+        (.Nack { sender: 1, media: 2, lost: [0xffff, 0] }, "81cd0003 00000001 00000002 ffff0001")
+        (.PictureLoss { sender: 1, media: 2 }, "81ce0002 00000001 00000002")
+        (.IntraRequest { sender: 1, requests: [FullIntraRequest { ssrc: 2, number: 9 }] }, "84ce0004 00000001 00000000 00000002 09000000")
+        (.LimitRequest { sender: 1, limits: [RateLimit { ssrc: 2, bitrate: 500_000, overhead: 40 }] }, "83cd0004 00000001 00000000 00000002 0bd09028")
+        (.LimitNotice { sender: 1, limits: [] }, "84cd0002 00000001 00000000")
+        (.Estimate { sender: 1, bitrate: 1_000_000, streams: [2] }, "8fce0005 00000001 00000000 52454d42 010bd090 00000002")
+        (.Transport(feedback_of(1, 4, 1, [
+            Arrival { sequence: 1, time: 64_000 }, Arrival { sequence: 2, time: 65_000 }, Arrival { sequence: 4, time: 64_750 }
+        ])), "afcd0006 00000001 00000002 00010004 00000105 d4800004 ffff0002")
+    ]
+}
+
+test "each RTCP packet has the bytes of its format" {
+    let whole: Vec<u8> = []
+    let n = known().len()
+    for (p, hex) in known() {
+        assert written(p) == packet(hex)
+        assert parse_rtcp(packet(hex))? == [p.clone()]
+        whole.push_bytes(packet(hex))
+    }
+    assert parse_rtcp(whole)?.len() == n
+}
+
+test "skips RTCP it does not know and refuses RTCP that is cut off" {
+    // An application packet, a feedback format without a meaning, and REMB's type with another name.
+    assert parse_rtcp(packet("80cc0002 00000001 61626364"))?.is_empty()
+    assert parse_rtcp(packet("9ecd0002 00000001 00000002"))?.is_empty()
+    assert parse_rtcp(packet("8fce0003 00000001 00000000 41424344"))?.is_empty()
+    for (_, hex) in known() {
+        let p = packet(hex)
+        for len in 0..p.len() { assert (try parse_rtcp(p[0..len])) is .Err(_) }
+    }
+    assert (try parse_rtcp(packet("81c90001 00000001"))) is .Err(_)
+    assert (try parse_rtcp(packet("a0c90001 00000000"))) is .Err(_)
+    assert (try parse_rtcp(packet("40c90001 00000001"))) is .Err(_)
+}
+
+test "large bit rates are capped and never overflow" {
+    let p = parse_rtcp(packet("8fce0005 00000001 00000000 52454d42 01ffffff 00000002"))?
+    assert p == [.Estimate { sender: 1, bitrate: MAX_BITRATE, streams: [2] }]
+    let q = parse_rtcp(packet("83cd0004 00000001 00000000 00000002 ffffffff"))?
+    assert q == [.LimitRequest { sender: 1, limits: [RateLimit { ssrc: 2, bitrate: MAX_BITRATE, overhead: 511 }] }]
+}
+
+test "transport feedback reads every kind of chunk" {
+    // A run of 20 lost, a run of 2 small, one-bit symbols, then two-bit symbols.
+    let good = packet("8fcd0007 00000001 00000002 00000025 ffffff00 00142002 a000d000 01020304")
+    let read = parse_rtcp(good)?
+    assert read == [.Transport(TransportFeedback {
+        sender: 1, media: 2, base: 0, count: 37, reference: -1, number: 0
+        arrivals: [
+            Arrival { sequence: 20, time: -64_000 + 250 }, Arrival { sequence: 21, time: -64_000 + 750 }
+            Arrival { sequence: 22, time: -64_000 + 1500 }, Arrival { sequence: 36, time: -64_000 + 2500 }
+        ]
+    })]
+}
+
+test "a small message cannot claim many arrivals" {
+    // A run of 8191 arrived packets without the deltas, eight times.
+    assert (try parse_rtcp(packet("8fcd0007 00000001 00000002 0000ffff 00000000 3fff3fff 3fff3fff 3fff3fff"))) is .Err(_)
+}
+
+test "what the arrival log sends reads back with the same times" (seed: u64) {
+    let dice = std.rand.seeded(seed)
+    let log = ArrivalLog.new()
+    let now = 5_000_000u64
+    let truth: Vec<Arrival> = []
+    let heard: Vec<Arrival> = []
+    // Starts below the wrap.
+    let sequence = 65_300u16
+    for i in 0..3000u64 {
+        now += dice.below(1200)
+        if dice.below(300) == 0 { now += 9_000_000 }
+        sequence = nth(sequence, 1)
+        if dice.below(10) != 0 {
+            // Some packets are overtaken by a few others.
+            let late = if dice.below(20) == 0 { nth(sequence, 0x1_0000 - 3) } else { sequence }
+            if !truth.any({ a => a.sequence == late && now.to_i64() - a.time < 60_000_000 }) {
+                truth.push(Arrival { sequence: late, time: (now / 250 * 250).to_i64() })
+                log.add(now, late)
+            }
+        }
+        if i == 2999 { now += FEEDBACK_INTERVAL }
+        while log.poll(now, 1, 2) is .Some(f) {
+            let bytes = written(.Transport(f.clone()))
+            assert bytes.len() < 1100
+            assert parse_rtcp(bytes)? == [.Transport(f.clone())]
+            for a in f.arrivals { heard.push(a) }
+        }
+        assert if log.deadline() is .Some(d) { d > now } else { true }
+    }
+    truth.sort_by({ a, b => a.time.cmp(b.time).then(a.sequence.cmp(b.sequence)) })
+    heard.sort_by({ a, b => a.time.cmp(b.time).then(a.sequence.cmp(b.sequence)) })
+    assert heard == truth
+}
+
+test "packets from both sides of a long silence are due together" {
+    let log = ArrivalLog.new()
+    log.add(1_000_000, 1)
+    log.add(10_000_000, 2)
+    // The times are too far apart for one message. The second packet has waited long enough too.
+    let now = 10_000_000 + FEEDBACK_INTERVAL
+    let first = log.poll(now, 1, 2) ?? fail Error.Malformed
+    let second = log.poll(now, 1, 2) ?? fail Error.Malformed
+    assert first.arrivals == [Arrival { sequence: 1, time: 1_000_000 }]
+    assert second.arrivals == [Arrival { sequence: 2, time: 10_000_000 }]
+    assert log.poll(now, 1, 2) is .None
+}
+
+test "the reference time wraps after twelve days" {
+    // 2^24 times 64 ms, less one second, then two packets around the wrap.
+    let start = 0x100_0000u64 * 64_000 - 1000
+    let log = ArrivalLog.new()
+    log.add(start, 1)
+    log.add(start + 2000, 2)
+    let f = log.poll(start + FEEDBACK_INTERVAL, 1, 2) ?? fail Error.Malformed
+    let read = parse_rtcp(written(.Transport(f)))?
+    let times = if read[0] is .Transport(g) { g.arrivals[1].time - g.arrivals[0].time } else { 0 }
+    assert times == 2000
+}
+
+test "arbitrary RTCP bytes never trap, and what reads can be written" (seed: u64, mut t: std.Tape) {
+    let p: Vec<u8> = []
+    if t.bool() {
+        let all = known()
+        for _ in 0..1 + t.pick(3) { p.push_bytes(packet(all[t.pick(all.len())].1)) }
+    } else {
+        // A valid header in front of random contents, to get past the length check.
+        let body = t.bytes(120)
+        body.truncate(body.len() / 4 * 4)
+        p.push_byte(0x80 | t.pick(32).to_u8())
+        p.push_byte(200 + t.pick(8).to_u8())
+        p.push_u16_be((body.len() / 4).to_u16())
+        p.push_bytes(body)
+    }
+    damage(mut p, mut t, 5)
+    let same = true
+    if (try parse_rtcp(p)) is .Ok(all) {
+        for one in all {
+            let long = if one is .Names(names) { names.len() > 31 } else { false }
+            let again = try parse_rtcp(written(one))
+            let equal = if again is .Ok(list) { list.len() == 1 && list[0] == one } else { false }
+            if !long && !equal { same = false }
+        }
+    }
+    assert same
+}

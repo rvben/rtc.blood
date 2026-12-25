@@ -1,0 +1,472 @@
+/// Data channels: opening, sending, delivery and closing (RFC 8831, RFC 8832), with the stream reset of
+/// RFC 6525 that closes them.
+///
+/// A channel is a pair of streams with the same id. Closing resets the own stream, and the peer answers by
+/// resetting the other one. The id is free again after both.
+namespace rtc.sctp
+
+/// Stream ids go from 0 to 65534 (RFC 8831 section 6.2).
+const MAX_STREAMS: u16 = 65_535
+/// Streams in one reset request. More follow in the next one.
+priv const MAX_RESETS: u64 = 100
+
+@derive(Copy, Eq, Show)
+enum Phase {
+    /// No channel. The stream remembers the sequence numbers of stray data.
+    Idle
+    /// This side sent an OPEN that has no answer yet.
+    Opening
+    Open
+    Closing
+    /// Closed, but the peer cannot reset streams, so the id stays taken.
+    Spent
+}
+
+@derive(Copy, Eq, Show)
+enum Reset { None, Wanted, Requested, Done }
+
+struct Stream {
+    id: u16
+    phase: Phase
+    settings: Settings
+    /// The caller knows the channel and must hear that it closed.
+    announced: bool
+    /// The peer has shown that it knows the channel.
+    acked: bool
+    queue: std.VecDeque<Queued>
+    queued: u64
+    low: u64
+    /// When its turn was last.
+    served: u64
+    /// The next sequence number to send.
+    ssn: u16
+    /// The next sequence number to deliver, and complete messages beyond it.
+    expected: u16
+    waiting: Vec<Whole>
+    reset_out: Reset
+    /// The peer has reset its stream.
+    reset_in: bool
+}
+
+/// The own reset request that has no final answer.
+struct ResetRequest { number: u32, streams: Vec<u16>, value: Vec<u8> }
+
+/// A reset by the peer that waits for data sent before it.
+struct Deferred { tsn: u32, streams: Vec<u16> }
+
+@derive(Copy, Eq, Show)
+pub enum Refused {
+    /// The association is over or shutting down.
+    Ended
+    /// No such channel, or it is closing.
+    NotOpen
+    /// The id is in use or out of range, or all are in use.
+    NoStream
+    /// The message is larger than the peer accepts, or the label or protocol longer than 65535 bytes.
+    TooBig
+    /// `Config.send_buffer` is full. Wait for `Event.Low`.
+    Full
+}
+
+/// The index of a stream, or `.None`.
+fn Association.find_stream(a: Association, id: u16) -> Option<u64> {
+    let i = a.place(id)
+    if i < a.streams.len() && a.streams[i].id == id { .Some(i) } else { .None }
+}
+
+/// Where a stream is or belongs.
+priv fn Association.place(a: Association, id: u16) -> u64 {
+    let low = 0u64
+    let high = a.streams.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if a.streams[middle].id < id { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// The index of a stream, which becomes known if it was not.
+fn Association.stream_at(mut a: Association, id: u16) -> u64 {
+    let i = a.place(id)
+    if i < a.streams.len() && a.streams[i].id == id { return i }
+    let _ = try a.streams.insert(i, Stream {
+        id, phase: .Idle, settings: Settings {}, announced: false, acked: false
+        queue: std.VecDeque.new<Queued>(), queued: 0, low: 0, served: 0, ssn: 0, expected: 0, waiting: []
+        reset_out: .None, reset_in: false
+    })
+    i
+}
+
+/// Removes a stream with everything that waits on it, and reports the end of its channel.
+fn Association.forget(mut a: Association, id: u16) {
+    let i = a.find_stream(id) ?? return
+    a.drop_queue(i)
+    // The rest of a message that was given up with the association.
+    a.queued -= std.num.min(a.streams[i].queued, a.queued)
+    a.drop_waiting(i)
+    if a.streams[i].announced { a.events.push_back(.Closed { channel: id }) }
+    let _ = try a.streams.remove(i)
+}
+
+/// Drops the messages of a stream that have not started. One that has is still sent to its end, and
+/// what is left of it stays counted until then.
+priv fn Association.drop_queue(mut a: Association, i: u64) {
+    let bytes = 0u64
+    while a.streams[i].queue.pop_front() is .Some(m) {
+        if !m.dcep { bytes += m.bytes.len() }
+    }
+    a.queued -= std.num.min(bytes, a.queued)
+    a.streams[i].queued -= std.num.min(bytes, a.streams[i].queued)
+}
+
+priv fn Association.drop_waiting(mut a: Association, i: u64) {
+    let bytes = 0u64
+    for w in a.streams[i].waiting { bytes += w.bytes.len() }
+    let pieces = a.streams[i].waiting.len()
+    a.streams[i].waiting.clear()
+    a.release(bytes, pieces)
+}
+
+// Opening
+
+/// Opens a channel and returns its number. `send` can follow at once. The number is even for the
+/// DTLS client and odd for the server, so that both sides can open channels at the same time.
+pub fn Association.open(mut a: Association, now: u64, settings: Settings) -> u16 fails { Refused } {
+    a.check_open(settings)?
+    let id: u16 = if a.client { 0u16 } else { 1u16 }
+    while a.find_stream(id) is .Some(_) {
+        if id >= MAX_STREAMS - 2 { fail Refused.NoStream }
+        id += 2
+    }
+    if id >= a.streams_out { fail Refused.NoStream }
+    let i = a.stream_at(id)
+    a.streams[i].phase = .Opening
+    a.streams[i].announced = true
+    a.streams[i].settings = settings.clone()
+    a.enqueue_dcep(i, encode_open(settings))
+    a.burst = BURST
+    a.progress(now)
+    id
+}
+
+/// Opens a channel that both sides agreed on elsewhere. Both must call this with the same number and
+/// settings before the association connects: data for a channel that this side does not know closes it.
+pub fn Association.open_negotiated(mut a: Association, channel: u16, settings: Settings) fails { Refused } {
+    a.check_open(settings)?
+    if channel >= a.streams_out || a.find_stream(channel) is .Some(_) { fail Refused.NoStream }
+    let i = a.stream_at(channel)
+    a.streams[i].phase = .Open
+    a.streams[i].announced = true
+    a.streams[i].acked = true
+    a.streams[i].settings = settings.clone()
+    if a.is_up() { a.events.push_back(.Opened { channel }) }
+}
+
+priv fn Association.check_open(a: Association, s: Settings) fails { Refused } {
+    if a.ended || a.is_up() && a.state != .Established { fail Refused.Ended }
+    if s.label.len() > 65535 || s.protocol.len() > 65535 { fail Refused.TooBig }
+}
+
+priv fn Association.enqueue_dcep(mut a: Association, i: u64, bytes: Vec<u8>) {
+    a.streams[i].queue.push_back(Queued { ppid: PPID_DCEP, bytes: bytes.clone(), expires: .None, limit: .None, dcep: true })
+}
+
+/// The association came up: negotiated channels are usable, and ids that the peer does not allow are not.
+fn Association.announce_channels(mut a: Association) {
+    for id in a.streams.map({ s => s.id }) {
+        let i = a.find_stream(id) ?? continue
+        if id >= a.streams_out {
+            a.forget(id)
+        } else if a.streams[i].phase == .Open {
+            a.events.push_back(.Opened { channel: id })
+        }
+    }
+}
+
+// Sending
+
+/// Queues a message. Refuses it instead of cutting it short when it is too large.
+///
+/// Send large data as messages of at most 16 KiB and watch `buffered`: a message that has started
+/// blocks all channels until it is out. See `sender.blood` for the bound.
+pub fn Association.send(mut a: Association, now: u64, channel: u16, kind: Kind, data: [u8]) fails { Refused } {
+    if a.ended || a.state == .ShutdownPending || a.state == .ShutdownSent || a.state == .ShutdownReceived || a.state == .ShutdownAckSent { fail Refused.Ended }
+    let i = a.find_stream(channel) ?? fail Refused.NotOpen
+    if a.streams[i].phase != .Open && a.streams[i].phase != .Opening { fail Refused.NotOpen }
+    if a.config.peer_max_message != 0 && data.len() > a.config.peer_max_message { fail Refused.TooBig }
+    if a.queued > 0 && a.queued + data.len() > a.config.send_buffer { fail Refused.Full }
+    // SCTP has no empty messages: RFC 8831 section 6.6 sends one byte with an identifier that says so.
+    let ppid = match kind {
+        .Text => if data.is_empty() { PPID_TEXT_EMPTY } else { PPID_TEXT }
+        .Binary => if data.is_empty() { PPID_BINARY_EMPTY } else { PPID_BINARY }
+    }
+    let bytes: Vec<u8> = if data.is_empty() { [0u8] } else { data.to_vec() }
+    let expires: Option<u64> = match a.streams[i].settings.reliability { .Lifetime { ms } => .Some(now + ms.to_u64() * 1000), _ => .None }
+    let limit: Option<u32> = match a.streams[i].settings.reliability { .Retransmits { count } => .Some(count), _ => .None }
+    a.queued += bytes.len()
+    a.streams[i].queued += bytes.len()
+    a.streams[i].queue.push_back(Queued { ppid, bytes, expires, limit, dcep: false })
+    a.burst = BURST
+}
+
+/// The bytes that `send` took and that have not gone out for the first time. 0 for an unknown channel.
+pub fn Association.buffered(a: Association, channel: u16) -> u64 {
+    let i = a.find_stream(channel) ?? return 0
+    a.streams[i].queued
+}
+
+/// Sets when `Event.Low` comes: when `buffered` falls from above `bytes` to it or below. It is 0 at first.
+pub fn Association.set_low(mut a: Association, channel: u16, bytes: u64) {
+    let i = a.find_stream(channel) ?? return
+    a.streams[i].low = bytes
+}
+
+// Delivery
+
+/// Hands a complete message to its channel. `bytes` counts as held until the caller has the event.
+fn Association.deliver(mut a: Association, stream: u16, ppid: u32, move bytes: Vec<u8>) {
+    let i = a.stream_at(stream)
+    if a.streams[i].phase == .Closing && a.streams[i].reset_in && a.streams[i].reset_out != .Wanted {
+        // The peer sends again after its own reset, so it has seen both ends of the old channel close.
+        a.renew(i)
+    }
+    if ppid == PPID_DCEP {
+        a.release(bytes.len(), 1)
+        a.handle_dcep(i, bytes)
+        return
+    }
+    let phase = a.streams[i].phase
+    let kind: Option<Kind> = if ppid == PPID_TEXT || ppid == PPID_TEXT_EMPTY { .Some(.Text) } else if ppid == PPID_BINARY || ppid == PPID_BINARY_EMPTY { .Some(.Binary) } else { .None }
+    if phase == .Closing || phase == .Spent || phase == .Idle || kind is .None {
+        a.release(bytes.len(), 1)
+        // RFC 8831 section 6.6 and RFC 8832 section 6: data that belongs to no channel, or of an unknown kind.
+        if phase != .Closing && phase != .Spent { a.refuse(i) }
+        return
+    }
+    if phase == .Opening { a.confirm(i) }
+    a.streams[i].acked = true
+    let data = bytes.clone()
+    if ppid == PPID_TEXT_EMPTY || ppid == PPID_BINARY_EMPTY {
+        a.release(bytes.len(), 0)
+        data.clear()
+    }
+    a.events.push_back(.Message { channel: stream, kind: kind ?? Kind.Binary, data })
+}
+
+priv fn Association.confirm(mut a: Association, i: u64) {
+    a.streams[i].phase = .Open
+    a.streams[i].acked = true
+    a.events.push_back(.Opened { channel: a.streams[i].id })
+}
+
+priv fn Association.handle_dcep(mut a: Association, i: u64, bytes: [u8]) {
+    let id = a.streams[i].id
+    let phase = a.streams[i].phase
+    if bytes.len() == 1 && bytes[0] == ACK_MESSAGE {
+        if phase == .Opening { a.confirm(i) }
+        return
+    }
+    if phase == .Closing || phase == .Spent { return }
+    let settings = decode_open(bytes) ?? return a.refuse(i)
+    // The peer opens odd ids when this side is the DTLS client.
+    let theirs = (id % 2 == 1) == a.client
+    let open = 0u64
+    for s in a.streams { if s.announced { open += 1 } }
+    if phase != .Idle || !theirs || open >= a.config.max_channels || id >= a.streams_out { return a.refuse(i) }
+    a.streams[i].phase = .Open
+    a.streams[i].announced = true
+    a.streams[i].acked = true
+    a.streams[i].settings = settings.clone()
+    a.enqueue_dcep(i, [ACK_MESSAGE])
+    a.events.push_back(.Incoming { channel: id, settings })
+}
+
+// Closing (RFC 8831 section 6.7)
+
+/// Closes a channel after everything sent on it. `Event.Closed` follows when the peer has closed its side.
+/// Messages that still arrive are dropped.
+pub fn Association.close(mut a: Association, now: u64, channel: u16) {
+    let i = a.find_stream(channel) ?? return
+    if a.streams[i].phase != .Open && a.streams[i].phase != .Opening { return }
+    if !a.is_up() {
+        a.forget(channel)
+        return
+    }
+    a.streams[i].phase = .Closing
+    a.streams[i].reset_out = .Wanted
+    a.burst = BURST
+    a.progress(now)
+}
+
+/// Closes a stream because of what the peer did.
+priv fn Association.refuse(mut a: Association, i: u64) {
+    a.streams[i].phase = .Closing
+    a.streams[i].reset_out = .Wanted
+    a.drop_queue(i)
+}
+
+/// Ends the old channel of a stream that the peer already uses for a new one.
+priv fn Association.renew(mut a: Association, i: u64) {
+    if a.streams[i].announced { a.events.push_back(.Closed { channel: a.streams[i].id }) }
+    a.drop_queue(i)
+    a.streams[i].phase = .Idle
+    a.streams[i].settings = Settings {}
+    a.streams[i].announced = false
+    a.streams[i].acked = false
+    a.streams[i].low = 0
+    a.streams[i].ssn = 0
+    a.streams[i].reset_out = .None
+    a.streams[i].reset_in = false
+}
+
+/// Requests a reset of the streams whose last message has its TSN. One request is on the way at a time.
+fn Association.start_reset(mut a: Association, now: u64) {
+    if !a.request.is_empty() { return }
+    let ready: Vec<u16> = []
+    for s in a.streams {
+        if s.reset_out == .Wanted && s.queue.is_empty() && !a.unfinished(s.id) && ready.len() < MAX_RESETS { ready.push(s.id) }
+    }
+    if ready.is_empty() { return }
+    if !a.peer_reset {
+        for id in ready { a.spend(id) }
+        return
+    }
+    for id in ready {
+        let i = a.find_stream(id) ?? continue
+        a.streams[i].reset_out = .Requested
+    }
+    let value = encode_outgoing_reset(a.my_request, plus(a.peer_request, 0xffff_ffff), plus(a.next_tsn, 0xffff_ffff), ready)
+    a.push_control(RE_CONFIG, 0, value)
+    a.request.push(ResetRequest { number: a.my_request, streams: ready, value })
+    a.my_request = plus(a.my_request, 1)
+    a.reset_wait = a.rto
+    a.reset_quiet = false
+    a.reset_timer = .Some(now + a.reset_wait)
+}
+
+/// The id of a channel that cannot be reset stays taken.
+priv fn Association.spend(mut a: Association, id: u16) {
+    let i = a.find_stream(id) ?? return
+    if a.streams[i].announced { a.events.push_back(.Closed { channel: id }) }
+    a.streams[i].announced = false
+    a.streams[i].phase = .Spent
+    a.streams[i].reset_out = .None
+}
+
+fn Association.handle_reset_timeout(mut a: Association, now: u64) {
+    a.reset_timer = .None
+    if a.request.is_empty() || a.ended { return }
+    if !a.reset_quiet { if !a.count_error() { return } }
+    a.reset_quiet = false
+    a.push_control(RE_CONFIG, 0, a.request[0].value.clone())
+    a.reset_wait = std.num.min(a.reset_wait * 2, a.config.max_rto)
+    a.reset_timer = .Some(now + a.reset_wait)
+}
+
+fn Association.handle_reconfig(mut a: Association, now: u64, value: [u8]) {
+    let found = decode_reconfig(value) ?? return
+    for r in found {
+        match r {
+            .Outgoing { request, response: _, tsn, streams } => a.handle_reset(request, tsn, streams)
+            .Other { request } => a.handle_unsupported(request)
+            .Response { request, result } => a.handle_reset_answer(now, request, result)
+        }
+    }
+}
+
+priv fn Association.answer_reset(mut a: Association, request: u32, result: u32) {
+    a.push_control(RE_CONFIG, 0, encode_reset_response(request, result))
+}
+
+/// Answers a request that is not the next one. Returns whether it was.
+priv fn Association.is_next_request(mut a: Association, request: u32) -> bool {
+    if request == a.peer_request { return true }
+    // A repeated request gets the answer that was lost.
+    let repeated = plus(request, 1) == a.peer_request && a.peer_result != RESET_NOTHING
+    a.answer_reset(request, if repeated { a.peer_result } else { RESET_BAD_NUMBER })
+    false
+}
+
+priv fn Association.handle_unsupported(mut a: Association, request: u32) {
+    if !a.is_next_request(request) { return }
+    if !a.deferred.is_empty() { return a.answer_reset(request, RESET_BUSY) }
+    a.peer_request = plus(a.peer_request, 1)
+    a.peer_result = RESET_DENIED
+    a.answer_reset(request, RESET_DENIED)
+}
+
+/// RFC 6525 section 5.2.2. The peer resets its streams once everything before `tsn` is here.
+priv fn Association.handle_reset(mut a: Association, request: u32, tsn: u32, streams: Vec<u16>) {
+    if !a.is_next_request(request) { return }
+    if is_after(tsn, a.cum) {
+        if a.deferred.is_empty() { a.deferred.push(Deferred { tsn, streams: streams.clone() }) }
+        a.answer_reset(request, RESET_IN_PROGRESS)
+        return
+    }
+    a.deferred.clear()
+    a.perform_reset(streams)
+}
+
+/// Performs a reset that waited, now that more data is here. The answer goes out without being asked again.
+fn Association.finish_deferred(mut a: Association, _now: u64) {
+    if a.deferred.is_empty() { return }
+    if is_after(a.deferred[0].tsn, a.cum) { return }
+    let streams = a.deferred[0].streams.clone()
+    a.deferred.clear()
+    a.perform_reset(streams)
+}
+
+priv fn Association.perform_reset(mut a: Association, streams: Vec<u16>) {
+    let request = a.peer_request
+    a.peer_request = plus(request, 1)
+    a.peer_result = RESET_DONE
+    a.answer_reset(request, RESET_DONE)
+    let all = if streams.is_empty() { a.streams.map({ s => s.id }) } else { streams.clone() }
+    for id in all {
+        let i = a.find_stream(id) ?? continue
+        a.streams[i].expected = 0
+        a.drop_waiting(i)
+        match a.streams[i].phase {
+            .Opening | .Open => {
+                a.streams[i].phase = .Closing
+                a.streams[i].reset_out = .Wanted
+                a.streams[i].reset_in = true
+                a.drop_queue(i)
+            }
+            .Closing => {
+                a.streams[i].reset_in = true
+                if a.streams[i].reset_out == .Done { a.forget(id) }
+            }
+            .Idle => a.forget(id)
+            .Spent => {}
+        }
+    }
+}
+
+priv fn Association.handle_reset_answer(mut a: Association, now: u64, request: u32, result: u32) {
+    if a.request.is_empty() || a.request[0].number != request { return }
+    a.errors = 0
+    if result == RESET_IN_PROGRESS || result == RESET_BUSY {
+        // Section 5.2.7: ask again later. The wait is not the peer's fault.
+        a.reset_quiet = true
+        a.reset_wait = a.rto
+        a.reset_timer = .Some(now + a.reset_wait)
+        return
+    }
+    let done = result == RESET_DONE || result == RESET_NOTHING
+    let streams = a.request[0].streams.clone()
+    a.request.clear()
+    a.reset_timer = .None
+    for id in streams {
+        let i = a.find_stream(id) ?? continue
+        if a.streams[i].reset_out != .Requested { continue }
+        if !done {
+            a.spend(id)
+        } else if a.streams[i].reset_in {
+            a.forget(id)
+        } else {
+            a.streams[i].reset_out = .Done
+            a.streams[i].ssn = 0
+        }
+    }
+}

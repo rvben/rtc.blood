@@ -1,0 +1,550 @@
+/// The sending half of the data transfer: the choice of the next message, fragmentation, congestion
+/// control and retransmission (RFC 9260 sections 6 and 7) and partial reliability (RFC 3758, RFC 7496).
+///
+/// Bound on waiting. The fragments of one message must have consecutive TSNs, so a message that has
+/// started goes out completely before any other. Between messages the highest priority goes first, and
+/// channels of equal priority take turns. An urgent message therefore waits for the rest of at most one
+/// message of another channel, plus the congestion window. A file transfer that sends messages
+/// of 16 KiB (what RFC 8831 section 6.6 recommends) on a channel of lower priority delays a key press by
+/// at most 14 packets of its own, however much of the file is queued. Priority is strict: a channel
+/// that always has something to send starves those below it, so give bulk data the lowest one.
+namespace rtc.sctp
+
+@derive(Copy, Eq, Show)
+enum Delivery { Flying, Acked, Lost, Abandoned }
+
+/// A DATA chunk with a TSN. Its TSN is `acked` + 1 + its index in `sent`.
+struct Outgoing {
+    data: Data
+    flags: u8
+    bytes: Vec<u8>
+    /// Fragments of one message share this number.
+    message: u64
+    state: Delivery
+    sends: u32
+    misses: u32
+    /// Fast retransmission happens once per chunk (section 7.2.4).
+    hurried: bool
+    expires: Option<u64>
+    limit: Option<u32>
+}
+
+/// A message that waits.
+struct Queued {
+    ppid: u32
+    bytes: Vec<u8>
+    expires: Option<u64>
+    limit: Option<u32>
+    /// A message of the establishment protocol. It is ordered, reliable and invisible to the caller.
+    dcep: bool
+}
+
+/// The message that is being cut into chunks.
+struct Current { message: Queued, stream: u16, at: u64, ssn: u16, unordered: bool, id: u64 }
+
+/// The chunk that measures the round trip.
+@derive(Copy)
+struct Timing { tsn: u32, at: u64 }
+
+/// More chunks than this are never on the way, so that a distance fits the 16 bits of a gap block.
+priv const MAX_SENT: u64 = 16_384
+/// A message is not cut so short only to fill a packet.
+priv const MIN_PIECE: u64 = 256
+
+/// The next packet to send, to be passed to DTLS as one record. Call until `.None`.
+pub fn Association.poll_transmit(mut a: Association, now: u64) -> Option<Vec<u8>> {
+    if a.out.pop_front() is .Some(p) { return .Some(p) }
+    if !a.is_up() { return .None }
+    let p = start(a.config.port, a.config.port, a.peer_tag)
+    let kept: Vec<Control> = []
+    for c in a.control {
+        let fits = p.len() + 4 + padded(c.value.len()) <= a.config.mtu
+        if fits && kept.is_empty() {
+            put_chunk(mut p, c.kind, c.flags, c.value)
+        } else if p.len() > HEADER || !kept.is_empty() {
+            kept.push(Control { kind: c.kind, flags: c.flags, value: c.value.clone() })
+        }
+    }
+    a.control = kept
+    if a.advance == a.acked { a.forward_now = false }
+    if a.forward_now {
+        let forward = a.build_forward()
+        if p.len() + 4 + forward.len() <= a.config.mtu {
+            put_chunk(mut p, FORWARD_TSN, 0, forward)
+            a.forward_now = false
+            a.forward_at = now
+        }
+    }
+    let ack: Vec<u8> = []
+    if a.ack_now || a.ack_due is .Some(_) { put_chunk(mut ack, SACK, 0, a.build_sack()) }
+    let room = a.config.mtu - p.len()
+    let body: Vec<u8> = []
+    a.add_lost(now, mut body, room)
+    let reserved = body.len() + ack.len()
+    if a.burst > 0 && reserved < room {
+        let before = body.len()
+        a.add_new(now, mut body, room - ack.len())
+        if body.len() > before { a.burst -= 1 }
+    }
+    // Section 6.2: an acknowledgement travels with data when it can.
+    let fits = !ack.is_empty() && ack.len() + body.len() <= room
+    if fits && (a.ack_now || !body.is_empty()) {
+        p.push_bytes(ack)
+        a.acknowledged()
+    }
+    p.push_bytes(body)
+    if p.len() == HEADER { return .None }
+    seal(mut p)
+    .Some(p)
+}
+
+priv fn Association.starts_timer(mut a: Association, now: u64) {
+    if a.retransmit is .None { a.retransmit = .Some(now + a.rto) }
+}
+
+/// Adds chunks to send again, oldest first.
+priv fn Association.add_lost(mut a: Association, now: u64, mut body: Vec<u8>, room: u64) {
+    if a.lost == 0 || a.flight >= a.cwnd && a.flight > 0 && !a.rescue { return }
+    let i = 0u64
+    while i < a.sent.len() && a.lost > 0 {
+        if a.sent[i].state == .Lost {
+            if a.peer_forward && is_due(a.sent[i].expires, now) {
+                a.abandon(a.sent[i].message)
+                a.update_forward(now)
+                continue
+            }
+            let len = a.sent[i].bytes.len()
+            if body.len() + DATA_HEADER + padded(len) > room { break }
+            if !a.rescue && a.flight >= a.cwnd && a.flight > 0 { break }
+            // Recovery waits for the answer, so the peer should not delay it (section 3.3.1).
+            put_data(mut body, a.sent[i].flags | IMMEDIATE, a.sent[i].data, a.sent[i].bytes)
+            a.sent[i].state = .Flying
+            a.sent[i].sends += 1
+            a.sent[i].misses = 0
+            a.lost -= 1
+            a.flight += len
+            a.last_send = now
+            if i == 0 { a.retransmit = .Some(now + a.rto) } else { a.starts_timer(now) }
+        }
+        i += 1
+    }
+    if !body.is_empty() { a.rescue = false }
+}
+
+/// Adds chunks with new data.
+priv fn Association.add_new(mut a: Association, now: u64, mut body: Vec<u8>, room: u64) {
+    a.add_pieces(now, mut body, room)
+    // A message that found no room has not started, so a more urgent one may still pass it and its
+    // lifetime may still end without a TSN.
+    if !a.current.is_empty() && a.current[0].at == 0 { a.unload() }
+}
+
+priv fn Association.add_pieces(mut a: Association, now: u64, mut body: Vec<u8>, room: u64) {
+    if a.state == .ShutdownSent || a.state == .ShutdownAckSent { return }
+    while a.lost == 0 && a.sent.len() < MAX_SENT {
+        if a.current.is_empty() {
+            if !a.load(now) { return }
+        }
+        if a.peer_forward && is_due(a.current[0].message.expires, now) {
+            a.abandon(a.current[0].id)
+            a.update_forward(now)
+            continue
+        }
+        let stream = a.current[0].stream
+        let at = a.current[0].at
+        let left = a.current[0].message.bytes.len() - at
+        if body.len() + DATA_HEADER + padded(std.num.min(left, MIN_PIECE)) > room { return }
+        let take = std.num.min(left, (room - body.len() - DATA_HEADER) / 4 * 4)
+        if a.flight == 0 { a.rest_window(now) }
+        if a.flight >= a.cwnd { return }
+        let limit = std.num.min(a.peer_window, a.config.send_window)
+        let window = if limit > a.flight { limit - a.flight } else { 0u64 }
+        if take > window {
+            if a.flight > 0 { return }
+            if window > 0 {
+                take = window
+            } else if a.probe_now {
+                // Section 6.1 rule A: one chunk may test a window that is closed.
+                a.probe_now = false
+            } else {
+                if a.probe is .None { a.probe = .Some(now + a.rto) }
+                return
+            }
+        }
+        if at == 0 {
+            a.turn += 1
+            if a.find_stream(stream) is .Some(i) { a.streams[i].served = a.turn }
+        }
+        let c = a.current[0].id
+        let last = at + take == a.current[0].message.bytes.len()
+        let flags = (if at == 0 { FIRST } else { 0u8 }) | (if last { LAST } else { 0u8 }) | (if a.current[0].unordered { UNORDERED } else { 0u8 })
+        let data = Data { tsn: a.next_tsn, stream, ssn: a.current[0].ssn, ppid: a.current[0].message.ppid }
+        let bytes = a.current[0].message.bytes[at..at + take].to_vec()
+        let expires = a.current[0].message.expires
+        let count = a.current[0].message.limit
+        let dcep = a.current[0].message.dcep
+        if last { a.current.clear() } else { a.current[0].at = at + take }
+        if !dcep { a.unqueue(stream, take) }
+        // The peer need not wait for more data before it answers when nothing follows (section 3.3.1).
+        let idle = last && !a.has_queue()
+        put_data(mut body, if idle { flags | IMMEDIATE } else { flags }, data, bytes)
+        if a.timing is .None { a.timing = .Some(Timing { tsn: a.next_tsn, at: now }) }
+        a.sent.push(Outgoing { data, flags, bytes, message: c, state: .Flying, sends: 1, misses: 0, hurried: false, expires, limit: count })
+        a.next_tsn = plus(a.next_tsn, 1)
+        a.flight += take
+        a.last_send = now
+        a.starts_timer(now)
+    }
+}
+
+/// Section 7.2.1: the window shrinks by half for each timeout that passed without sending.
+priv fn Association.rest_window(mut a: Association, now: u64) {
+    let floor = 4 * (a.config.mtu - HEADER)
+    while a.cwnd > floor && now > a.last_send && now - a.last_send > a.rto {
+        a.ssthresh = std.num.max(a.ssthresh, a.cwnd)
+        a.cwnd = std.num.max(a.cwnd / 2, floor)
+        a.last_send += a.rto
+    }
+}
+
+fn Association.has_queue(a: Association) -> bool {
+    a.streams.find_index({ s => !s.queue.is_empty() }) is .Some(_)
+}
+
+/// Makes the next message the current one. Returns false when none waits.
+priv fn Association.load(mut a: Association, now: u64) -> bool {
+    while true {
+        let best: Option<u64> = .None
+        for i in 0..a.streams.len() {
+            if a.streams[i].queue.is_empty() || a.streams[i].reset_out == .Requested { continue }
+            if best is .Some(b) {
+                let better = a.streams[i].settings.priority > a.streams[b].settings.priority
+                let turn = a.streams[i].settings.priority == a.streams[b].settings.priority && a.streams[i].served < a.streams[b].served
+                if !better && !turn { continue }
+            }
+            best = .Some(i)
+        }
+        let i = best ?? return false
+        let m = a.streams[i].queue.pop_front() ?? return false
+        if is_due(m.expires, now) {
+            // It has no TSN yet, so the peer need not hear of it.
+            a.unqueue(a.streams[i].id, m.bytes.len())
+            continue
+        }
+        // RFC 8832 section 6: ordered until the peer has shown that it knows the channel.
+        let unordered = !m.dcep && !a.streams[i].settings.ordered && a.streams[i].acked
+        let ssn = a.streams[i].ssn
+        if !unordered { a.streams[i].ssn = plus16(ssn, 1) }
+        a.message_id += 1
+        a.current.push(Current { message: m, stream: a.streams[i].id, at: 0, ssn: if unordered { 0u16 } else { ssn }, unordered, id: a.message_id })
+        return true
+    }
+    false
+}
+
+/// Puts a message that has not started back at the head of its queue.
+priv fn Association.unload(mut a: Association) {
+    let c = a.current.pop() ?? return
+    let i = a.find_stream(c.stream) ?? return
+    if !c.unordered { a.streams[i].ssn = c.ssn }
+    a.streams[i].queue.push_front(c.message)
+}
+
+/// Counts `n` bytes of the channel as no longer waiting.
+priv fn Association.unqueue(mut a: Association, stream: u16, n: u64) {
+    a.queued -= std.num.min(n, a.queued)
+    let i = a.find_stream(stream) ?? return
+    let before = a.streams[i].queued
+    a.streams[i].queued = before - std.num.min(n, before)
+    if before > a.streams[i].low && a.streams[i].queued <= a.streams[i].low && a.streams[i].phase != .Closing {
+        a.events.push_back(.Low { channel: stream })
+    }
+}
+
+/// The user data of an unfinished current message on this stream.
+fn Association.unfinished(a: Association, stream: u16) -> bool {
+    !a.current.is_empty() && a.current[0].stream == stream
+}
+
+// Acknowledgements (section 6.2.1)
+
+/// Removes the chunks up to `tsn` from `sent`. Returns the bytes that this acknowledged first, or
+/// `.None` when `tsn` was never sent.
+priv fn Association.pass(mut a: Association, tsn: u32) -> Option<u64> {
+    let n = ahead(a.acked, tsn).to_u64()
+    if n > a.sent.len() { return .None }
+    let fresh = 0u64
+    for i in 0..n {
+        let len = a.sent[i].bytes.len()
+        if a.sent[i].state == .Flying {
+            a.flight -= len
+            fresh += len
+        } else if a.sent[i].state == .Lost {
+            a.lost -= 1
+            fresh += len
+        }
+    }
+    a.sent.drop_front(n)
+    a.acked = tsn
+    if is_after(a.acked, a.advance) { a.advance = a.acked }
+    .Some(fresh)
+}
+
+/// The cumulative acknowledgement of a SHUTDOWN chunk.
+fn Association.handle_ack_point(mut a: Association, now: u64, tsn: u32) {
+    if is_after(a.acked, tsn) || tsn == a.acked { return }
+    a.sample(now, tsn, [])
+    if a.pass(tsn) is .None {
+        a.fail_with(.Violation, CAUSE_PROTOCOL)
+        return
+    }
+    a.errors = 0
+    a.calm()
+    a.rearm(now, true)
+}
+
+fn Association.handle_sack(mut a: Association, now: u64, s: Sack) {
+    if is_after(a.acked, s.tsn) { return }
+    let full = a.flight >= a.cwnd
+    let recovering = a.recovery is .Some(_)
+    let moved = s.tsn != a.acked
+    a.sample(now, s.tsn, s.gaps)
+    let passed = a.pass(s.tsn)
+    if passed is .None {
+        a.fail_with(.Violation, CAUSE_PROTOCOL)
+        return
+    }
+    let fresh = passed ?? 0
+    // Gap blocks that are out of order or beyond what was sent mean nothing. Neither does one that
+    // touches the cumulative TSN, which would leave a chunk that is neither on the way nor passed.
+    let gaps: Vec<Gap> = []
+    let end = 1u64
+    for g in s.gaps {
+        if g.from.to_u64() <= end || g.to < g.from || g.to.to_u64() > a.sent.len() { break }
+        end = g.to.to_u64()
+        gaps.push(g)
+    }
+    // The number of chunks from the start up to the last one that this acknowledged for the first time.
+    let newest = 0u64
+    let g = 0u64
+    for i in 0..a.sent.len() {
+        while g < gaps.len() && gaps[g].to.to_u64() < i + 1 { g += 1 }
+        let received = g < gaps.len() && gaps[g].from.to_u64() <= i + 1
+        let len = a.sent[i].bytes.len()
+        let state = a.sent[i].state
+        if received && (state == .Flying || state == .Lost) {
+            if state == .Flying { a.flight -= len } else { a.lost -= 1 }
+            a.sent[i].state = .Acked
+            fresh += len
+            newest = i + 1
+        } else if !received && state == .Acked {
+            // The peer dropped it after all, which it may.
+            a.sent[i].state = .Flying
+            a.flight += len
+        }
+    }
+    a.peer_window = s.window.to_u64()
+    if fresh > 0 || moved || s.window == 0 { a.errors = 0 }
+    if s.window > 0 {
+        a.probe = .None
+        a.probe_now = false
+    }
+    // Section 7.2.4: a chunk is missing when a later one arrived. In Fast Recovery any gap counts.
+    let missing = if recovering && moved && !gaps.is_empty() { end } else { newest }
+    let hurt = false
+    for i in 0..missing {
+        if a.sent[i].state == .Flying {
+            a.sent[i].misses += 1
+            if a.sent[i].misses >= 3 && !a.sent[i].hurried {
+                a.sent[i].hurried = true
+                hurt = true
+                a.lose(i, now)
+            }
+        }
+    }
+    if a.recovery is .Some(exit) { if !is_after(exit, a.acked) { a.recovery = .None } }
+    if moved && !recovering { a.grow(fresh, full) }
+    if a.sent.is_empty() { a.partial = 0 }
+    if hurt {
+        if a.recovery is .None {
+            a.ssthresh = std.num.max(a.cwnd / 2, 4 * (a.config.mtu - HEADER))
+            a.cwnd = a.ssthresh
+            a.partial = 0
+            a.recovery = .Some(plus(a.next_tsn, 0xffff_ffff))
+        }
+        a.rescue = true
+    }
+    if moved { a.calm() }
+    a.rearm(now, moved)
+    a.update_forward(now)
+}
+
+/// Restarts or stops T3 after an acknowledgement (section 6.3.2).
+priv fn Association.rearm(mut a: Association, now: u64, moved: bool) {
+    if a.flight == 0 && a.lost == 0 {
+        a.retransmit = .None
+        a.rescue = false
+    } else if moved || a.retransmit is .None {
+        a.retransmit = .Some(now + a.rto)
+    }
+}
+
+/// Section 7.2.1 and 7.2.2.
+priv fn Association.grow(mut a: Association, fresh: u64, full: bool) {
+    let piece = a.config.mtu - HEADER
+    if a.cwnd <= a.ssthresh {
+        if full { a.cwnd += std.num.min(fresh, piece) }
+        return
+    }
+    a.partial += fresh
+    if a.partial >= a.cwnd {
+        if full {
+            a.partial -= a.cwnd
+            a.cwnd += piece
+        } else {
+            a.partial = a.cwnd
+        }
+    }
+}
+
+/// Stops the measurement if this chunk was the one: an answer could be to either copy (section 6.3.1 rule C5).
+priv fn Association.untime(mut a: Association, tsn: u32) {
+    if a.timing is .Some(t) { if t.tsn == tsn { a.timing = .None } }
+}
+
+/// Marks a flying chunk for retransmission, or gives up on its message.
+priv fn Association.lose(mut a: Association, i: u64, now: u64) {
+    a.sent[i].state = .Lost
+    a.untime(a.sent[i].data.tsn)
+    a.flight -= a.sent[i].bytes.len()
+    a.lost += 1
+    let spent = match a.sent[i].limit { .Some(n) => a.sent[i].sends > n, .None => false }
+    if a.peer_forward && (spent || is_due(a.sent[i].expires, now)) { a.abandon(a.sent[i].message) }
+}
+
+// Partial reliability (RFC 3758 section 3.5)
+
+/// Gives up on a message: on every fragment that has a TSN and on the rest that has none.
+priv fn Association.abandon(mut a: Association, message: u64) {
+    for i in 0..a.sent.len() {
+        if a.sent[i].message != message || a.sent[i].state == .Abandoned { continue }
+        if a.sent[i].state == .Flying { a.flight -= a.sent[i].bytes.len() }
+        if a.sent[i].state == .Lost { a.lost -= 1 }
+        a.sent[i].state = .Abandoned
+        a.untime(a.sent[i].data.tsn)
+        a.sent[i].bytes.clear()
+    }
+    if a.current.is_empty() || a.current[0].id != message { return }
+    // The peer may already have acknowledged every fragment it got. A TSN without a chunk gives the
+    // FORWARD TSN something to pass, which tells the peer to drop them.
+    let c = Data { tsn: a.next_tsn, stream: a.current[0].stream, ssn: a.current[0].ssn, ppid: a.current[0].message.ppid }
+    let flags = if a.current[0].unordered { UNORDERED } else { 0u8 }
+    let left = a.current[0].message.bytes.len() - a.current[0].at
+    a.current.clear()
+    a.sent.push(Outgoing { data: c, flags, bytes: [], message, state: .Abandoned, sends: 1, misses: 0, hurried: false, expires: .None, limit: .None })
+    a.next_tsn = plus(a.next_tsn, 1)
+    a.unqueue(c.stream, left)
+}
+
+/// Moves the Advanced.Peer.Ack.Point over messages that were given up, and has the peer told.
+priv fn Association.update_forward(mut a: Association, now: u64) {
+    let n = 0u64
+    let last = 0u64
+    while n < a.sent.len() && (a.sent[n].state == .Abandoned || a.sent[n].state == .Acked) {
+        n += 1
+        if a.sent[n - 1].state == .Abandoned { last = n }
+    }
+    if last == 0 { return }
+    let point = plus(a.acked, last.to_u32())
+    // Every acknowledgement short of the point asks for another one, but once per round trip is enough.
+    if point != a.advance || now >= a.forward_at + (a.srtt ?? a.rto) { a.forward_now = true }
+    a.advance = point
+    a.starts_timer(now)
+}
+
+/// FORWARD TSN up to the point, or as far as its list of streams fits a packet.
+priv fn Association.build_forward(mut a: Association) -> Vec<u8> {
+    let most = (a.config.mtu - HEADER - 8) / 4
+    let out = Forward { tsn: a.acked, skipped: [] }
+    for i in 0..ahead(a.acked, a.advance).to_u64() {
+        if a.sent[i].state == .Abandoned && a.sent[i].flags & UNORDERED == 0 {
+            let d = a.sent[i].data
+            if out.skipped.find_index({ s => s.stream == d.stream }) is .Some(at) {
+                out.skipped[at].ssn = d.ssn
+            } else {
+                if out.skipped.len() == most { break }
+                out.skipped.push(Skipped { stream: d.stream, ssn: d.ssn })
+            }
+        }
+        out.tsn = a.sent[i].data.tsn
+    }
+    a.advance = out.tsn
+    encode_forward(out)
+}
+
+// Timers
+
+/// Takes the round trip from a new acknowledgement of the timed chunk.
+priv fn Association.sample(mut a: Association, now: u64, tsn: u32, gaps: Vec<Gap>) {
+    let t = a.timing ?? return
+    let far = ahead(tsn, t.tsn)
+    let covered = !is_after(t.tsn, tsn) || gaps.find_index({ g => g.from <= far && far <= g.to }) is .Some(_)
+    if !covered { return }
+    a.timing = .None
+    if now >= t.at { a.measure(now - t.at) }
+}
+
+/// Section 6.3.1.
+fn Association.measure(mut a: Association, sample: u64) {
+    let r = std.num.min(sample, HOUR)
+    if a.srtt is .Some(s) {
+        let error = if s > r { s - r } else { r - s }
+        a.rttvar = (3 * a.rttvar + error) / 4
+        a.srtt = .Some((7 * s + r) / 8)
+    } else {
+        a.rttvar = r / 2
+        a.srtt = .Some(r)
+    }
+    a.rto = a.measured_rto() ?? a.rto
+}
+
+/// The timeout that the measurements give, without the doubling of timeouts that passed.
+priv fn Association.measured_rto(a: Association) -> Option<u64> {
+    let smooth = a.srtt ?? return .None
+    .Some(std.num.clamp(smooth + std.num.max(4 * a.rttvar, 1000), a.config.min_rto, a.config.max_rto))
+}
+
+/// Limits the doubling once the peer acknowledged more. On a path that loses many packets a new
+/// measurement can take long to come, and the next loss would cost a minute. Four times the measured
+/// timeout remains, so that a round trip that became that much longer can still be measured.
+priv fn Association.calm(mut a: Association) {
+    if a.measured_rto() is .Some(t) { a.rto = std.num.min(a.rto, std.num.min(4 * t, a.config.max_rto)) }
+}
+
+/// Counts a timeout. Returns false when that ended the association (section 8.1).
+fn Association.count_error(mut a: Association) -> bool {
+    a.errors += 1
+    if a.errors <= MAX_ERRORS { return true }
+    a.fail_with(.TimedOut, CAUSE_USER)
+    false
+}
+
+/// T3 expired (section 6.3.3): everything on the way counts as lost.
+fn Association.handle_retransmit_timeout(mut a: Association, now: u64) {
+    a.retransmit = .None
+    if !a.count_error() { return }
+    a.rto = std.num.min(a.rto * 2, a.config.max_rto)
+    if a.flight > 0 {
+        let piece = a.config.mtu - HEADER
+        a.ssthresh = std.num.max(a.cwnd / 2, 4 * piece)
+        a.cwnd = piece
+        a.partial = 0
+        a.recovery = .None
+        for i in 0..a.sent.len() {
+            if a.sent[i].state == .Flying { a.lose(i, now) }
+        }
+    }
+    a.forward_at = 0
+    a.update_forward(now)
+    if a.lost > 0 { a.starts_timer(now) }
+}

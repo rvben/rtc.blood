@@ -1,0 +1,224 @@
+/// RTP packets (RFC 3550 section 5) with the header extensions that we use (RFC 8285).
+namespace rtc.rtp
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The bytes do not follow the format.
+    Malformed
+}
+
+/// The numbers that the session description gives to the header extensions, from 1 to 255.
+@derive(Copy, Eq, Show)
+pub struct ExtensionIds {
+    /// The media stream identification (RFC 8843 section 15).
+    pub mid: Option<u8>
+    /// The sequence number shared by all streams of the transport, for bandwidth estimation.
+    pub transport_sequence: Option<u8>
+    pub playout_delay: Option<u8>
+    pub abs_send_time: Option<u8>
+}
+
+pub fn ExtensionIds.none() -> ExtensionIds {
+    ExtensionIds { mid: .None, transport_sequence: .None, playout_delay: .None, abs_send_time: .None }
+}
+
+/// The least and the most delay that a sender wants between capture and display, in steps of 10 ms
+/// of at most 12 bits.
+@derive(Copy, Eq, Show)
+pub struct PlayoutDelay { pub min: u16, pub max: u16 }
+
+/// Asks the receiver to show every frame as soon as it can.
+pub const NO_DELAY: PlayoutDelay = PlayoutDelay { min: 0, max: 0 }
+
+/// The fields of an RTP packet that are not payload.
+@derive(Eq, Show)
+pub struct Header {
+    pub marker: bool
+    pub payload_type: u8
+    pub sequence: u16
+    pub timestamp: u32
+    pub ssrc: u32
+    /// The media stream identification. An empty one is absent: the format has no empty ones.
+    pub mid: Vec<u8>
+    pub transport_sequence: Option<u16>
+    pub playout_delay: Option<PlayoutDelay>
+    /// Seconds with 18 fractional bits, modulo 64 seconds.
+    pub abs_send_time: Option<u32>
+}
+
+pub fn Header.new(payload_type: u8, sequence: u16, timestamp: u32, ssrc: u32) -> Header {
+    Header {
+        marker: false, payload_type, sequence, timestamp, ssrc
+        mid: [], transport_sequence: .None, playout_delay: .None, abs_send_time: .None
+    }
+}
+
+/// A parsed packet. `payload` refers to the bytes it came from, without the padding.
+@derive(Eq, Show)
+pub struct Packet { pub header: Header, pub payload: Span }
+
+priv const FIXED: u64 = 12
+priv const ONE_BYTE: u16 = 0xbede
+/// The longest identification that is read or written.
+priv const MAX_MID: u64 = 32
+
+/// The length of everything before the payload, or `.None` when `packet` is not an RTP packet.
+pub fn header_len(packet: [u8]) -> Option<u64> {
+    if packet.len() < FIXED || packet[0] >> 6 != 2 { return .None }
+    let end = FIXED + (packet[0] & 0x0f).to_u64() * 4
+    if (packet[0] & 0x10) != 0 {
+        if packet.len() < end + 4 { return .None }
+        end += 4 + ((packet[end + 2].to_u64() << 8) | packet[end + 3].to_u64()) * 4
+    }
+    if packet.len() < end { .None } else { .Some(end) }
+}
+
+/// Reads one packet. Extensions that are unknown or have a wrong length are skipped.
+pub fn parse(packet: [u8], ids: ExtensionIds) -> Packet fails { Error } {
+    let start = header_len(packet) ?? fail Error.Malformed
+    let end = packet.len()
+    if (packet[0] & 0x20) != 0 {
+        if end == start { fail Error.Malformed }
+        let padding = packet[end - 1].to_u64()
+        if padding == 0 || padding > end - start { fail Error.Malformed }
+        end -= padding
+    }
+    let r = std.bytes.Reader.new(packet)
+    let _ = r.u8()
+    let kind = r.u8() ?? fail Error.Malformed
+    let sequence = r.u16_be() ?? fail Error.Malformed
+    let timestamp = r.u32_be() ?? fail Error.Malformed
+    let ssrc = r.u32_be() ?? fail Error.Malformed
+    let header = Header.new(kind & 0x7f, sequence, timestamp, ssrc)
+    header.marker = kind >= 0x80
+    if (packet[0] & 0x10) != 0 {
+        let at = FIXED + (packet[0] & 0x0f).to_u64() * 4
+        let profile = (packet[at].to_u16() << 8) | packet[at + 1].to_u16()
+        let elements = packet[at + 4..start]
+        if profile == ONE_BYTE {
+            read_one_byte(mut header, ids, elements)
+        } else if profile & 0xfff0 == 0x1000 {
+            read_two_byte(mut header, ids, elements)
+        }
+    }
+    Packet { header, payload: Span { start, end } }
+}
+
+/// RFC 8285 section 4.2.
+priv fn read_one_byte(mut header: Header, ids: ExtensionIds, elements: [u8]) {
+    let at = 0u64
+    while at < elements.len() {
+        let id = elements[at] >> 4
+        let len = (elements[at] & 0x0f).to_u64() + 1
+        at += 1
+        // An identifier of 0 is one byte of padding, and 15 ends the list.
+        if id == 0 { continue }
+        if id == 15 || len > elements.len() - at { return }
+        read_element(mut header, ids, id, elements[at..at + len])
+        at += len
+    }
+}
+
+/// RFC 8285 section 4.3.
+priv fn read_two_byte(mut header: Header, ids: ExtensionIds, elements: [u8]) {
+    let at = 0u64
+    while at < elements.len() {
+        let id = elements[at]
+        at += 1
+        if id == 0 { continue }
+        if at == elements.len() { return }
+        let len = elements[at].to_u64()
+        at += 1
+        if len > elements.len() - at { return }
+        read_element(mut header, ids, id, elements[at..at + len])
+        at += len
+    }
+}
+
+priv fn read_element(mut header: Header, ids: ExtensionIds, id: u8, value: [u8]) {
+    if ids.mid == .Some(id) {
+        if value.len() > 0 && value.len() <= MAX_MID { header.mid = value.to_vec() }
+    } else if ids.transport_sequence == .Some(id) {
+        if value.len() == 2 { header.transport_sequence = .Some((value[0].to_u16() << 8) | value[1].to_u16()) }
+    } else if ids.playout_delay == .Some(id) {
+        if value.len() == 3 {
+            header.playout_delay = .Some(PlayoutDelay {
+                min: (value[0].to_u16() << 4) | (value[1] >> 4).to_u16()
+                max: ((value[1] & 0x0f).to_u16() << 8) | value[2].to_u16()
+            })
+        }
+    } else if ids.abs_send_time == .Some(id) {
+        if value.len() == 3 {
+            header.abs_send_time = .Some((value[0].to_u32() << 16) | (value[1].to_u32() << 8) | value[2].to_u32())
+        }
+    }
+}
+
+/// Appends a packet to `out`. Extensions without a number in `ids` are left out.
+pub fn write(mut out: Vec<u8>, header: Header, ids: ExtensionIds, payload: [u8]) {
+    write_parts(mut out, header, ids, payload[0..0], payload)
+}
+
+/// `write` for a payload in two parts.
+pub fn write_parts(mut out: Vec<u8>, header: Header, ids: ExtensionIds, head: [u8], tail: [u8]) {
+    let elements = Elements { bytes: [], wide: needs_wide(header, ids) }
+    if ids.mid is .Some(id) {
+        if header.mid.len() > 0 && header.mid.len() <= MAX_MID { elements.add(id, header.mid) }
+    }
+    if ids.transport_sequence is .Some(id) {
+        if header.transport_sequence is .Some(n) { elements.add(id, [(n >> 8).to_u8(), (n & 0xff).to_u8()]) }
+    }
+    if ids.playout_delay is .Some(id) {
+        if header.playout_delay is .Some(d) {
+            let min = std.num.min(d.min, 0xfffu16)
+            let max = std.num.min(d.max, 0xfffu16)
+            elements.add(id, [(min >> 4).to_u8(), (((min & 0x0f) << 4) | (max >> 8)).to_u8(), (max & 0xff).to_u8()])
+        }
+    }
+    if ids.abs_send_time is .Some(id) {
+        if header.abs_send_time is .Some(t) {
+            elements.add(id, [((t >> 16) & 0xff).to_u8(), ((t >> 8) & 0xff).to_u8(), (t & 0xff).to_u8()])
+        }
+    }
+    let extended = elements.bytes.len() > 0
+    out.push_byte(if extended { 0x90 } else { 0x80 })
+    out.push_byte((header.payload_type & 0x7f) | (if header.marker { 0x80u8 } else { 0u8 }))
+    out.push_u16_be(header.sequence)
+    out.push_u32_be(header.timestamp)
+    out.push_u32_be(header.ssrc)
+    if extended {
+        while elements.bytes.len() % 4 != 0 { elements.bytes.push_byte(0) }
+        out.push_u16_be(if elements.wide { 0x1000 } else { ONE_BYTE })
+        out.push_u16_be((elements.bytes.len() / 4).to_u16())
+        out.push_bytes(elements.bytes)
+    }
+    out.push_bytes(head)
+    out.push_bytes(tail)
+}
+
+priv struct Elements { bytes: Vec<u8>, wide: bool }
+
+priv fn Elements.add(mut e: Elements, id: u8, value: [u8]) {
+    if id == 0 { return }
+    if e.wide {
+        e.bytes.push_byte(id)
+        e.bytes.push_byte(value.len().to_u8())
+    } else {
+        e.bytes.push_byte((id << 4) | (value.len() - 1).to_u8())
+    }
+    e.bytes.push_bytes(value)
+}
+
+/// One-byte elements hold identifiers up to 14 and values up to 16 bytes. One packet uses one form.
+priv fn needs_wide(header: Header, ids: ExtensionIds) -> bool {
+    header.mid.len() > 16 || above_14(ids.mid) || above_14(ids.transport_sequence) ||
+        above_14(ids.playout_delay) || above_14(ids.abs_send_time)
+}
+
+priv fn above_14(id: Option<u8>) -> bool { if id is .Some(n) { n > 14 } else { false } }
+
+/// The `abs_send_time` of a moment in microseconds.
+pub fn abs_send_time_of(now: u64) -> u32 {
+    let within = now % 64_000_000
+    ((within << 18) / 1_000_000).to_u32() & 0xff_ffff
+}

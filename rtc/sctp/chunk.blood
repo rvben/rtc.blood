@@ -1,0 +1,357 @@
+/// SCTP packets, chunks and parameters on the wire (RFC 9260 section 3, RFC 3758 section 3 and
+/// RFC 6525 sections 3 and 4). Everything here reads untrusted bytes: it returns a failure or
+/// `.None` and never traps.
+namespace rtc.sctp
+
+const DATA: u8 = 0
+const INIT: u8 = 1
+const INIT_ACK: u8 = 2
+const SACK: u8 = 3
+const HEARTBEAT: u8 = 4
+const HEARTBEAT_ACK: u8 = 5
+const ABORT: u8 = 6
+const SHUTDOWN: u8 = 7
+const SHUTDOWN_ACK: u8 = 8
+const ERROR: u8 = 9
+const COOKIE_ECHO: u8 = 10
+const COOKIE_ACK: u8 = 11
+const SHUTDOWN_COMPLETE: u8 = 14
+const RE_CONFIG: u8 = 130
+const FORWARD_TSN: u8 = 192
+
+/// DATA flags: last fragment, first fragment, unordered, acknowledge at once.
+const LAST: u8 = 1
+const FIRST: u8 = 2
+const UNORDERED: u8 = 4
+const IMMEDIATE: u8 = 8
+/// The flag of ABORT and SHUTDOWN COMPLETE that says the tag is the receiver's own (section 8.5.1).
+const REFLECTED: u8 = 1
+
+const STATE_COOKIE: u16 = 7
+const UNRECOGNIZED: u16 = 8
+const HOST_NAME: u16 = 11
+const SUPPORTED_EXTENSIONS: u16 = 0x8008
+const FORWARD_SUPPORTED: u16 = 0xC000
+
+const CAUSE_STALE_COOKIE: u16 = 3
+const CAUSE_RESOURCE: u16 = 4
+const CAUSE_ADDRESS: u16 = 5
+const CAUSE_CHUNK: u16 = 6
+const CAUSE_PARAMETER: u16 = 7
+const CAUSE_NO_DATA: u16 = 9
+const CAUSE_SHUTTING_DOWN: u16 = 10
+const CAUSE_USER: u16 = 12
+const CAUSE_PROTOCOL: u16 = 13
+
+/// The common header.
+const HEADER: u64 = 12
+/// The fixed part of a DATA chunk.
+const DATA_HEADER: u64 = 16
+
+/// A chunk of a packet. Its value is `packet[from..to]`, without header and padding.
+@derive(Copy, Eq, Show)
+pub struct Chunk { pub kind: u8, pub flags: u8, pub from: u64, pub to: u64 }
+
+pub struct Packet {
+    pub source: u16
+    pub destination: u16
+    pub tag: u32
+    pub chunks: Vec<Chunk>
+}
+
+/// Reads the header and finds the chunks. Fails when the checksum is wrong or the first chunk is
+/// not whole. A later chunk that is not whole is dropped with everything after it (section 6.10).
+pub fn decode(p: [u8]) -> Packet fails { std.Malformed } {
+    if p.len() < HEADER { fail std.Malformed { at: 0 } }
+    let sum = rtc.wire.crc32c_sctp(p)
+    let sent = p[8].to_u32() | (p[9].to_u32() << 8) | (p[10].to_u32() << 16) | (p[11].to_u32() << 24)
+    if sum != sent { fail std.Malformed { at: 8 } }
+    let out = Packet { source: u16_at(p, 0), destination: u16_at(p, 2), tag: u32_at(p, 4), chunks: [] }
+    let at = HEADER
+    while at + 4 <= p.len() {
+        let len = u16_at(p, at + 2).to_u64()
+        if len < 4 || at + len > p.len() { break }
+        out.chunks.push(Chunk { kind: p[at], flags: p[at + 1], from: at + 4, to: at + len })
+        at += padded(len)
+    }
+    if out.chunks.is_empty() { fail std.Malformed { at: HEADER } }
+    out
+}
+
+/// A parameter or error cause. Its value is `bytes[from..to]`.
+@derive(Copy, Eq, Show)
+pub struct Parameter { pub kind: u16, pub from: u64, pub to: u64 }
+
+/// The parameters that fill `b`, or `.None` when one of them is not whole.
+pub fn parameters(b: [u8]) -> Option<Vec<Parameter>> {
+    let out: Vec<Parameter> = []
+    let at = 0u64
+    while at < b.len() {
+        // What is left can be padding of a chunk length that wrongly includes it.
+        if at + 4 > b.len() { return .None }
+        let len = u16_at(b, at + 2).to_u64()
+        if len < 4 || at + len > b.len() { return .None }
+        out.push(Parameter { kind: u16_at(b, at), from: at + 4, to: at + len })
+        at += padded(len)
+    }
+    .Some(out)
+}
+
+fn padded(n: u64) -> u64 { (n + 3) / 4 * 4 }
+
+fn u16_at(b: [u8], at: u64) -> u16 { (b[at].to_u16() << 8) | b[at + 1].to_u16() }
+
+fn u32_at(b: [u8], at: u64) -> u32 { (u16_at(b, at).to_u32() << 16) | u16_at(b, at + 2).to_u32() }
+
+/// Starts a packet. Chunks follow with `put_chunk`, and `seal` completes it.
+pub fn start(source: u16, destination: u16, tag: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(256)
+    out.push_u16_be(source)
+    out.push_u16_be(destination)
+    out.push_u32_be(tag)
+    out.push_u32_be(0)
+    out
+}
+
+pub fn put_chunk(mut out: Vec<u8>, kind: u8, flags: u8, value: [u8]) requires value.len() <= 65531 {
+    out.push_byte(kind)
+    out.push_byte(flags)
+    out.push_u16_be((value.len() + 4).to_u16())
+    out.push_bytes(value)
+    pad(mut out)
+}
+
+pub fn put_parameter(mut out: Vec<u8>, kind: u16, value: [u8]) requires value.len() <= 65531 {
+    out.push_u16_be(kind)
+    out.push_u16_be((value.len() + 4).to_u16())
+    out.push_bytes(value)
+    pad(mut out)
+}
+
+priv fn pad(mut out: Vec<u8>) {
+    while out.len() % 4 != 0 { out.push_byte(0) }
+}
+
+/// Writes the checksum, least significant byte first (RFC 9260 appendix A).
+pub fn seal(mut packet: Vec<u8>) requires packet.len() >= 12 {
+    let sum = rtc.wire.crc32c_sctp(packet)
+    for i in 0..4u64 { packet[8 + i] = ((sum >> (i * 8).to_u32()) & 0xff).to_u8() }
+}
+
+/// The value of a DATA chunk.
+@derive(Copy, Eq, Show)
+pub struct Data { pub tsn: u32, pub stream: u16, pub ssn: u16, pub ppid: u32 }
+
+/// `.None` when the chunk is too short. The user data starts 12 bytes into the value and can be empty,
+/// which section 6.2 answers with an ABORT.
+pub fn decode_data(b: [u8]) -> Option<Data> {
+    if b.len() < DATA_HEADER - 4 { return .None }
+    .Some(Data { tsn: u32_at(b, 0), stream: u16_at(b, 4), ssn: u16_at(b, 6), ppid: u32_at(b, 8) })
+}
+
+pub fn put_data(mut out: Vec<u8>, flags: u8, d: Data, bytes: [u8]) requires bytes.len() <= 65519 {
+    out.push_byte(DATA)
+    out.push_byte(flags)
+    out.push_u16_be((bytes.len() + DATA_HEADER).to_u16())
+    out.push_u32_be(d.tsn)
+    out.push_u16_be(d.stream)
+    out.push_u16_be(d.ssn)
+    out.push_u32_be(d.ppid)
+    out.push_bytes(bytes)
+    pad(mut out)
+}
+
+/// The value of an INIT or INIT ACK chunk.
+pub struct Init {
+    pub tag: u32
+    pub window: u32
+    pub outbound: u16
+    pub inbound: u16
+    pub tsn: u32
+    pub cookie: Vec<u8>
+    /// Whether the sender supports FORWARD TSN (RFC 3758 section 3.1) and RE-CONFIG (RFC 6525 section 5.1.1).
+    pub forward: bool
+    pub reset: bool
+    /// The sender gave a host name as address, which section 3.3.2 answers with an ABORT.
+    pub host_name: bool
+    /// The parameters to report back, each as it arrived.
+    pub unrecognized: Vec<u8>
+}
+
+/// `.None` when the chunk or one of its parameters is not whole.
+pub fn decode_init(b: [u8]) -> Option<Init> {
+    if b.len() < 16 { return .None }
+    let out = Init {
+        tag: u32_at(b, 0), window: u32_at(b, 4), outbound: u16_at(b, 8), inbound: u16_at(b, 10), tsn: u32_at(b, 12)
+        cookie: [], forward: false, reset: false, host_name: false, unrecognized: []
+    }
+    let rest = b[16..b.len()]
+    let found = parameters(rest) ?? return .None
+    for p in found {
+        if p.kind == STATE_COOKIE {
+            out.cookie = rest[p.from..p.to].to_vec()
+        } else if p.kind == FORWARD_SUPPORTED {
+            out.forward = true
+        } else if p.kind == SUPPORTED_EXTENSIONS {
+            for i in p.from..p.to {
+                if rest[i] == RE_CONFIG { out.reset = true }
+                if rest[i] == FORWARD_TSN { out.forward = true }
+            }
+        } else if p.kind == HOST_NAME {
+            out.host_name = true
+        } else if !is_known(p.kind) {
+            // Section 3.2.1: the second highest bit asks for a report, the highest to continue.
+            if p.kind & 0x4000 != 0 && out.unrecognized.len() + p.to - p.from <= 512 {
+                put_parameter(mut out.unrecognized, UNRECOGNIZED, rest[p.from - 4..p.to])
+            }
+            if p.kind & 0x8000 == 0 { break }
+        }
+    }
+    .Some(out)
+}
+
+/// Parameters of INIT and INIT ACK that need no action here: addresses (the path belongs to ICE),
+/// cookie preservative, supported address types, ECN and unrecognized parameters.
+priv fn is_known(kind: u16) -> bool {
+    kind == 5 || kind == 6 || kind == UNRECOGNIZED || kind == 9 || kind == 12 || kind == 0x8000
+}
+
+pub fn encode_init(i: Init) -> Vec<u8> requires i.cookie.len() <= 1024 {
+    let out: Vec<u8> = []
+    out.push_u32_be(i.tag)
+    out.push_u32_be(i.window)
+    out.push_u16_be(i.outbound)
+    out.push_u16_be(i.inbound)
+    out.push_u32_be(i.tsn)
+    if !i.cookie.is_empty() { put_parameter(mut out, STATE_COOKIE, i.cookie) }
+    if i.forward { put_parameter(mut out, FORWARD_SUPPORTED, []) }
+    let extensions: Vec<u8> = []
+    if i.reset { extensions.push_byte(RE_CONFIG) }
+    if i.forward { extensions.push_byte(FORWARD_TSN) }
+    if !extensions.is_empty() { put_parameter(mut out, SUPPORTED_EXTENSIONS, extensions) }
+    out.push_bytes(i.unrecognized)
+    out
+}
+
+/// A run of TSNs above the cumulative one, as distances from it. Both ends are included.
+@derive(Copy, Eq, Show)
+pub struct Gap { pub from: u32, pub to: u32 }
+
+pub struct Sack {
+    pub tsn: u32
+    pub window: u32
+    pub gaps: Vec<Gap>
+    pub duplicates: Vec<u32>
+}
+
+pub fn decode_sack(b: [u8]) -> Option<Sack> {
+    if b.len() < 12 { return .None }
+    let gaps = u16_at(b, 8).to_u64()
+    let duplicates = u16_at(b, 10).to_u64()
+    if b.len() < 12 + 4 * (gaps + duplicates) { return .None }
+    let out = Sack { tsn: u32_at(b, 0), window: u32_at(b, 4), gaps: [], duplicates: [] }
+    for i in 0..gaps {
+        out.gaps.push(Gap { from: u16_at(b, 12 + 4 * i).to_u32(), to: u16_at(b, 14 + 4 * i).to_u32() })
+    }
+    for i in 0..duplicates { out.duplicates.push(u32_at(b, 12 + 4 * (gaps + i))) }
+    .Some(out)
+}
+
+pub fn encode_sack(s: Sack) -> Vec<u8> requires s.gaps.len() + s.duplicates.len() <= 16000 {
+    let out: Vec<u8> = []
+    out.push_u32_be(s.tsn)
+    out.push_u32_be(s.window)
+    out.push_u16_be(s.gaps.len().to_u16())
+    out.push_u16_be(s.duplicates.len().to_u16())
+    for g in s.gaps {
+        out.push_u16_be(g.from.to_u16())
+        out.push_u16_be(g.to.to_u16())
+    }
+    for d in s.duplicates { out.push_u32_be(d) }
+    out
+}
+
+/// A stream whose messages up to `ssn` the sender gave up on.
+@derive(Copy, Eq, Show)
+pub struct Skipped { pub stream: u16, pub ssn: u16 }
+
+/// The value of a FORWARD TSN chunk (RFC 3758 section 3.2).
+pub struct Forward { pub tsn: u32, pub skipped: Vec<Skipped> }
+
+pub fn decode_forward(b: [u8]) -> Option<Forward> {
+    if b.len() < 4 || b.len() % 4 != 0 { return .None }
+    let out = Forward { tsn: u32_at(b, 0), skipped: [] }
+    for i in 1..b.len() / 4 { out.skipped.push(Skipped { stream: u16_at(b, 4 * i), ssn: u16_at(b, 4 * i + 2) }) }
+    .Some(out)
+}
+
+pub fn encode_forward(f: Forward) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_be(f.tsn)
+    for s in f.skipped {
+        out.push_u16_be(s.stream)
+        out.push_u16_be(s.ssn)
+    }
+    out
+}
+
+/// A parameter of a RE-CONFIG chunk (RFC 6525 section 4).
+pub enum Reconfig {
+    /// The sender restarts the sequence numbers of its streams `streams`, or of all when empty, after `tsn`.
+    Outgoing { request: u32, response: u32, tsn: u32, streams: Vec<u16> }
+    /// A request that this implementation refuses: incoming reset, SSN/TSN reset, more streams.
+    Other { request: u32 }
+    Response { request: u32, result: u32 }
+}
+
+const RESET_NOTHING: u32 = 0
+const RESET_DONE: u32 = 1
+const RESET_DENIED: u32 = 2
+const RESET_BUSY: u32 = 4
+const RESET_BAD_NUMBER: u32 = 5
+const RESET_IN_PROGRESS: u32 = 6
+
+/// `.None` when the chunk is malformed or holds a combination that section 3.1 does not allow.
+pub fn decode_reconfig(b: [u8]) -> Option<Vec<Reconfig>> {
+    let found = parameters(b) ?? return .None
+    if found.is_empty() || found.len() > 2 { return .None }
+    let out: Vec<Reconfig> = []
+    for p in found {
+        let v = b[p.from..p.to]
+        if p.kind == 13 {
+            if v.len() < 12 || v.len() % 2 != 0 { return .None }
+            let streams: Vec<u16> = []
+            for i in 6..v.len() / 2 { streams.push(u16_at(v, 2 * i)) }
+            out.push(.Outgoing { request: u32_at(v, 0), response: u32_at(v, 4), tsn: u32_at(v, 8), streams })
+        } else if p.kind == 16 {
+            if v.len() < 8 { return .None }
+            out.push(.Response { request: u32_at(v, 0), result: u32_at(v, 4) })
+        } else if p.kind == 14 || p.kind == 15 || p.kind == 17 || p.kind == 18 {
+            if v.len() < 4 { return .None }
+            out.push(.Other { request: u32_at(v, 0) })
+        } else {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+pub fn encode_outgoing_reset(request: u32, response: u32, tsn: u32, streams: Vec<u16>) -> Vec<u8> requires streams.len() <= 1000 {
+    let v: Vec<u8> = []
+    v.push_u32_be(request)
+    v.push_u32_be(response)
+    v.push_u32_be(tsn)
+    for s in streams { v.push_u16_be(s) }
+    let out: Vec<u8> = []
+    put_parameter(mut out, 13, v)
+    out
+}
+
+pub fn encode_reset_response(request: u32, result: u32) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_u32_be(request)
+    v.push_u32_be(result)
+    let out: Vec<u8> = []
+    put_parameter(mut out, 16, v)
+    out
+}

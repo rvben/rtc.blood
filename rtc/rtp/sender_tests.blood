@@ -1,0 +1,562 @@
+namespace rtc.rtp
+
+priv fn ids_of_sender() -> ExtensionIds {
+    ExtensionIds { mid: .Some(1), transport_sequence: .Some(3), playout_delay: .Some(4), abs_send_time: .None }
+}
+
+priv fn sender_config(rate: RateRange) -> SenderConfig {
+    SenderConfig { ids: ids_of_sender(), max_packet: 1200, overhead: 44, rate, cname: "host" }
+}
+
+/// The sequence numbers and the timestamps wrap soon.
+priv fn video_config() -> StreamConfig {
+    StreamConfig {
+        codec: .H264, payload_type: 96, clock_rate: 90_000, ssrc: VIDEO, rtx: .Some(Rtx { ssrc: REPAIR, payload_type: 97 })
+        mid: [0x30], first_sequence: 65_500, first_timestamp: 0xffff_f000
+    }
+}
+
+priv const AUDIO: u32 = 0x4444
+
+priv fn audio_config() -> StreamConfig {
+    StreamConfig {
+        codec: .Opus, payload_type: 111, clock_rate: 48_000, ssrc: AUDIO, rtx: .None
+        mid: [0x31], first_sequence: 65_535, first_timestamp: 5
+    }
+}
+
+priv fn video_sender(now: u64, rate: RateRange) -> Sender {
+    let s = Sender.new(now, sender_config(rate))
+    let _ = s.add_stream(video_config())
+    s
+}
+
+/// Frame `n` as an Annex B stream, in the form that `number_of` reads.
+priv fn encoded(n: u64, key: bool, size: u64) -> Vec<u8> {
+    let slice: Vec<u8> = [if key { 0x65 } else { 0x41 }]
+    for k in 0..4u64 { slice.push_byte(((n >> (k * 7)) & 0x7f).to_u8() | 0x80) }
+    while slice.len() < size { slice.push_byte(7) }
+    let units: Vec<Vec<u8>> = if key { [packet("6742c01f"), packet("68ce3c80")] } else { [] }
+    units.push(slice)
+    stream(units)
+}
+
+priv struct Flight { at: u64, rtcp: bool, bytes: Vec<u8> }
+
+/// A sender with an encoder, a link with a queue, and a receiver.
+priv struct World {
+    s: Sender
+    r: Receiver
+    log: ArrivalLog
+    clock: ReportClock
+    dice: std.rand.Rng
+    now: u64
+    capacity: u64
+    loss: f64
+    /// The share of packets that is overtaken.
+    reorder: f64
+    /// One way, in microseconds.
+    delay: u64
+    free_at: u64
+    there: Vec<Flight>
+    back: Vec<Flight>
+    next_frame: u64
+    /// Frames are sent until this time.
+    until: u64
+    frame: u64
+    encoded_frame: u64
+    needs_key: bool
+    captured: Vec<u64>
+    /// Frames that came out, with the time from capture.
+    shown: Vec<(u64, u64)>
+    last_group: u64
+    rounds: u64
+    stopped: Option<StopReason>
+}
+
+priv fn World.new(seed: u64, rate: RateRange, capacity: u64) -> World {
+    let now = 1_000_000u64
+    World {
+        s: video_sender(now, rate), r: video_receiver(), log: ArrivalLog.new(), clock: ReportClock.new(now, seed)
+        dice: std.rand.seeded(seed), now, capacity, loss: 0.0, reorder: 0.0, delay: 15_000, free_at: 0, there: [], back: []
+        next_frame: now, until: 1_000_000_000_000, frame: 0, encoded_frame: 0, needs_key: true, captured: [], shown: [], last_group: 0, rounds: 0
+        stopped: .None
+    }
+}
+
+/// Does all that is due at `now`.
+priv fn World.step(mut w: World) {
+    let now = w.now
+    let i = 0u64
+    while i < w.back.len() {
+        if w.back[i].at > now {
+            i += 1
+            continue
+        }
+        let f = w.back.remove(i) ?? break
+        let read = parse_rtcp(f.bytes) catch { Error.Malformed => assert_unreachable() }
+        w.s.receive_rtcp(now, read)
+    }
+    i = 0
+    while i < w.there.len() {
+        if w.there[i].at > now {
+            i += 1
+            continue
+        }
+        let f = w.there.remove(i) ?? break
+        if f.rtcp {
+            for p in parse_rtcp(f.bytes) catch { Error.Malformed => assert_unreachable() } {
+                if p is .SenderReport { ssrc, info } { w.r.sender_report(now, ssrc, info) }
+            }
+            continue
+        }
+        let p = parse(f.bytes, ids_of_sender()) catch { Error.Malformed => assert_unparsed() }
+        if p.header.transport_sequence is .Some(n) { w.log.add(now, n) }
+        w.r.receive(now, f.bytes, p)
+    }
+    while w.r.next_frame() is .Some(f) {
+        let n = number_of(f)
+        w.shown.push((n, now - w.captured[n]))
+    }
+    if now >= w.next_frame && now < w.until {
+        w.next_frame += 16_667
+        // An encoder that skips a frame when the sender is behind.
+        if w.s.queue_time() < 40_000 {
+            let size = std.num.max(w.s.target() * 9 / 10 / 8 / 60, 60u64)
+            let frame = encoded(w.frame, w.needs_key, if w.needs_key { size * 4 } else { size })
+            if w.s.send_frame(now, 0, now, frame) {
+                w.captured.push(now)
+                w.frame += 1
+                w.needs_key = false
+            }
+        }
+    }
+    let group = false
+    for o in w.s.poll(now) {
+        if !o.rtcp { group = true }
+        let start = std.num.max(w.free_at, now)
+        if start - now > 200_000 { continue }
+        w.free_at = start + (o.bytes.len() + 44) * 8_000_000 / w.capacity + 1
+        if w.dice.unit() < w.loss { continue }
+        let extra = if w.dice.unit() < w.reorder { 3000u64 } else { 0u64 }
+        w.there.push(Flight { at: w.free_at + w.delay + extra, rtcp: o.rtcp, bytes: o.bytes.clone() })
+    }
+    if group {
+        assert now >= w.last_group + 2000
+        w.last_group = now
+    }
+    while w.s.next_event() is .Some(e) {
+        match e {
+            .KeyframeNeeded(_) => { w.needs_key = true }
+            .Stopped(why) => { w.stopped = .Some(why) }
+            .TargetBitrate(_) | .FrameSent { .. } => {}
+        }
+    }
+    let feedback = w.r.poll(now)
+    while w.log.poll(now, 0x3333, VIDEO) is .Some(f) { feedback.push(.Transport(f)) }
+    if w.clock.due(now) { for p in receiver_report(0x3333, "viewer", w.r.reports(now)) { feedback.push(p.clone()) } }
+    if !feedback.is_empty() {
+        let bytes: Vec<u8> = []
+        for p in feedback { write_rtcp(mut bytes, p) }
+        if w.dice.unit() >= w.loss { w.back.push(Flight { at: now + w.delay, rtcp: true, bytes }) }
+    }
+}
+
+/// Never runs in a passing test: all that is on the link was written here.
+priv fn assert_unreachable() -> Vec<Rtcp> {
+    assert false
+    []
+}
+
+priv fn assert_unparsed() -> Packet {
+    assert false
+    Packet { header: Header.new(0, 0, 0, 0), payload: Span { start: 0, end: 0 } }
+}
+
+/// Runs for `time`, from one deadline to the next. A deadline that has passed after `step` spins.
+priv fn World.run(mut w: World, time: u64) {
+    let end = w.now + time
+    while w.now < end {
+        w.step()
+        w.rounds += 1
+        let next = end
+        if w.now < w.until { next = std.num.min(next, w.next_frame) }
+        for f in w.there { next = std.num.min(next, f.at) }
+        for f in w.back { next = std.num.min(next, f.at) }
+        if w.s.deadline() is .Some(at) { next = std.num.min(next, at) }
+        if w.r.deadline() is .Some(at) { next = std.num.min(next, at) }
+        if w.log.deadline() is .Some(at) { next = std.num.min(next, at) }
+        next = std.num.min(next, w.clock.deadline())
+        assert next > w.now
+        w.now = next
+    }
+}
+
+/// The slowest of the frames that were shown from index `from` on.
+priv fn slowest(w: World, from: u64) -> u64 {
+    let most = 0u64
+    for i in from..w.shown.len() { most = std.num.max(most, w.shown[i].1) }
+    most
+}
+
+priv const NORMAL: RateRange = RateRange { min: 300_000, start: 2_000_000, max: 6_000_000 }
+
+test "on a clean link every frame arrives, soon, and nothing is repeated" (seed: u64) {
+    let w = World.new(seed, NORMAL, 50_000_000)
+    w.run(4_000_000)
+    w.until = w.now
+    w.run(500_000)
+    assert w.shown.len() == w.frame && w.frame > 235
+    for i in 0..w.shown.len() { assert w.shown[i].0 == i }
+    // 15 ms on the way, and the frame time at 2.5 times the rate. The first ones wait for the keyframe.
+    assert slowest(w, 5) < 26_000
+    // Only what looks for more room goes twice.
+    let sent = w.s.stats(0) ?? fail Error.Malformed
+    assert sent.repairs == sent.probes
+    assert w.r.stats().keyframes == 1 && w.r.stats().nacks == 0
+    assert w.s.target() == NORMAL.max
+    let rtt = w.s.rtt() ?? fail Error.Malformed
+    assert rtt > 28_000 && rtt < 40_000
+    assert w.stopped is .None
+}
+
+test "repairs loss and reordering, and shows only what can be decoded" (seed: u64) {
+    let w = World.new(seed, NORMAL, 50_000_000)
+    w.loss = 0.03
+    w.reorder = 0.05
+    w.run(6_000_000)
+    w.until = w.now
+    w.loss = 0.0
+    w.run(1_500_000)
+    // When the very first packet gets lost, or a packet and its repairs, the receiver asks for a
+    // keyframe. That costs at most 400 ms of frames. No other frame may be missing.
+    assert w.frame - w.shown.len() <= w.r.stats().keyframe_requests * 24
+    for i in 1..w.shown.len() { assert w.shown[i].0 > w.shown[i - 1].0 }
+    assert w.r.stats().repaired > 20
+    // The very last one came through as well.
+    assert w.shown[w.shown.len() - 1].0 == w.frame - 1
+    assert w.stopped is .None
+}
+
+test "a lost last packet is repaired without anything sent after it" {
+    for lost_tail in 1..4u64 {
+        let w = World.new(lost_tail, NORMAL, 50_000_000)
+        w.run(1_000_000)
+        w.until = w.now
+        w.run(300_000)
+        assert w.shown.len() == w.frame
+        // One more frame, of which the last packets are lost.
+        assert w.s.send_frame(w.now, 0, w.now, encoded(w.frame, false, 3000))
+        w.captured.push(w.now)
+        w.frame += 1
+        let sent = 0u64
+        let video: Vec<Flight> = []
+        while sent < 3 {
+            for o in w.s.poll(w.now) {
+                if !o.rtcp {
+                    sent += 1
+                    if sent > 3 - lost_tail { continue }
+                }
+                video.push(Flight { at: w.now + w.delay, rtcp: o.rtcp, bytes: o.bytes.clone() })
+            }
+            w.now += 2000
+        }
+        for f in video { w.there.push(Flight { at: std.num.max(f.at, w.now), rtcp: f.rtcp, bytes: f.bytes.clone() }) }
+        w.last_group = w.now - 2000
+        w.run(700_000)
+        assert w.shown.len() == w.frame
+        assert slowest(w, w.shown.len() - 1) < 400_000
+    }
+}
+
+test "a link that gets slower leaves the picture going with little delay" (seed: u64) {
+    let w = World.new(seed, NORMAL, 20_000_000)
+    w.run(4_000_000)
+    w.capacity = 1_500_000
+    w.run(4_000_000)
+    let from = w.shown.len()
+    w.run(6_000_000)
+    assert w.shown.len() - from > 200
+    assert slowest(w, from) < 250_000
+    assert w.s.target() < 2_000_000 && w.s.target() > 700_000
+    assert w.stopped is .None
+}
+
+test "an idle session wakes up rarely" {
+    let w = World.new(1, NORMAL, 50_000_000)
+    w.run(1_000_000)
+    w.until = w.now
+    w.run(1_000_000)
+    let before = w.rounds
+    w.run(20_000_000)
+    assert w.rounds - before < 200
+    assert w.stopped is .None
+}
+
+test "stops when the other side is gone, and starts again" {
+    let s = video_sender(0, NORMAL)
+    let now = 0u64
+    let frame = 0u64
+    while now < 20_000_000 {
+        let taken = s.send_frame(now, 0, now, encoded(frame, frame == 0, 500))
+        assert taken == (now <= 15_000_000)
+        let _ = s.poll(now)
+        frame += 1
+        now += 100_000
+    }
+    let stopped = false
+    while s.next_event() is .Some(e) { if e == .Stopped(.NoReports) { stopped = true } }
+    assert stopped && s.deadline() is .None
+    s.resume(now)
+    assert s.next_event() == .Some(.KeyframeNeeded(0))
+    assert s.send_frame(now, 0, now, encoded(frame, true, 500))
+    assert s.poll(now).len() > 0
+}
+
+priv fn only_video(sent: Vec<Outgoing>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for o in sent { if !o.rtcp { out.push(o.bytes.clone()) } }
+    out
+}
+
+test "each packet carries its extensions and fits, also when it is sent again" {
+    let s = video_sender(0, NORMAL)
+    assert s.send_frame(0, 0, 0, encoded(0, true, 20_000))
+    let now = 0u64
+    let packets: Vec<Vec<u8>> = []
+    while s.queue_time() > 0 {
+        for b in only_video(s.poll(now)) { packets.push(b.clone()) }
+        now += 2000
+    }
+    assert packets.len() > 17
+    for i in 0..packets.len() {
+        assert packets[i].len() + 16 <= 1200
+        let h = parse(packets[i], ids_of_sender())?.header
+        assert h.transport_sequence == .Some(i.to_u16()) && h.sequence == nth(65_500, i)
+        assert h.mid == [0x30] && h.playout_delay == .Some(NO_DELAY)
+        assert h.timestamp == 0xffff_f000 && h.marker == (i + 1 == packets.len())
+    }
+    now += 20_000
+    // Asked for twice, with one that was never sent and one that is too old.
+    let ask: Vec<Rtcp> = [.Nack { sender: 9, media: VIDEO, lost: [65_502, 65_502, 30_000, 65_400] }]
+    s.receive_rtcp(now, ask)
+    s.receive_rtcp(now + 1000, ask)
+    let again = only_video(s.poll(now + 2000))
+    assert again.len() == 1
+    let p = parse(again[0], ids_of_sender())?
+    assert p.header.ssrc == REPAIR && p.header.payload_type == 97 && p.header.sequence == 0
+    assert again[0].len() + 16 <= 1200
+    let original = original_of(again[0], p.payload) ?? fail Error.Malformed
+    assert original.0 == 65_502
+    // Once that can have arrived, it is sent again.
+    s.receive_rtcp(now + 20_000, ask)
+    assert only_video(s.poll(now + 22_000)).len() == 1
+}
+
+test "audio does not wait for video" {
+    let s = video_sender(0, RateRange { min: 100_000, start: 300_000, max: 300_000 })
+    let audio = s.add_stream(audio_config()) ?? fail Error.Malformed
+    assert s.send_frame(0, 0, 0, encoded(0, true, 60_000))
+    let _ = s.poll(0)
+    for i in 1..20u64 {
+        let now = i * 20_000 + 1
+        assert s.send_frame(now, audio, now, [0x78, 1, 2, 3])
+        assert s.deadline() == .Some(0)
+        let first = only_video(s.poll(now))
+        let h = parse(first[0], ids_of_sender())?.header
+        assert h.ssrc == AUDIO && h.sequence == nth(65_535, i - 1) && h.playout_delay is .None && !h.marker
+    }
+    assert s.queue_time() > 100_000
+}
+
+test "refuses frames when too much waits, and frames for no stream" {
+    let s = video_sender(0, NORMAL)
+    assert !s.send_frame(0, 1, 0, encoded(0, true, 100))
+    assert !s.send_frame(0, 0, 0, [])
+    let taken = 0u64
+    for i in 0..10u64 { if s.send_frame(0, 0, 0, encoded(i, true, 1_000_000)) { taken += 1 } }
+    assert taken == 6
+    assert (s.stats(0) ?? fail Error.Malformed).refused == 4
+}
+
+test "obeys a limit and says so" {
+    let s = video_sender(0, NORMAL)
+    assert s.target() == 2_000_000
+    s.receive_rtcp(0, [.LimitRequest { sender: 9, limits: [RateLimit { ssrc: VIDEO, bitrate: 500_000, overhead: 40 }] }])
+    assert s.target() == 500_000
+    assert s.next_event() == .Some(.TargetBitrate(500_000))
+    let sent = s.poll(0)
+    assert sent.len() == 1 && sent[0].rtcp
+    assert parse_rtcp(sent[0].bytes)? == [.LimitNotice { sender: VIDEO, limits: [RateLimit { ssrc: 9, bitrate: 500_000, overhead: 40 }] }]
+    // An estimate of the receiver is a limit as well, but not one for other streams.
+    s.receive_rtcp(0, [.Estimate { sender: 9, bitrate: 200_000, streams: [77] }])
+    assert s.target() == 500_000
+    s.receive_rtcp(0, [.Estimate { sender: 9, bitrate: 200_000, streams: [VIDEO] }])
+    assert s.target() == 200_000
+}
+
+test "asks the encoder for one keyframe per request" {
+    let s = video_sender(0, NORMAL)
+    let intra: Vec<Rtcp> = [.IntraRequest { sender: 9, requests: [FullIntraRequest { ssrc: VIDEO, number: 4 }] }]
+    s.receive_rtcp(0, intra)
+    assert s.next_event() == .Some(.KeyframeNeeded(0))
+    // The same request again, long after.
+    s.receive_rtcp(5_000_000, intra)
+    assert s.next_event() is .None
+    let loss: Vec<Rtcp> = [.PictureLoss { sender: 9, media: VIDEO }]
+    s.receive_rtcp(6_000_000, loss)
+    s.receive_rtcp(6_050_000, loss)
+    assert s.next_event() == .Some(.KeyframeNeeded(0))
+    assert s.next_event() is .None
+    s.receive_rtcp(7_000_000, [.PictureLoss { sender: 9, media: 77 }])
+    assert s.next_event() is .None
+}
+
+test "works with the time since 1970" {
+    let now = 1_798_070_400_000_000u64
+    let s = video_sender(now, NORMAL)
+    assert s.send_frame(now, 0, now, encoded(0, true, 500))
+    let sent = s.poll(now)
+    // The reports are due as soon as something was sent.
+    assert sent.len() == 2 && sent[1].rtcp
+    let read = parse_rtcp(sent[1].bytes)?
+    assert read[0] is .SenderReport { .. }
+    assert read[1] == .Names([Name { ssrc: VIDEO, cname: "host" }])
+    let r = video_receiver()
+    r.receive(now, sent[0].bytes, parse(sent[0].bytes, ids_of_sender())?)
+    assert number_of(r.next_frame() ?? fail Error.Malformed) == 0
+}
+
+test "arbitrary RTCP never traps the sender" (seed: u64, mut t: std.Tape) {
+    let s = video_sender(1_000_000, NORMAL)
+    let now = 1_000_000u64
+    for n in 0..12u64 {
+        now += t.pick(300_000)
+        let _ = s.send_frame(now, 0, now, encoded(n, n == 0, t.pick(4000)))
+        let _ = s.poll(now)
+        let known_packets = known()
+        let bytes = written(known_packets[t.pick(known_packets.len())].0)
+        // Most packets speak of our stream.
+        if bytes.len() >= 12 && t.bool() { for i in 0..4u64 { bytes[8 + i] = (VIDEO >> ((3 - i.to_u32()) * 8) & 0xff).to_u8() } }
+        let hits = 1 + t.pick(4)
+        damage(mut bytes, mut t, hits)
+        let read = try parse_rtcp(bytes)
+        if read is .Ok(p) { s.receive_rtcp(now, p) }
+        let _ = s.poll(now + 1000)
+        assert s.target() >= 10_000 && s.target() <= NORMAL.max
+        if s.deadline() is .Some(at) { assert at > now + 1000 }
+    }
+}
+
+test "sender: tells when the first and the last packet of a frame went out" {
+    let s = video_sender(1000, RateRange { min: 100_000, start: 2_000_000, max: 2_000_000 })
+    assert s.send_frame(1000, 0, 1000, encoded(0, true, 30_000))
+    let now = 1000u64
+    let last = 0u64
+    let told: Vec<Event> = []
+    for _ in 0..200 {
+        // Without feedback, the last packet goes out again after the frame is done.
+        if !s.poll(now).filter({ x => !x.rtcp }).is_empty() && told.is_empty() { last = now }
+        while s.next_event() is .Some(e) { if e is .FrameSent { .. } { told.push(e) } }
+        now += 2000
+    }
+    assert last > 20_000
+    assert told == [Event.FrameSent { stream: 0, timestamp: timestamp_at(video_config(), 1000), first: 1000, last }]
+}
+
+/// Congestion, as the sender sees it: one keyframe went out in part, and a frame waits behind it.
+priv fn congested(sent_first: u64) -> Sender {
+    let s = video_sender(0, NORMAL)
+    assert s.send_frame(0, 0, 0, encoded(0, true, 500))
+    let _ = s.poll(0)
+    assert s.send_frame(10_000, 0, 10_000, encoded(1, false, 60_000))
+    let sent = 0u64
+    let now = 10_000u64
+    while sent < sent_first {
+        sent += only_video(s.poll(now)).len()
+        now += 2000
+    }
+    s
+}
+
+test "after congestion only a keyframe goes on, right after the last packet" {
+    for started in 0..2u64 {
+        let s = congested(started)
+        let next = s.streams[0].sent.filter({ x => x is .Some(_) }).len()
+        while s.next_event() is .Some(_) {}
+        assert s.queue_time() > 0
+        start_afresh(mut s, 200_000)
+        assert s.queue_time() == 0 && s.next_event() == .Some(.KeyframeNeeded(0))
+        // Without the frames that were left out, this one is of no use.
+        let refused = (s.stats(0) ?? fail Error.Malformed).refused
+        assert s.send_frame(210_000, 0, 210_000, encoded(2, false, 500))
+        assert s.queue_time() == 0 && (s.stats(0) ?? fail Error.Malformed).refused == refused + 1
+        assert s.send_frame(220_000, 0, 220_000, encoded(3, true, 500))
+        let went = only_video(s.poll(230_000))
+        let h = parse(went[0], ids_of_sender())?.header
+        // A gap of one after a part of a frame: that part must not pass for a whole frame.
+        assert h.ssrc == VIDEO && h.sequence == nth(65_500, if started > 0 { next + 1 } else { next })
+        // What came before is not worth repairing any more.
+        s.receive_rtcp(400_000, [.Nack { sender: 9, media: VIDEO, lost: [65_500] }])
+        assert s.repairs.is_empty()
+    }
+}
+
+test "the keyframe after congestion goes out, also when it takes long" {
+    let s = congested(1)
+    s.estimator.draining = .Some(5_000_000)
+    let _ = s.poll(200_000)
+    assert s.queue_time() == 0 && s.streams[0].broken
+    let refused = (s.stats(0) ?? fail Error.Malformed).refused
+    assert s.send_frame(210_000, 0, 210_000, encoded(2, true, 66_000))
+    assert s.queue_time() > LATE
+    let now = 210_000u64
+    let went = 0u64
+    while now < 1_200_000 {
+        went += only_video(s.poll(now)).len()
+        now += 2000
+    }
+    assert s.queue_time() == 0 && went > 50 && (s.stats(0) ?? fail Error.Malformed).refused == refused
+}
+
+test "draining ends when nothing is sent and no feedback comes" {
+    let s = congested(1)
+    s.estimator.draining = .Some(2_000_000)
+    let _ = s.poll(200_000)
+    assert s.queue_time() == 0
+    let _ = s.poll(1_999_999)
+    assert s.estimator.is_draining()
+    let _ = s.poll(2_000_000)
+    assert !s.estimator.is_draining()
+}
+
+test "loss by chance at a high rate does not stop the stream" (seed: u64) {
+    let w = World.new(seed, RateRange { min: 300_000, start: 5_000_000, max: 40_000_000 }, 500_000_000)
+    w.loss = 0.02
+    w.run(6_000_000)
+    assert w.stopped is .None
+    assert w.s.target() > 3_000_000
+}
+
+test "no trains without repeats that can fill them, nor without video" {
+    let config = video_config()
+    config.rtx = .None
+    let s = Sender.new(0, sender_config(NORMAL))
+    let _ = s.add_stream(config)
+    assert s.send_frame(0, 0, 0, encoded(0, true, 500))
+    let first = only_video(s.poll(0))
+    let number = parse(first[0], ids_of_sender())?.header.transport_sequence ?? fail Error.Malformed
+    s.receive_rtcp(40_000, [.Transport(TransportFeedback {
+        sender: 9, media: VIDEO, base: number, count: 1, reference: 0, number: 0, arrivals: [Arrival { sequence: number, time: 0 }]
+    })])
+    assert s.estimator.probe_rate(40_000) is .Some(_)
+    assert only_video(s.poll(41_000)).is_empty() && s.probe is .None
+
+    let idle = World.new(1, RateRange { min: 300_000, start: 1_000_000, max: 90_000_000 }, 5_000_000)
+    idle.run(1_000_000)
+    idle.until = idle.now
+    idle.run(300_000)
+    let before = (idle.s.stats(0) ?? fail Error.Malformed).probes
+    idle.run(40_000_000)
+    assert (idle.s.stats(0) ?? fail Error.Malformed).probes == before
+}

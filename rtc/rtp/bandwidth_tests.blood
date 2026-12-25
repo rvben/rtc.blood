@@ -1,0 +1,295 @@
+namespace rtc.rtp
+
+priv const RANGE: RateRange = RateRange { min: 100_000, start: 1_000_000, max: 50_000_000 }
+
+/// A queue in front of a link, without any protocol: packets of 1000 bytes at the target rate or
+/// at `most`, whichever is lower.
+priv struct Pipe {
+    e: Estimator
+    log: ArrivalLog
+    now: u64
+    free_at: u64
+    capacity: u64
+    most: u64
+    /// Packets on their way, by arrival.
+    flying: std.VecDeque<(u16, u64)>
+    /// Feedback on its way.
+    returning: std.VecDeque<(u64, TransportFeedback)>
+    dice: std.rand.Rng
+    loss: f64
+    longest_queue: u64
+    /// Extra time on the way.
+    detour: u64
+    /// Whether trains go out when the estimator wants them, and how many did.
+    trains: bool
+    count: u64
+}
+
+priv fn Pipe.new(seed: u64, range: RateRange, capacity: u64) -> Pipe {
+    Pipe {
+        e: Estimator.new(range), log: ArrivalLog.new(), now: 1_000_000, free_at: 0, capacity, most: 1_000_000_000
+        flying: std.VecDeque.new(), returning: std.VecDeque.new(), dice: std.rand.seeded(seed), loss: 0.0, longest_queue: 0, detour: 0, trains: false, count: 0
+    }
+}
+
+/// One packet onto the link.
+priv fn Pipe.put(mut p: Pipe) {
+    let sequence = (p.e.sent(p.now, 1000) & 0xffff).to_u16()
+    let start = std.num.max(p.free_at, p.now)
+    let queue = start - p.now
+    p.longest_queue = std.num.max(p.longest_queue, queue)
+    if queue < 300_000 && p.dice.unit() >= p.loss {
+        p.free_at = start + 8_000_000_000 / p.capacity
+        p.flying.push_back((sequence, p.free_at + 20_000 + p.detour))
+    }
+}
+
+/// A train of 15 ms in groups, as the sender makes it.
+priv fn Pipe.train(mut p: Pipe, rate: u64) {
+    p.e.probe_starts(p.now)
+    p.count += 1
+    for _ in 0..8u64 {
+        for _ in 0..std.num.max(rate * 2000 / 8_000_000_000, 1u64) { p.put() }
+        p.now += 2000
+    }
+    p.e.probe_sent(p.now)
+}
+
+/// Lets time pass, and gives the mean target over that time.
+priv fn Pipe.run(mut p: Pipe, time: u64) -> u64 {
+    let end = p.now + time
+    p.longest_queue = 0
+    let sum = 0u64
+    let steps = 0u64
+    while p.now < end {
+        while p.flying.front() is .Some(f) {
+            if f.1 > p.now { break }
+            p.log.add(f.1, f.0)
+            let _ = p.flying.pop_front()
+        }
+        while p.log.poll(p.now, 1, 2) is .Some(f) { p.returning.push_back((p.now + 20_000, f)) }
+        while p.returning.front() is .Some(f) {
+            if f.0 > p.now { break }
+            p.e.feedback(p.now, f.1)
+            let _ = p.returning.pop_front()
+        }
+        p.e.tick(p.now)
+        if p.trains && p.e.probe_rate(p.now) is .Some(rate) { p.train(rate) }
+        p.put()
+        sum += p.e.target() / 1000
+        steps += 1
+        p.now += 8_000_000_000 / std.num.min(p.e.target(), p.most)
+    }
+    sum / steps * 1000
+}
+
+test "finds the capacity of a link and stays near it with a short queue" (seed: u64) {
+    let p = Pipe.new(seed, RANGE, 8_000_000)
+    let _ = p.run(10_000_000)
+    let mean = p.run(20_000_000)
+    assert mean > 5_500_000 && mean < 8_500_000
+    assert p.longest_queue < 150_000
+    assert p.e.loss() < 0.02
+}
+
+test "follows a link that gets slower and then faster" (seed: u64) {
+    let p = Pipe.new(seed, RANGE, 10_000_000)
+    let _ = p.run(15_000_000)
+    p.capacity = 2_000_000
+    let _ = p.run(4_000_000)
+    let low = p.run(10_000_000)
+    assert low > 1_200_000 && low < 2_200_000
+    assert p.longest_queue < 100_000
+    p.capacity = 10_000_000
+    let _ = p.run(25_000_000)
+    assert p.run(5_000_000) > 5_000_000
+}
+
+test "a path that becomes longer costs some rate for a moment only" (seed: u64) {
+    let p = Pipe.new(seed, RateRange { min: 100_000, start: 4_000_000, max: 5_000_000 }, 100_000_000)
+    let _ = p.run(5_000_000)
+    assert p.e.target() == 5_000_000
+    p.detour = 100_000
+    let _ = p.run(3_000_000)
+    assert p.e.target() > 1_000_000
+    let _ = p.run(30_000_000)
+    assert p.e.target() > 4_500_000
+}
+
+test "loss by chance does not lower the rate, heavy loss does" (seed: u64) {
+    let p = Pipe.new(seed, RateRange { min: 100_000, start: 4_000_000, max: 5_000_000 }, 100_000_000)
+    p.loss = 0.05
+    let _ = p.run(5_000_000)
+    assert p.e.target() > 4_500_000
+    p.loss = 0.3
+    let _ = p.run(15_000_000)
+    assert p.e.target() < 2_000_000
+    // The loss of the last window only, which has few packets at this rate. This much is heavy.
+    assert p.e.loss() > 0.1
+}
+
+test "a sender with little to send keeps its estimate" (seed: u64) {
+    let p = Pipe.new(seed, RANGE, 20_000_000)
+    let _ = p.run(10_000_000)
+    let before = p.e.target()
+    p.most = 200_000
+    let _ = p.run(20_000_000)
+    assert p.e.target() >= before * 9 / 10
+}
+
+test "never leaves the range, and reaches its top on a wide link" (seed: u64) {
+    let p = Pipe.new(seed, RateRange { min: 500_000, start: 500_000, max: 3_000_000 }, 100_000_000)
+    let _ = p.run(5_000_000)
+    assert p.e.target() == 3_000_000
+    p.capacity = 100_000
+    let _ = p.run(10_000_000)
+    assert p.e.target() == 500_000
+}
+
+test "halves the rate each second that feedback stays away" {
+    let e = Estimator.new(RANGE)
+    assert e.deadline() is .None
+    let first = e.sent(1_000_000, 1000)
+    // Nothing is known of the other side yet.
+    assert e.deadline() is .None
+    e.feedback(1_050_000, TransportFeedback {
+        sender: 1, media: 2, base: (first & 0xffff).to_u16(), count: 1, reference: 0, number: 0
+        arrivals: [Arrival { sequence: (first & 0xffff).to_u16(), time: 0 }]
+    })
+    assert e.arrived(first) && !e.arrived(first + 1)
+    // All is answered, so there is nothing to wait for.
+    assert e.deadline() is .None
+    let _ = e.sent(5_000_000, 1000)
+    let before = e.target()
+    assert e.deadline() == .Some(6_000_000)
+    e.tick(5_999_999)
+    assert e.target() == before
+    e.tick(6_000_000)
+    assert e.target() == before / 2
+    assert e.deadline() == .Some(7_000_000)
+    e.tick(6_500_000)
+    assert e.target() == before / 2
+}
+
+test "arbitrary feedback never traps and keeps the target in its range" (seed: u64, mut t: std.Tape) {
+    let e = Estimator.new(RANGE)
+    let now = 1_000_000u64
+    for _ in 0..40 {
+        now += t.pick(400_000)
+        for _ in 0..t.pick(8) { let _ = e.sent(now, t.pick(1500)) }
+        if t.bool() {
+            let count = t.pick(12)
+            let base = nth((e.next & 0xffff).to_u16(), 0x1_0000 - t.pick(20))
+            let arrivals: Vec<Arrival> = []
+            for i in 0..count {
+                if t.bool() { arrivals.push(Arrival { sequence: nth(base, i), time: (t.pick(0x3fff_ffff) * 1000).to_i64() }) }
+            }
+            e.feedback(now, TransportFeedback { sender: 1, media: 2, base, count: count.to_u16(), reference: 0, number: 0, arrivals })
+        } else {
+            e.report(now, t.pick(256).to_u8())
+        }
+        e.set_rtt(t.pick(3_000_000))
+        e.tick(now)
+        match t.pick(8) {
+            0 => e.probe_starts(now)
+            1 => e.probe_sent(now)
+            2 => e.set_cap(.Some((t.pick(100_000_000)).to_f64()))
+            3 => e.set_cap(.None)
+            _ => {}
+        }
+        if e.probe_rate(now) is .Some(rate) { assert rate >= RANGE.min && rate <= RANGE.max * 2 }
+        assert e.target() >= RANGE.min && e.target() <= RANGE.max
+    }
+}
+
+test "trains find a wide link within a second" (seed: u64) {
+    let p = Pipe.new(seed, RANGE, 200_000_000)
+    p.trains = true
+    let _ = p.run(1_000_000)
+    assert p.e.target() == RANGE.max
+    // At the top there is nothing more to find.
+    let count = p.count
+    let _ = p.run(5_000_000)
+    assert p.count == count && p.e.probe_due() is .None
+}
+
+test "a train that the link stretches tells what it carries" (seed: u64) {
+    let p = Pipe.new(seed, RANGE, 8_000_000)
+    p.trains = true
+    let _ = p.run(1_500_000)
+    assert p.e.target() > 5_000_000 && p.e.target() < 9_000_000
+    let mean = p.run(20_000_000)
+    assert mean > 5_500_000 && mean < 8_500_000
+    assert p.longest_queue < 150_000
+}
+
+test "trains become rare when they find nothing, and find a link that got faster" (seed: u64) {
+    let p = Pipe.new(seed, RANGE, 4_000_000)
+    p.trains = true
+    let _ = p.run(5_000_000)
+    let count = p.count
+    let _ = p.run(60_000_000)
+    assert p.count - count < 25
+    p.capacity = 40_000_000
+    let _ = p.run(12_000_000)
+    assert p.e.target() > 25_000_000
+}
+
+/// Feedback that `count` packets from `first` on arrived, a millisecond apart.
+priv fn all_arrived(first: u64, count: u64) -> TransportFeedback {
+    let arrivals: Vec<Arrival> = []
+    for i in 0..count { arrivals.push(Arrival { sequence: ((first + i) & 0xffff).to_u16(), time: (i * 1000).to_i64() }) }
+    TransportFeedback { sender: 1, media: 2, base: (first & 0xffff).to_u16(), count: count.to_u16(), reference: 0, number: 0, arrivals }
+}
+
+test "news of a train that stays away does not hold up the next one" {
+    let e = Estimator.new(RANGE)
+    // Before the first feedback nobody knows whether the other side sends any.
+    assert e.probe_rate(1_000_000) is .None && e.probe_due() is .None
+    let first = e.sent(1_000_000, 1000)
+    e.feedback(1_050_000, all_arrived(first, 1))
+    assert e.probe_rate(1_050_000) == .Some(3_000_000)
+    e.probe_starts(1_050_000)
+    for i in 0..8u64 { let _ = e.sent(1_050_000 + i * 2000, 1000) }
+    e.probe_sent(1_065_000)
+    assert e.probe_rate(1_070_000) is .None && e.probe_due() is .None
+    // Only the first half ever comes back.
+    e.feedback(1_100_000, all_arrived(first + 1, 4))
+    assert e.probe_due() is .None
+    e.feedback(2_100_000, all_arrived(first + 4, 1))
+    assert e.probe_due() is .Some(_)
+}
+
+test "a cap holds the estimate and the trains, and can go again" (seed: u64) {
+    let p = Pipe.new(seed, RANGE, 200_000_000)
+    p.trains = true
+    p.e.set_cap(.Some(3_000_000.0))
+    let _ = p.run(3_000_000)
+    assert p.e.target() == 3_000_000 && p.e.probe_due() is .None
+    p.e.set_cap(.None)
+    let _ = p.run(2_000_000)
+    assert p.e.target() == RANGE.max
+}
+
+test "after a sudden drop the queue is gone within a second and a half" (seed: u64) {
+    let p = Pipe.new(seed, RateRange { min: 300_000, start: 5_000_000, max: 100_000_000 }, 20_000_000)
+    p.trains = true
+    let _ = p.run(10_000_000)
+    p.capacity = 5_000_000
+    let _ = p.run(1_500_000)
+    let mean = p.run(5_000_000)
+    assert p.longest_queue < 100_000
+    assert mean > 3_000_000 && mean < 5_500_000
+}
+
+test "eases to a tenth, below the range, and comes back" (seed: u64) {
+    let p = Pipe.new(seed, RateRange { min: 1_000_000, start: 2_000_000, max: 4_000_000 }, 100_000_000)
+    let _ = p.run(3_000_000)
+    assert p.e.target() == 4_000_000
+    p.e.ease()
+    assert p.e.target() == 400_000
+    let _ = p.run(1_000_000)
+    assert p.e.target() < 1_000_000
+    let _ = p.run(5_000_000)
+    assert p.e.target() == 4_000_000
+}

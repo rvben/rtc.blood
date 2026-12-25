@@ -1,0 +1,98 @@
+namespace rtc.sdp
+
+priv const PRINT: str = "sha-256 29:E2:1C:3B:4B:9F:81:E6:B8:5C:F4:A5:A8:D8:73:04:BB:05:2F:70:9F:04:A9:0E:05:E9:26:33:E8:70:88:A2"
+
+/// Modelled on the answer B1 in RFC 9429 section 7.2, with a video section.
+priv fn answer() -> str {
+    let lines = [
+        "v=0", "o=- 7729291447651054566 1 IN IP4 0.0.0.0", "s=-", "t=0 0", "a=ice-options:trickle ice2", "a=group:BUNDLE a1 v1 d1"
+        "m=audio 9 UDP/TLS/RTP/SAVPF 96 0", "c=IN IP4 0.0.0.0", "a=mid:a1", "a=recvonly", "a=rtpmap:96 opus/48000/2", "a=rtpmap:0 PCMU/8000"
+        "a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid", "a=ice-ufrag:7sFv", "a=ice-pwd:dOTZKZNVlO9RSGsEGM63JXT2", "a=fingerprint:${PRINT}"
+        "a=setup:active", "a=rtcp-mux", "a=candidate:1 1 udp 2113929471 203.0.113.200 10200 typ host"
+        "m=video 9 UDP/TLS/RTP/SAVPF 100 101", "c=IN IP4 0.0.0.0", "a=mid:v1", "a=recvonly", "a=rtpmap:100 H264/90000", "a=rtpmap:101 rtx/90000"
+        "a=fmtp:101 apt=100", "a=fmtp:100 level-asymmetry-allowed=1; packetization-mode=1;profile-level-id=42e01f", "a=rtcp-fb:100 nack", "a=rtcp-fb:* transport-cc"
+        "a=ssrc-group:FID 1366781083 1366781084", "a=ssrc:1366781083 cname:x"
+        "m=application 9 UDP/DTLS/SCTP webrtc-datachannel", "c=IN IP4 0.0.0.0", "a=mid:d1", "a=sctp-port:5000", "a=max-message-size:262144"
+    ]
+    let out = ""
+    for l in lines { out = "${out}${l}\r\n" }
+    out
+}
+
+test "SDP: reads an answer" {
+    let .Some(d) = parse(answer()) else {
+        std.test.fail_msg("refused")
+        return
+    }
+    assert d.credentials.ufrag == "7sFv" && d.credentials.pwd == "dOTZKZNVlO9RSGsEGM63JXT2"
+    assert d.setup == Setup.Active && rtc.dtls.fingerprint_text(d.fingerprint) == PRINT
+    assert d.candidates.len() == 1 && d.sections.len() == 3
+    let audio = d.sections[0].clone()
+    assert audio.kind == Kind.Audio && audio.mid == "a1" && audio.direction == Direction.ReceiveOnly && !audio.rejected
+    assert audio.extension("urn:ietf:params:rtp-hdrext:sdes:mid") == .Some(1)
+    assert audio.codec(96) is .Some(opus) && opus.is("OPUS") && opus.clock == 48_000 && opus.channels == 2
+    let video = d.sections[1].clone()
+    assert video.codec(100) is .Some(h) && h.feedback == ["nack", "transport-cc"] && h.parameter("packetization-mode") == .Some("1") && h.parameter("mode") is .None
+    assert video.codec(101) is .Some(rtx) && rtx.parameter("apt") == .Some("100")
+    assert video.ssrc == .Some(1_366_781_083) && video.rtx_ssrc == .Some(1_366_781_084)
+    assert d.sections[2].kind == Kind.Data && d.sections[2].sctp_port == 5000 && d.sections[2].max_message == 262_144
+}
+
+test "SDP: refuses descriptions that we cannot connect with" {
+    let good = answer()
+    assert parse(good) is .Some(_)
+    let changes = [
+        ("a=group:BUNDLE a1 v1 d1\r\n", "")
+        ("a=group:BUNDLE a1 v1 d1", "a=group:BUNDLE a1 v1")
+        ("a=mid:v1", "a=mid:a1")
+        ("a=ice-pwd:dOTZKZNVlO9RSGsEGM63JXT2", "a=ice-pwd:short")
+        ("a=fingerprint:sha-256", "a=fingerprint:sha-1")
+        ("a=setup:active", "a=setup:other")
+        ("RTP/SAVPF 96 0", "RTP/SAVPF 96 200")
+        ("m=video 9 UDP/TLS/RTP/SAVPF", "m=video 9 RTP/AVP")
+        ("a=sctp-port:5000", "a=sctp-port:70000")
+        ("v=0", "v=1")
+    ]
+    for (from, to) in changes {
+        let bad = good.replace(from, to)
+        assert bad != good
+        if parse(bad) is .Some(_) { std.test.fail_msg("accepted ${to}") }
+    }
+}
+
+test "SDP: a rejected section stays in place" {
+    let text = answer().replace("a=group:BUNDLE a1 v1 d1", "a=group:BUNDLE a1 d1").replace("m=video 9 ", "m=video 0 ")
+    assert parse(text) is .Some(d) && d.sections.len() == 3 && d.sections[1].rejected && !d.sections[2].rejected
+}
+
+test "SDP: our own description reads back the same" {
+    let .Some(d) = parse(answer()) else {
+        std.test.fail_msg("refused")
+        return
+    }
+    let .Some(again) = parse(d.text(4_611_686_018_427_387_904, 2)) else {
+        std.test.fail_msg("our own text was refused")
+        return
+    }
+    assert again.credentials == d.credentials && again.fingerprint == d.fingerprint && again.setup == d.setup
+    assert again.sections == d.sections
+    assert again.candidates.len() == 1 && again.candidates[0].addr == d.candidates[0].addr
+}
+
+test "SDP: arbitrary text never traps" (seed: u64, mut t: std.Tape) {
+    assert parse(answer()) is .Some(_)
+    let text: Vec<u8> = []
+    text.push_bytes(std.bytes.of_str(answer()))
+    for _ in 0..t.pick(6) { text[t.pick(text.len())] = t.pick(128).to_u8() }
+    if t.pick(4) == 0 { text.truncate(t.pick(text.len())) }
+    // Moves a piece somewhere else, so that lines appear in unusual places.
+    if text.len() > 0 && t.pick(3) == 0 {
+        let from = t.pick(text.len())
+        let piece = text[from..std.num.min(text.len(), from + 1 + t.pick(200))].to_vec()
+        text.push_bytes(piece)
+    }
+    if parse(std.bytes.to_str(text)?) is .Some(d) {
+        // What we accept, we can write.
+        let _ = d.text(1, 1)
+    }
+}

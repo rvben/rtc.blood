@@ -1,0 +1,143 @@
+/// The connection with a browser, set up with an offer and an answer. The page returns every binary
+/// message, and reports what it showed.
+namespace interop
+
+/// How long the browser gets to show the last frames.
+priv const SETTLE: u64 = 500_000
+priv const CLOCK_INTERVAL: u64 = 100_000
+
+/// How far the clock of the page is ahead of ours, from the exchange that took the least time.
+struct Clock { sent: u64, best: Option<u64>, ours: u64, theirs: u64 }
+
+fn Clock.answer(mut c: Clock, now: u64, theirs: u64) {
+    let took = now - c.sent
+    if c.best is .Some(b) { if b <= took { return } }
+    c.best = .Some(took)
+    c.ours = c.sent + took / 2
+    c.theirs = theirs
+}
+
+/// Our time for a time of the page.
+fn Clock.convert(c: Clock, theirs: u64) -> Option<u64> {
+    if c.best is .None || theirs + c.ours < c.theirs { return .None }
+    .Some(theirs + c.ours - c.theirs)
+}
+
+fn with_browser(page: str, path: str) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, rtc.crypto.Primitives } fails { Failed, std.sys.IoError, std.os.Errno, rtc.crypto.Error, std.Malformed, std.Overflow, rtc.sctp.Refused, rtc.peer.Refusal } {
+    let clip = Clip.read(path)?
+    let html = std.sys.Fs.read_regular_bounded(page, 1_048_576)?
+    let (config, _) = identity(true)?
+    let peer = rtc.peer.Peer.new(micros(), config, random_seed()?)?
+    let addresses: Vec<std.sys.IpAddr> = []
+    for a in std.sys.Net.local_addrs()? { if a.octets()[0] != 127 { addresses.push(.V4(a)) } }
+    // Last, for when a firewall refuses what comes in over the others. Firefox does not use it.
+    addresses.push(std.sys.SocketAddr.localhost(0).ip())
+    let endpoint = Endpoint.open(addresses)?
+    defer Endpoint.close(move endpoint)
+    endpoint.offer_to(mut peer)
+    let offer = peer.offer([.H264High, .H264ConstrainedHigh, .H264Baseline], true)?
+    let answer = exchange_with_page(html.to_str()?, offer, micros() + 2 * LIMIT)?
+
+    let start = micros()
+    let accepted = peer.accept(start, answer)?
+    let stream = accepted.video ?? fail Failed { why: "the browser refused the video" }
+    say("format ${accepted.format}, sound ${accepted.audio is .Some(_)}")?
+
+    let sending = messages()
+    let echo: Option<u16> = .None
+    let answered = 0u64
+    let clock = Clock { sent: 0, best: .None, ours: 0, theirs: 0 }
+    let waiting = false
+    let times: Vec<u64> = []
+    let first = 0u64
+    let asked = false
+    let report: Option<str> = .None
+    while report is .None {
+        let now = micros()
+        if now > start + LIMIT { fail Failed { why: "after 30 seconds ${times.len()} frames were sent and ${answered} messages came back; ${peer.stats()}" } }
+        let next = now + CLOCK_INTERVAL
+        if peer.is_connected() {
+            if first == 0 { first = now }
+            let sent = times.len()
+            if sent < clip.frames.len() {
+                if now >= first + sent * FRAME_TIME {
+                    if !peer.send_frame(now, stream, now, clip.frame(sent))? { fail Failed { why: "frame ${sent} was not taken" } }
+                    times.push(now)
+                }
+                next = std.num.min(next, first + times.len() * FRAME_TIME)
+            }
+            if echo is .Some(channel) {
+                if !waiting && now >= clock.sent + CLOCK_INTERVAL && answered == sending.len() {
+                    clock.sent = now
+                    waiting = true
+                    peer.send_message(now, channel, .Text, std.bytes.of_str("clock"))?
+                }
+                if !asked && times.len() == clip.frames.len() && answered == sending.len() && now >= times[times.len() - 1] + SETTLE {
+                    asked = true
+                    peer.send_message(now, channel, .Text, std.bytes.of_str("report"))?
+                }
+            }
+        }
+        endpoint.turn(mut peer, next)?
+        while peer.poll_event() is .Some(e) {
+            match e {
+                .Connected => say("connected after ${micros() - start} us")?
+                .Media(.Stopped(why)) => fail Failed { why: "the sender stopped: ${why}" }
+                .Data(.Connected) => { let _ = peer.open_channel(micros(), rtc.sctp.Settings { label: "echo" })? }
+                .Data(.Opened { channel }) => {
+                    echo = .Some(channel)
+                    for m in sending { peer.send_message(micros(), channel, .Binary, m)? }
+                }
+                .Data(.Message { channel: _, kind: .Text, data }) => {
+                    let text = std.bytes.to_str(data)?
+                    if text.starts_with("clock ") {
+                        clock.answer(micros(), std.text.parse_u64(value(text, "clock")?)?)
+                        waiting = false
+                    } else { report = .Some(text.clone()) }
+                }
+                .Data(.Message { channel: _, kind: .Binary, data }) => {
+                    if answered >= sending.len() || data != sending[answered] { fail Failed { why: "message ${answered} came back different" } }
+                    answered += 1
+                }
+                .Data(.Ended { reason }) => fail Failed { why: "the data channels ended: ${reason}" }
+                .Failed(why) => fail Failed { why: "the connection failed: ${why}, ${peer.stats()}" }
+                .Closed => fail Failed { why: "the browser closed the connection" }
+                _ => ()
+            }
+        }
+    }
+    say("rtt ${peer.rtt(micros())} us, target ${peer.target()}, sent ${peer.sent(stream)}")?
+    peer.close(micros())?
+    endpoint.flush(mut peer)
+    let .Some(text) = report else { return }
+    judge(text, times, clock)?
+}
+
+/// Checks what the page says that it showed.
+priv fn judge(report: str, times: [u64], clock: Clock) needs { std.sys.Stdio } fails { Failed, std.sys.IoError, std.Malformed, std.Overflow } {
+    let delays: Vec<u64> = []
+    let shown = 0u64
+    let last = 0u64
+    for line in report.split("\n") {
+        if !line.starts_with("frame ") {
+            if line != "report" && !line.is_empty() { say("  ${line}")? }
+            continue
+        }
+        let rest = line[6..line.len()]
+        let gap = std.text.find(rest, " ") ?? fail std.Malformed { at: 0 }
+        let number = std.text.parse_u64(rest[0..gap]) ?? fail Failed { why: "a shown picture has no readable number" }
+        if number >= times.len() { fail Failed { why: "the page showed frame ${number}, which was not sent" } }
+        // A browser may show one frame twice, but never an older one.
+        if number < last { fail Failed { why: "frame ${number} was shown after ${last}" } }
+        last = number
+        shown += 1
+        let at = clock.convert(std.text.parse_u64(rest[gap + 1..rest.len()])?) ?? fail Failed { why: "the page did not tell its time" }
+        if at > times[number] { delays.push(at - times[number]) }
+    }
+    let decoded = std.text.parse_u64(value(report, "decoded")?)?
+    if decoded != times.len() { fail Failed { why: "the browser decoded ${decoded} of ${times.len()} frames" } }
+    if delays.is_empty() { fail Failed { why: "no frame was shown" } }
+    delays.sort()
+    say("all messages came back, ${decoded} frames were decoded and ${shown} seen by the page")?
+    say("from sending to showing took ${delays[delays.len() / 2]} us (median), ${delays[delays.len() * 99 / 100]} us (99%)")?
+}

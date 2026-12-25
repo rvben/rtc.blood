@@ -1,0 +1,708 @@
+/// Sends the streams of one transport.
+///
+/// All streams share one estimate of the bandwidth and one pacer. Video goes out in small groups, at
+/// most one each 2 ms, so that a large frame does not overrun the queues on the path. Audio goes
+/// first and does not wait.
+namespace rtc.rtp
+
+pub struct SenderConfig {
+    pub ids: ExtensionIds
+    /// The largest RTP packet after encryption, without the IP and UDP headers.
+    pub max_packet: u64
+    /// What encryption, UDP and IP add to each packet. Counts for the bandwidth.
+    pub overhead: u64
+    pub rate: RateRange
+    /// The canonical name for the source descriptions.
+    pub cname: str
+}
+
+pub struct StreamConfig {
+    pub codec: Codec
+    pub payload_type: u8
+    pub clock_rate: u32
+    pub ssrc: u32
+    pub rtx: Option<Rtx>
+    /// The media stream identification. Empty when it is not used.
+    pub mid: Vec<u8>
+    /// Random numbers to start with (RFC 3550 section 5.1).
+    pub first_sequence: u16
+    pub first_timestamp: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    /// The receiver cannot go on without a new keyframe of this stream.
+    KeyframeNeeded(u64)
+    /// What the encoders may produce together, in bits per second, with all overhead.
+    TargetBitrate(u64)
+    /// All packets of a video frame went out: the first at `first`, the last at `last`. `timestamp`
+    /// is the one in its packets, which the receiver reports with the frame.
+    FrameSent { stream: u64, timestamp: u32, first: u64, last: u64 }
+    /// Sending has stopped. `resume` starts it again, for example on a new path.
+    Stopped(StopReason)
+}
+
+pub struct Outgoing {
+    pub rtcp: bool
+    /// The packet before encryption.
+    pub bytes: Vec<u8>
+}
+
+@derive(Copy, Eq, Show, Default)
+pub struct StreamStats {
+    pub frames: u64
+    /// Frames that were left out because too much was waiting.
+    pub refused: u64
+    pub packets: u64
+    /// Payload bytes, as in the sender report.
+    pub octets: u64
+    /// Packets that were sent again, also the ones that `probes` counts.
+    pub repairs: u64
+    /// Packets that were sent again only to find out what the path carries.
+    pub probes: u64
+    pub keyframe_requests: u64
+}
+
+/// Packets that can be sent again. At 150 Mbit/s this is half a second.
+priv const HISTORY: u64 = 8192
+priv const AUDIO_HISTORY: u64 = 64
+/// Packets that can wait in the queue. Smaller than the history, which holds their contents.
+priv const MAX_QUEUE: u64 = 6000
+priv const MAX_REPAIRS: u64 = 2000
+pub const MAX_STREAMS: u64 = 16
+/// The time between two groups of packets, in microseconds.
+priv const GROUP: u64 = 2000
+/// How much of the time in between a late call may catch up on.
+priv const MAX_CATCH_UP: u64 = 10_000
+/// A train takes this long, and this many groups.
+priv const PROBE_TIME: u64 = 15_000
+priv const PROBE_GROUPS: u32 = 7
+/// No train goes out when the last frame is longer ago than this.
+priv const PROBE_AFTER: u64 = 100_000
+/// How many of the last packets go again, in turn.
+priv const PROBE_PACKETS: u64 = 64
+/// Video that waits longer than this after congestion comes too late to be of use.
+priv const LATE: u64 = 100_000
+/// A second keyframe request within this time asks for the same keyframe.
+priv const REQUEST_SPACING: u64 = 100_000
+/// The part of the rate at which the breaker acts that is used.
+priv const BREAKER_MARGIN: f64 = 0.7
+/// How often the last packet is sent again when nothing tells that it arrived.
+priv const TAIL_TRIES: u32 = 3
+
+priv struct Stored {
+    sequence: u64
+    timestamp: u32
+    marker: bool
+    payload: Vec<u8>
+}
+
+@derive(Copy)
+priv struct Queued { stream: u64, sequence: u64, repair: bool, size: u64 }
+
+/// A train of packets that is going out, to see what the path carries. Media goes first. Packets
+/// from before go again when that runs out.
+@derive(Copy)
+priv struct Probe { rate: u64, since: u64, groups: u32, stream: u64, back: u64 }
+
+/// The last packet of a frame, after which nothing more was sent. A loss there leaves no gap that
+/// the receiver could see.
+@derive(Copy)
+priv struct Tail { sequence: u64, transport: u64, at: u64, tries: u32 }
+
+priv struct Stream {
+    config: StreamConfig
+    history: Vec<Option<Stored>>
+    /// When the packet in the same place of `history` was last sent. `.None` while it waits.
+    sent: Vec<Option<u64>>
+    next: u64
+    next_repair: u16
+    intra_number: Option<u8>
+    keyframe_at: Option<u64>
+    /// Frames were left out, so only a keyframe can follow.
+    broken: bool
+    /// The packets before this one belong to the keyframe that came after frames were left out. A
+    /// next one would be as large, so leaving this one out as well would only stop the picture.
+    fresh: u64
+    /// Packets before this one are of no use any more.
+    useful: u64
+    limit: Option<RateLimit>
+    tail: Option<Tail>
+    /// When the first packet of the frame that is going out was sent.
+    begun: Option<u64>
+    breaker: Breaker
+    stats: StreamStats
+}
+
+pub struct Sender {
+    config: SenderConfig
+    streams: Vec<Stream>
+    estimator: Estimator
+    audio: std.VecDeque<Queued>
+    repairs: std.VecDeque<Queued>
+    video: std.VecDeque<Queued>
+    /// Bytes in `repairs` and `video`.
+    waiting: u64
+    /// Bytes that may go out now. Negative after a group that was larger.
+    credit: i64
+    refilled: u64
+    next_group: u64
+    clock: ReportClock
+    feedback: Vec<Rtcp>
+    events: std.VecDeque<Event>
+    announced: u64
+    /// The estimate of the receiver, when it sends one.
+    remote_estimate: Option<u64>
+    rtt: Option<u64>
+    probe: Option<Probe>
+    /// The stream that last sent a whole video frame, and when.
+    filmed: Option<(u64, u64)>
+    stopped: bool
+}
+
+pub fn Sender.new(now: u64, move config: SenderConfig) -> Sender {
+    let estimator = Estimator.new(config.rate)
+    let start = estimator.target()
+    Sender {
+        config, streams: [], estimator, audio: std.VecDeque.new(), repairs: std.VecDeque.new(), video: std.VecDeque.new()
+        waiting: 0, credit: 1, refilled: now, next_group: now, clock: ReportClock.new(now, now), feedback: []
+        events: std.VecDeque.new(), announced: start, remote_estimate: .None, rtt: .None, probe: .None, filmed: .None, stopped: false
+    }
+}
+
+/// Adds a stream and gives its number. `.None` when there are too many.
+pub fn Sender.add_stream(mut s: Sender, move config: StreamConfig) -> Option<u64> {
+    if s.streams.len() >= MAX_STREAMS { return .None }
+    let history: Vec<Option<Stored>> = []
+    let sent: Vec<Option<u64>> = []
+    for _ in 0..(if config.codec == .Opus { AUDIO_HISTORY } else { HISTORY }) {
+        history.push(.None)
+        sent.push(.None)
+    }
+    let next = 0x1_0000 + config.first_sequence.to_u64()
+    s.clock = ReportClock.new(s.clock.deadline(), s.clock.deadline() + config.ssrc.to_u64())
+    s.streams.push(Stream {
+        config, history, sent, next, next_repair: 0, intra_number: .None, keyframe_at: .None, broken: false, fresh: next, useful: next, limit: .None, tail: .None, begun: .None
+        breaker: Breaker.new()
+        stats: StreamStats { frames: 0, refused: 0, packets: 0, octets: 0, repairs: 0, probes: 0, keyframe_requests: 0 }
+    })
+    .Some(s.streams.len() - 1)
+}
+
+pub fn Sender.stats(s: Sender, stream: u64) -> Option<StreamStats> {
+    if stream >= s.streams.len() { return .None }
+    .Some(s.streams[stream].stats)
+}
+
+/// What `add_stream` was given for a stream.
+pub fn Sender.config(s: Sender, stream: u64) -> Option<StreamConfig> {
+    if stream >= s.streams.len() { return .None }
+    .Some(s.streams[stream].config.clone())
+}
+
+/// The rate for all streams together, in bits per second, with all overhead.
+pub fn Sender.target(s: Sender) -> u64 {
+    let rate = s.estimator.target()
+    if s.remote_estimate is .Some(r) { rate = std.num.min(rate, r) }
+    let limits = 0u64
+    let all_limited = !s.streams.is_empty()
+    for x in s.streams {
+        if x.config.codec == .Opus { continue }
+        if x.limit is .Some(l) { limits += l.bitrate } else { all_limited = false }
+    }
+    if all_limited && limits > 0 { rate = std.num.min(rate, limits) }
+    std.num.max(rate, 10_000u64)
+}
+
+/// The share of packets that is lost, from 0 to 1.
+pub fn Sender.loss(s: Sender) -> f64 { s.estimator.loss() }
+
+/// The round-trip time from the receiver reports, in microseconds.
+pub fn Sender.rtt(s: Sender) -> Option<u64> { s.rtt }
+
+/// Sets the round-trip time, for example the one that ICE measures.
+pub fn Sender.set_rtt(mut s: Sender, rtt: u64) {
+    s.rtt = .Some(rtt)
+    s.estimator.set_rtt(rtt)
+}
+
+/// How long the waiting video takes to go out, in microseconds. An encoder that sees this grow
+/// should skip a frame.
+pub fn Sender.queue_time(s: Sender) -> u64 { s.waiting * 8_000_000 / pace(s) }
+
+/// The rate of the pacer. Above the target, so that a frame is through before the next one comes.
+/// Not after congestion: the queue on the path only drains when what goes out stays below the target.
+priv fn pace(s: Sender) -> u64 {
+    if s.probe is .Some(p) { return p.rate }
+    if s.estimator.is_draining() { s.target() } else { s.target() * 5 / 2 }
+}
+
+/// The most payload in one packet, so that it also fits as a retransmission and with all extensions.
+priv fn max_payload(s: Sender, stream: u64) -> u64 {
+    // The RTP header, the extension header, four extensions with two bytes each of their own, up to
+    // three bytes of padding, the original sequence number, and the authentication tag.
+    let fixed = 12 + 4 + (2 + s.streams[stream].config.mid.len()) + 4 + 5 + 5 + 3 + 2 + 16
+    if s.config.max_packet > fixed + MIN_PAYLOAD { s.config.max_packet - fixed } else { MIN_PAYLOAD }
+}
+
+/// Queues one encoded frame that was captured at `captured`. False when it was not taken: the
+/// stream does not exist, sending has stopped, or too much waits. After a refused video frame the
+/// next one has to be a keyframe. After congestion the sender may leave out frames that it took. It
+/// then asks for a keyframe, and leaves out all before that too.
+pub fn Sender.send_frame(mut s: Sender, now: u64, stream: u64, captured: u64, frame: [u8]) -> bool {
+    if stream >= s.streams.len() || s.stopped { return false }
+    let audio = s.streams[stream].config.codec == .Opus
+    let payloads = packetize(s.streams[stream].config.codec, frame, max_payload(s, stream))
+    if payloads.is_empty() { return false }
+    if s.streams[stream].broken {
+        if !is_keyframe(s.streams[stream].config.codec, payloads) {
+            s.streams[stream].stats.refused += 1
+            return true
+        }
+        s.streams[stream].broken = false
+        s.streams[stream].fresh = s.streams[stream].next + payloads.len()
+    }
+    let queued = if audio { s.audio.len() } else { s.video.len() }
+    if queued + payloads.len() > (if audio { AUDIO_HISTORY / 2 } else { MAX_QUEUE }) {
+        s.streams[stream].stats.refused += 1
+        return false
+    }
+    if !audio && s.video.is_empty() && s.repairs.is_empty() {
+        // The pacer was idle. The first group goes out at once.
+        if s.probe is .None {
+            s.credit = std.num.min(s.credit + earned(s, now), (pace(s) * GROUP / 8_000_000).to_i64() + 1)
+            s.refilled = now
+            s.next_group = std.num.max(s.next_group, now)
+        }
+    }
+    let timestamp = timestamp_at(s.streams[stream].config, captured)
+    let left = payloads.len()
+    for p in payloads {
+        left -= 1
+        let sequence = s.streams[stream].next
+        let size = p.len() + 20 + s.config.overhead
+        let slots = s.streams[stream].history.len()
+        s.streams[stream].history[sequence % slots] = .Some(Stored {
+            sequence, timestamp, marker: left == 0 && !audio, payload: p.clone()
+        })
+        s.streams[stream].sent[sequence % slots] = .None
+        s.streams[stream].next += 1
+        let q = Queued { stream, sequence, repair: false, size }
+        if audio { s.audio.push_back(q) } else {
+            s.waiting += size
+            s.video.push_back(q)
+        }
+    }
+    s.streams[stream].tail = .None
+    s.streams[stream].stats.frames += 1
+    true
+}
+
+/// Whether the receiver can start with this frame.
+priv fn is_keyframe(codec: Codec, payloads: Vec<Vec<u8>>) -> bool {
+    let a = Assembler.new(codec)
+    for p in payloads { if (try a.push(p)) is .Err(_) { return false } }
+    let .Ok(frame) = try a.finish() else { return false }
+    frame.keyframe
+}
+
+/// The RTP timestamp of a frame that was captured at `time`.
+pub fn timestamp_at(c: StreamConfig, time: u64) -> u32 {
+    advance(c.first_timestamp, clock_ticks(time, c.clock_rate))
+}
+
+/// Bytes that the pacer earned since the last time.
+priv fn earned(s: Sender, now: u64) -> i64 {
+    let time = std.num.min(now - std.num.min(s.refilled, now), MAX_CATCH_UP)
+    (pace(s) * time / 8_000_000).to_i64()
+}
+
+/// The packets to send now, in order, ready to be encrypted. Then see `deadline`.
+pub fn Sender.poll(mut s: Sender, now: u64) -> Vec<Outgoing> {
+    let out: Vec<Outgoing> = []
+    if !s.stopped {
+        for i in 0..s.streams.len() {
+            if s.streams[i].breaker.tick(now) is .Some(why) { stop(mut s, why) }
+        }
+    }
+    if s.stopped { return out }
+    s.estimator.tick(now)
+    while s.audio.pop_front() is .Some(q) { emit(mut s, now, q, mut out) }
+    check_tails(mut s, now)
+    if s.estimator.is_draining() && s.queue_time() > LATE && has_old(s) { start_afresh(mut s, now) }
+    begin_probe(mut s, now)
+    if s.probe is .Some(_) || !s.video.is_empty() || !s.repairs.is_empty() { release(mut s, now, mut out) }
+    if s.streams.any({ x => x.stats.packets > 0 }) && s.clock.due(now) { report(mut s, now) }
+    if !s.feedback.is_empty() {
+        let bytes: Vec<u8> = []
+        for p in s.feedback { write_rtcp(mut bytes, p) }
+        s.feedback.clear()
+        out.push(Outgoing { rtcp: true, bytes })
+    }
+    announce(mut s)
+    out
+}
+
+/// Whether video waits that a new keyframe can replace.
+priv fn has_old(s: Sender) -> bool {
+    let .Some(q) = s.video.front() else { return false }
+    q.sequence >= s.streams[q.stream].fresh
+}
+
+/// Leaves out all video that waits. What comes after it cannot be decoded without it, so the encoder
+/// has to make a keyframe.
+priv fn start_afresh(mut s: Sender, now: u64) {
+    for i in 0..s.streams.len() {
+        if s.streams[i].config.codec == .Opus { continue }
+        // The numbers of packets that never went out are free again. One stays unused after a part of
+        // a frame, so that the receiver does not take that part for the whole.
+        let unsent: Option<u64> = .None
+        for n in 0..s.video.len() {
+            if s.video.get(n) is .Some(q) && q.stream == i && unsent is .None { unsent = .Some(q.sequence) }
+        }
+        let .Some(first) = unsent else { continue }
+        s.streams[i].next = if s.streams[i].begun is .Some(_) { first + 1 } else { first }
+        s.streams[i].useful = s.streams[i].next
+        s.streams[i].broken = true
+        s.streams[i].stats.refused += 1
+        s.streams[i].tail = .None
+        s.streams[i].keyframe_at = .None
+        ask_keyframe(mut s, now, i)
+    }
+    drop_waiting(mut s)
+}
+
+/// Sends the next group of video, when it is time.
+priv fn release(mut s: Sender, now: u64, mut out: Vec<Outgoing>) {
+    if now < s.next_group { return }
+    s.credit += earned(s, now)
+    s.refilled = now
+    while s.credit > 0 {
+        let q = s.repairs.pop_front() ?? s.video.pop_front() ?? filling(mut s) ?? break
+        s.waiting -= std.num.min(q.size, s.waiting)
+        s.credit -= q.size.to_i64()
+        emit(mut s, now, q, mut out)
+    }
+    let debt = if s.credit > 0 { 0 } else { (1 - s.credit).to_u64() }
+    s.next_group = now + std.num.max(GROUP, debt * 8_000_000 / pace(s) + 1)
+    let .Some(p) = s.probe else { return }
+    if now >= p.since + PROBE_TIME && p.groups + 1 >= PROBE_GROUPS {
+        s.probe = .None
+        s.estimator.probe_sent(now)
+        // The credit of the train is not for what comes after it.
+        s.credit = std.num.min(s.credit, 0)
+    } else {
+        s.probe = .Some(Probe { groups: p.groups + 1, ..p })
+    }
+}
+
+/// Starts a train when the estimate has a use for it and video has just gone out.
+priv fn begin_probe(mut s: Sender, now: u64) {
+    if s.probe is .Some(_) || s.config.ids.transport_sequence is .None { return }
+    let .Some((stream, at)) = s.filmed else { return }
+    if now > at + PROBE_AFTER || s.streams[stream].config.rtx is .None {
+        s.filmed = .None
+        return
+    }
+    let .Some(rate) = s.estimator.probe_rate(now) else { return }
+    s.probe = .Some(Probe { rate, since: now, groups: 0, stream, back: 0 })
+    s.estimator.probe_starts(now)
+    s.credit = (rate * GROUP / 8_000_000).to_i64()
+    s.refilled = now
+    s.next_group = std.num.max(std.num.min(s.next_group, now + GROUP), now)
+}
+
+/// A packet that was sent before, to fill a train. The newest ones come first: when one of them got
+/// lost, this repairs it.
+priv fn filling(mut s: Sender) -> Option<Queued> {
+    let p = s.probe?
+    let x = p.stream
+    // `poll` sends all that waits first, so everything up to `next` has been sent.
+    let sequence = s.streams[x].next - 1 - p.back
+    let again = (p.back + 1) % std.num.min(PROBE_PACKETS, s.streams[x].stats.packets)
+    s.probe = .Some(Probe { back: again, ..p })
+    let len = if s.streams[x].history[sequence % HISTORY] is .Some(h) { h.payload.len() } else { return .None }
+    s.streams[x].stats.probes += 1
+    .Some(Queued { stream: x, sequence, repair: true, size: len + 22 + s.config.overhead })
+}
+
+/// When to call `poll` next, at the latest.
+pub fn Sender.deadline(s: Sender) -> Option<u64> {
+    if s.stopped { return .None }
+    if !s.audio.is_empty() || !s.feedback.is_empty() { return .Some(0) }
+    let first: Option<u64> = .None
+    if s.probe is .Some(_) || !s.video.is_empty() || !s.repairs.is_empty() { first = .Some(s.next_group) }
+    if s.probe is .None && s.filmed is .Some(f) && s.estimator.probe_due() is .Some(at) {
+        // After that time, only a new frame makes a train possible.
+        if at <= f.1 + PROBE_AFTER { first = sooner(first, .Some(at)) }
+    }
+    first = sooner(first, s.estimator.deadline())
+    for x in s.streams {
+        first = sooner(first, x.breaker.deadline())
+        if x.tail is .Some(t) { first = sooner(first, .Some(t.at)) }
+        if x.stats.packets > 0 { first = sooner(first, .Some(s.clock.deadline())) }
+    }
+    first
+}
+
+priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(std.num.min(x, y))
+}
+
+pub fn Sender.next_event(mut s: Sender) -> Option<Event> { s.events.pop_front() }
+
+/// Writes one packet at the moment that it is sent, so that its extensions tell the true time.
+priv fn emit(mut s: Sender, now: u64, q: Queued, mut out: Vec<Outgoing>) {
+    let slot = q.sequence % s.streams[q.stream].history.len()
+    let bytes: Vec<u8> = []
+    let ids = s.config.ids
+    let transport = 0u64
+    let last = false
+    let ends: Option<u32> = .None
+    let payload_len = 0u64
+    if s.streams[q.stream].history[slot] is .Some(p) {
+        if p.sequence != q.sequence { return }
+        let c = s.streams[q.stream].config
+        let h = Header.new(c.payload_type, (q.sequence & 0xffff).to_u16(), p.timestamp, c.ssrc)
+        let original = original_bytes(h.sequence)
+        let head = original[0..0]
+        if q.repair {
+            let .Some(rtx) = c.rtx else { return }
+            h.payload_type = rtx.payload_type
+            h.ssrc = rtx.ssrc
+            h.sequence = s.streams[q.stream].next_repair
+            head = original[0..2]
+        }
+        h.marker = p.marker
+        h.mid = c.mid.clone()
+        if ids.playout_delay is .Some(_) { if !q.repair && c.codec != .Opus { h.playout_delay = .Some(NO_DELAY) } }
+        h.abs_send_time = .Some(abs_send_time_of(now))
+        h.transport_sequence = .Some((s.estimator.next & 0xffff).to_u16())
+        write_parts(mut bytes, h, ids, head, p.payload)
+        last = p.marker && q.sequence + 1 == s.streams[q.stream].next
+        if p.marker { ends = .Some(p.timestamp) }
+        payload_len = p.payload.len()
+    } else { return }
+    if ids.transport_sequence is .Some(_) { transport = s.estimator.sent(now, bytes.len() + s.config.overhead) }
+    s.streams[q.stream].sent[slot] = .Some(now)
+    let x = q.stream
+    if q.repair {
+        s.streams[x].next_repair = nth(s.streams[x].next_repair, 1)
+        s.streams[x].stats.repairs += 1
+        if s.streams[x].tail is .Some(t) {
+            if t.sequence == q.sequence { s.streams[x].tail = .Some(Tail { sequence: t.sequence, transport, at: now + tail_wait(s) * 2, tries: t.tries }) }
+        }
+    } else {
+        s.streams[x].stats.packets += 1
+        s.streams[x].stats.octets += payload_len
+        let first = s.streams[x].begun ?? now
+        s.streams[x].begun = .Some(first)
+        if ends is .Some(timestamp) {
+            s.streams[x].begun = .None
+            s.filmed = .Some((x, now))
+            tell(mut s, .FrameSent { stream: x, timestamp, first, last: now })
+        }
+        if last && s.streams[x].config.rtx is .Some(_) {
+            s.streams[x].tail = .Some(Tail { sequence: q.sequence, transport, at: now + tail_wait(s), tries: 0 })
+        }
+    }
+    s.streams[x].breaker.sending(now)
+    out.push(Outgoing { rtcp: false, bytes })
+}
+
+/// How long news of an arrival can take: a round trip, and the time that the receiver collects.
+priv fn tail_wait(s: Sender) -> u64 { std.num.clamp(s.rtt.unwrap_or(50_000) * 3 / 2, 5000u64, 500_000u64) + FEEDBACK_INTERVAL + 5000 }
+
+/// Sends the last packet again when nothing shows that it arrived. The receiver then sees what else
+/// is missing before it.
+priv fn check_tails(mut s: Sender, now: u64) {
+    for i in 0..s.streams.len() {
+        let .Some(t) = s.streams[i].tail else { continue }
+        if now < t.at { continue }
+        if s.estimator.arrived(t.transport) || t.tries >= TAIL_TRIES {
+            s.streams[i].tail = .None
+            continue
+        }
+        s.streams[i].tail = .Some(Tail { sequence: t.sequence, transport: t.transport, at: now + tail_wait(s) * 2, tries: t.tries + 1 })
+        queue_repair(mut s, now, i, t.sequence)
+    }
+}
+
+priv fn queue_repair(mut s: Sender, now: u64, stream: u64, sequence: u64) {
+    if s.repairs.len() >= MAX_REPAIRS || sequence < s.streams[stream].useful { return }
+    let slot = sequence % s.streams[stream].history.len()
+    let size = 0u64
+    if s.streams[stream].history[slot] is .Some(p) {
+        if p.sequence != sequence { return }
+        size = p.payload.len() + 22 + s.config.overhead
+        // Not when it still waits, and not again before the last one can have arrived.
+        let .Some(at) = s.streams[stream].sent[slot] else { return }
+        if now < at + std.num.min(s.rtt.unwrap_or(10_000), 500_000u64) * 3 / 4 { return }
+    } else { return }
+    s.streams[stream].sent[slot] = .Some(now)
+    if s.video.is_empty() && s.repairs.is_empty() { s.next_group = std.num.max(std.num.min(s.next_group, now + GROUP), now) }
+    s.waiting += size
+    s.repairs.push_back(Queued { stream, sequence, repair: true, size })
+}
+
+/// Queues the sender reports, each with the canonical name.
+priv fn report(mut s: Sender, now: u64) {
+    let names: Vec<Name> = []
+    let reports: Vec<Rtcp> = []
+    for x in s.streams {
+        if x.stats.packets == 0 { continue }
+        reports.push(.SenderReport {
+            ssrc: x.config.ssrc
+            info: SenderInfo {
+                ntp: ntp_of(now), rtp: timestamp_at(x.config, now)
+                packets: (x.stats.packets & 0xffff_ffff).to_u32(), octets: (x.stats.octets & 0xffff_ffff).to_u32()
+            }
+            reports: []
+        })
+        names.push(Name { ssrc: x.config.ssrc, cname: s.config.cname.clone() })
+    }
+    // A compound packet starts with a report.
+    let rest = std.mem.take(mut s.feedback)
+    for r in reports { s.feedback.push(r.clone()) }
+    s.feedback.push(.Names(names))
+    for r in rest { s.feedback.push(r.clone()) }
+}
+
+/// Takes in what the receiver says. Packets about other streams are ignored.
+pub fn Sender.receive_rtcp(mut s: Sender, now: u64, packets: Vec<Rtcp>) {
+    for p in packets {
+        match p {
+            .SenderReport { reports } => { for b in reports { heard(mut s, now, b) } }
+            .ReceiverReport { reports } => { for b in reports { heard(mut s, now, b) } }
+            .Transport(f) => s.estimator.feedback(now, f)
+            .Nack { media, lost } => {
+                let .Some(i) = stream_of(s, media) else { continue }
+                if s.streams[i].config.rtx is .None { continue }
+                for n in lost {
+                    if extend(s.streams[i].next - 1, n) is .Some(full) { if full < s.streams[i].next { queue_repair(mut s, now, i, full) } }
+                }
+            }
+            .PictureLoss { media } => { if stream_of(s, media) is .Some(i) { ask_keyframe(mut s, now, i) } }
+            .IntraRequest { requests } => {
+                for q in requests {
+                    let .Some(i) = stream_of(s, q.ssrc) else { continue }
+                    // The same number is the same request, sent again (RFC 5104 section 4.3.1.1).
+                    if s.streams[i].intra_number == .Some(q.number) { continue }
+                    s.streams[i].intra_number = .Some(q.number)
+                    ask_keyframe(mut s, now, i)
+                }
+            }
+            .LimitRequest { sender, limits } => {
+                for l in limits {
+                    let .Some(i) = stream_of(s, l.ssrc) else { continue }
+                    s.streams[i].limit = .Some(RateLimit { ssrc: sender, bitrate: std.num.max(l.bitrate, 10_000u64), overhead: l.overhead })
+                    if s.feedback.len() < 32 {
+                        // Tells who set the limit that is now in force (RFC 5104 section 4.2.2).
+                        s.feedback.push(.LimitNotice { sender: s.streams[i].config.ssrc, limits: [RateLimit { ssrc: sender, bitrate: l.bitrate, overhead: l.overhead }] })
+                    }
+                }
+            }
+            .Estimate { bitrate, streams } => {
+                if streams.any({ x => stream_of(s, x) is .Some(_) }) { s.remote_estimate = .Some(std.num.max(bitrate, 10_000u64)) }
+            }
+            _ => {}
+        }
+    }
+    announce(mut s)
+}
+
+priv fn stream_of(s: Sender, ssrc: u32) -> Option<u64> { s.streams.find_index({ x => x.config.ssrc == ssrc }) }
+
+priv fn ask_keyframe(mut s: Sender, now: u64, stream: u64) {
+    if s.streams[stream].config.codec == .Opus { return }
+    if s.streams[stream].keyframe_at is .Some(at) { if now < at + REQUEST_SPACING { return } }
+    s.streams[stream].keyframe_at = .Some(now)
+    s.streams[stream].stats.keyframe_requests += 1
+    tell(mut s, .KeyframeNeeded(stream))
+}
+
+/// One block of a receiver report.
+priv fn heard(mut s: Sender, now: u64, b: ReportBlock) {
+    let .Some(i) = stream_of(s, b.ssrc) else { return }
+    if s.stopped { return }
+    if b.last_sender_report != 0 {
+        // RFC 3550 section 6.4.1, in steps of 1/65536 second.
+        let ticks = elapsed(elapsed(ntp_middle(ntp_of(now)), b.last_sender_report), b.delay)
+        if ticks < 65_536 * 10 { s.set_rtt(std.num.max(ticks.to_u64() * 1_000_000 / 65_536, 100u64)) }
+    }
+    if s.streams[i].config.codec != .Opus { s.estimator.report(now, b.fraction_lost) }
+    let stats = s.streams[i].stats
+    let verdict = s.streams[i].breaker.report(now, b, s.rtt.unwrap_or(0), stats.packets, stats.octets)
+    if s.streams[i].config.codec != .Opus {
+        // The breaker is for when this has failed.
+        s.estimator.set_cap(s.streams[i].breaker.limit().map({ move l => l * 8.0 * BREAKER_MARGIN }))
+    }
+    match verdict {
+        .Continue => {}
+        .Ease => {
+            s.estimator.ease()
+            // At a tenth of the rate, what waits would come far too late.
+            for x in 0..s.streams.len() {
+                if s.streams[x].config.codec != .Opus && !s.video.is_empty() { ask_keyframe(mut s, now, x) }
+            }
+            drop_waiting(mut s)
+        }
+        .Stop(why) => stop(mut s, why)
+    }
+}
+
+priv fn drop_waiting(mut s: Sender) {
+    for x in mut s.streams { x.begun = .None }
+    s.video.clear()
+    s.repairs.clear()
+    s.waiting = 0
+    s.probe = .None
+    s.filmed = .None
+}
+
+priv fn stop(mut s: Sender, why: StopReason) {
+    if s.stopped { return }
+    s.stopped = true
+    s.audio.clear()
+    drop_waiting(mut s)
+    s.feedback.clear()
+    tell(mut s, .Stopped(why))
+}
+
+/// Starts sending again after a stop, with what is known of the path forgotten. The next video
+/// frames have to be keyframes.
+pub fn Sender.resume(mut s: Sender, now: u64) {
+    let next = s.estimator.next
+    s.estimator = Estimator.new(s.config.rate)
+    // The numbers go on, because the receiver knows the old ones.
+    s.estimator.next = next
+    s.estimator.open = next
+    s.stopped = false
+    s.credit = 1
+    s.refilled = now
+    s.next_group = now
+    s.remote_estimate = .None
+    for i in 0..s.streams.len() {
+        s.streams[i].breaker = Breaker.new()
+        s.streams[i].tail = .None
+        if s.streams[i].config.codec != .Opus { tell(mut s, .KeyframeNeeded(i)) }
+    }
+    announce(mut s)
+}
+
+/// Reports the target when it changed by more than 3 percent.
+priv fn announce(mut s: Sender) {
+    let target = s.target()
+    let change = if target > s.announced { target - s.announced } else { s.announced - target }
+    if change * 100 <= s.announced * 3 { return }
+    s.announced = target
+    tell(mut s, .TargetBitrate(target))
+}
+
+/// Queues an event. When nobody fetches them, only the newest ones are kept.
+priv fn tell(mut s: Sender, e: Event) {
+    if s.events.len() >= 64 { let _ = s.events.pop_front() }
+    s.events.push_back(e)
+}

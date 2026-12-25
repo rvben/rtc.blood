@@ -1,0 +1,100 @@
+/// The RTP payload format for H.264 (RFC 6184), packetization mode 1: single NAL units, STAP-A and
+/// FU-A.
+namespace rtc.rtp
+
+priv const STAP_A: u8 = 24
+priv const FU_A: u8 = 28
+
+priv fn packetize_h264(frame: [u8], limit: u64) -> Vec<Vec<u8>> {
+    let units = nal_units(frame)
+    // The types above 23 are free in H.264 and mean something else in RTP.
+    units.retain({ u => {
+        let kind = frame[u.start] & 0x1f
+        kind >= 1 && kind <= 23
+    } })
+    let out: Vec<Vec<u8>> = []
+    for step in plan(units, limit, 1) {
+        match step {
+            .Together { from, to } => {
+                if to - from == 1 {
+                    out.push(units[from].of(frame).to_vec())
+                    continue
+                }
+                let p: Vec<u8> = [STAP_A]
+                for i in from..to {
+                    let unit = units[i].of(frame)
+                    // The forbidden bit when any unit has it, and the highest importance of all.
+                    p[0] |= unit[0] & 0x80
+                    if unit[0] & 0x60 > p[0] & 0x60 { p[0] = (p[0] & 0x9f) | (unit[0] & 0x60) }
+                    p.push_u16_be(unit.len().to_u16())
+                    p.push_bytes(unit)
+                }
+                out.push(p)
+            }
+            .Split(i) => {
+                let unit = units[i].of(frame)
+                let rest = unit.len() - 1
+                let count = (rest + limit - 3) / (limit - 2)
+                for k in 0..count {
+                    // All fragments have nearly the same size.
+                    let from = 1 + rest * k / count
+                    let to = 1 + rest * (k + 1) / count
+                    let p = Vec.with_capacity<u8>(to - from + 2)
+                    p.push_byte((unit[0] & 0xe0) | FU_A)
+                    p.push_byte((unit[0] & 0x1f) | fragment_bits(k, count))
+                    p.push_bytes(unit[from..to])
+                    out.push(p)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The start and end bits of a fragment header. A unit that is split has at least two fragments.
+priv fn fragment_bits(k: u64, count: u64) -> u8 { if k == 0 { 0x80 } else if k + 1 == count { 0x40 } else { 0 } }
+
+priv fn push_h264(mut a: Assembler, payload: [u8]) fails { Error } {
+    if payload.len() == 0 { fail Error.Malformed }
+    let head = payload[0]
+    let kind = head & 0x1f
+    if kind != FU_A && a.open is .Some(_) { fail Error.Malformed }
+    if kind >= 1 && kind <= 23 {
+        start_code(mut a)
+        a.data.push_bytes(payload)
+        note(mut a, kind)
+    } else if kind == STAP_A {
+        let r = std.bytes.Reader.new(payload)
+        let _ = r.u8()
+        if r.is_empty() { fail Error.Malformed }
+        while !r.is_empty() {
+            let len = r.u16_be() ?? fail Error.Malformed
+            let unit = r.take(len.to_u64()) ?? fail Error.Malformed
+            if unit.len() == 0 { fail Error.Malformed }
+            let inner = unit[0] & 0x1f
+            if inner == 0 || inner > 23 { fail Error.Malformed }
+            start_code(mut a)
+            a.data.push_bytes(unit)
+            note(mut a, inner)
+        }
+    } else if kind == FU_A {
+        if payload.len() < 2 { fail Error.Malformed }
+        let inner = payload[1] & 0x1f
+        let first = payload[1] & 0x80 != 0
+        let last = payload[1] & 0x40 != 0
+        if inner == 0 || inner > 23 || (first && last) { fail Error.Malformed }
+        if first {
+            if a.open is .Some(_) { fail Error.Malformed }
+            start_code(mut a)
+            a.data.push_byte((head & 0xe0) | inner)
+            note(mut a, inner)
+        } else if a.open != .Some(inner) {
+            fail Error.Malformed
+        }
+        a.data.push_bytes(payload[2..payload.len()])
+        a.open = if last { .None } else { .Some(inner) }
+    } else {
+        // STAP-B, the MTAPs and FU-B belong to the interleaved mode.
+        fail Error.Malformed
+    }
+}

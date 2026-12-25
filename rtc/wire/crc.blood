@@ -1,0 +1,38 @@
+/// The two 32-bit checksums of WebRTC, both computed over the reflected polynomial.
+namespace rtc.wire
+
+priv fn crc_table(poly: u32) -> [u32; 256] {
+    let table: [u32; 256] = [0u32; 256]
+    for i in 0..256u64 {
+        let c = i.to_u32()
+        for _ in 0..8u64 {
+            c = if (c & 1) == 1 { (c >> 1) ^ poly } else { c >> 1 }
+        }
+        table[i] = c
+    }
+    table
+}
+
+priv const CRC32_TABLE: [u32; 256] = crc_table(0xedb8_8320)
+priv const CRC32C_TABLE: [u32; 256] = crc_table(0x82f6_3b78)
+
+priv fn crc_step(table: [u32], crc: u32, data: [u8]) -> u32 {
+    let c = crc
+    for b in data { c = table[((c ^ b.to_u32()) & 0xff).to_u64()] ^ (c >> 8) }
+    c
+}
+
+/// CRC-32 of ISO 3309, used by the STUN fingerprint (RFC 8489 section 14.7).
+pub fn crc32(data: [u8]) -> u32 { ~crc_step(CRC32_TABLE, 0xffff_ffff, data) }
+
+/// CRC-32C (Castagnoli), used by SCTP (RFC 9260 appendix A).
+pub fn crc32c(data: [u8]) -> u32 { ~crc_step(CRC32C_TABLE, 0xffff_ffff, data) }
+
+/// CRC32c of an SCTP packet with its checksum field (bytes 8 to 12) read as zero, as RFC 9260
+/// section 6.8 requires. The packet must hold at least 12 bytes.
+pub fn crc32c_sctp(packet: [u8]) -> u32 requires packet.len() >= 12 {
+    let zero = [0u8; 4]
+    let c = crc_step(CRC32C_TABLE, 0xffff_ffff, packet[0..8])
+    c = crc_step(CRC32C_TABLE, c, zero)
+    ~crc_step(CRC32C_TABLE, c, packet[12..packet.len()])
+}

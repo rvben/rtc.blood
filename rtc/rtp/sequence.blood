@@ -1,0 +1,48 @@
+/// Sequence numbers and timestamps that wrap around.
+namespace rtc.rtp
+
+/// Whether `a` comes after `b`, when they are less than half the number space apart.
+@overflow(wrap)
+pub fn newer(a: u16, b: u16) -> bool { a != b && a - b < 0x8000 }
+
+/// Whether the timestamp `a` comes after `b`.
+@overflow(wrap)
+pub fn later(a: u32, b: u32) -> bool { a != b && a - b < 0x8000_0000 }
+
+/// `a - b` in the wrapping arithmetic of timestamps.
+@overflow(wrap)
+pub fn elapsed(a: u32, b: u32) -> u32 { a - b }
+
+/// `a + b` in the wrapping arithmetic of timestamps.
+@overflow(wrap)
+pub fn advance(a: u32, b: u32) -> u32 { a + b }
+
+/// The full sequence number that ends in `sequence` and is closest to `highest` (RFC 3711 section
+/// 3.3.1 and RFC 3550 appendix A.1). `.None` when it would lie before the start of the stream.
+@overflow(wrap)
+pub fn extend(highest: u64, sequence: u16) -> Option<u64> {
+    let ahead = sequence - (highest & 0xffff).to_u16()
+    if ahead < 0x8000 { return .Some(highest + ahead.to_u64()) }
+    let behind = 0x1_0000 - ahead.to_u64()
+    if behind > highest { .None } else { .Some(highest - behind) }
+}
+
+/// Where a part of a packet is.
+@derive(Copy, Eq, Show)
+pub struct Span { pub start: u64, pub end: u64 }
+
+pub fn Span.len(s: Span) -> u64 { if s.end > s.start { s.end - s.start } else { 0 } }
+
+/// The bytes at `s`, or nothing when they lie outside the packet.
+pub fn Span.of(s: Span, packet: [u8]) -> [u8] {
+    if s.start > s.end || s.end > packet.len() { return packet[0..0] }
+    packet[s.start..s.end]
+}
+
+/// A time in microseconds in steps of a media clock, modulo 2^32. Also works for the time since
+/// 1970.
+priv fn clock_ticks(time: u64, clock_rate: u32) -> u32 {
+    let rate = clock_rate.to_u64()
+    let seconds = (time / 1_000_000) & 0xffff_ffff
+    ((seconds * rate + time % 1_000_000 * rate / 1_000_000) & 0xffff_ffff).to_u32()
+}

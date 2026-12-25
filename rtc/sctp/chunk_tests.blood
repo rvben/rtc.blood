@@ -1,0 +1,128 @@
+namespace rtc.sctp
+
+priv fn packet(kind: u8, flags: u8, value: [u8]) -> Vec<u8> {
+    let p = start(5000, 5001, 0x0102_0304)
+    put_chunk(mut p, kind, flags, value)
+    seal(mut p)
+    p
+}
+
+test "SCTP: serial numbers wrap" {
+    assert plus(0xffff_ffff, 1) == 0 && ahead(0xffff_ffff, 1) == 2
+    assert is_after(0, 0xffff_ffff) && !is_after(0xffff_ffff, 0) && !is_after(7, 7)
+    assert plus16(0xffff, 1) == 0 && is_after16(3, 0xfffe) && !is_after16(0xfffe, 3)
+}
+
+test "SCTP: a packet has the layout of RFC 9260 section 3" {
+    let p = start(5000, 5001, 0x0102_0304)
+    put_data(mut p, FIRST | LAST, Data { tsn: 0x0a0b_0c0d, stream: 2, ssn: 3, ppid: 51 }, b"hello")
+    seal(mut p)
+    let expected: Vec<u8> = []
+    expected.push_hex_decoded("1388138901020304")?
+    assert p[0..8] == expected
+    let body: Vec<u8> = []
+    // Type 0, B and E, length 21, then TSN, stream, sequence number, PPID, the text and 3 bytes of padding.
+    body.push_hex_decoded("000300150a0b0c0d000200030000003368656c6c6f000000")?
+    assert p[12..p.len()] == body
+}
+
+test "SCTP: a changed byte anywhere fails the checksum" {
+    let p = packet(DATA, 3, [1, 2, 3, 4, 5])
+    let whole = try decode(p)
+    assert whole is .Ok(_)
+    let missed = 0u64
+    for i in 0..p.len() {
+        p[i] = p[i] ^ 0x10
+        let changed = try decode(p)
+        if changed is .Ok(_) { missed += 1 }
+        p[i] = p[i] ^ 0x10
+    }
+    assert missed == 0
+}
+
+test "SCTP: chunks survive a round trip" {
+    let p = start(5000, 5000, 9)
+    put_data(mut p, FIRST, Data { tsn: 1, stream: 2, ssn: 3, ppid: 4 }, [5u8])
+    put_chunk(mut p, SACK, 0, encode_sack(Sack { tsn: 7, window: 8, gaps: [Gap { from: 2, to: 3 }, Gap { from: 5, to: 9 }], duplicates: [4, 6] }))
+    put_chunk(mut p, FORWARD_TSN, 0, encode_forward(Forward { tsn: 11, skipped: [Skipped { stream: 12, ssn: 13 }] }))
+    put_chunk(mut p, RE_CONFIG, 0, encode_outgoing_reset(1, 2, 3, [4, 5, 6]))
+    put_chunk(mut p, RE_CONFIG, 0, encode_reset_response(8, 1))
+    seal(mut p)
+    let d = decode(p)?
+    assert d.tag == 9 && d.chunks.len() == 5
+    let c = d.chunks
+    assert decode_data(p[c[0].from..c[0].to]) == .Some(Data { tsn: 1, stream: 2, ssn: 3, ppid: 4 })
+    assert c[0].flags == FIRST && p[c[0].to - 1] == 5
+    let .Some(s) = decode_sack(p[c[1].from..c[1].to]) else { assert false; return }
+    assert s.tsn == 7 && s.window == 8 && s.duplicates == [4u32, 6] && s.gaps == [Gap { from: 2, to: 3 }, Gap { from: 5, to: 9 }]
+    let .Some(f) = decode_forward(p[c[2].from..c[2].to]) else { assert false; return }
+    assert f.tsn == 11 && f.skipped == [Skipped { stream: 12, ssn: 13 }]
+    let .Some(r) = decode_reconfig(p[c[3].from..c[3].to]) else { assert false; return }
+    assert r.len() == 1
+    let right = match r[0] { .Outgoing { request, response, tsn, streams } => request == 1 && response == 2 && tsn == 3 && streams == [4u16, 5, 6], _ => false }
+    assert right
+    let .Some(q) = decode_reconfig(p[c[4].from..c[4].to]) else { assert false; return }
+    let answered = match q[0] { .Response { request, result } => request == 8 && result == RESET_DONE, _ => false }
+    assert answered
+}
+
+test "SCTP: INIT keeps its parameters and reports unknown ones" {
+    let i = Init { tag: 1, window: 2, outbound: 3, inbound: 4, tsn: 5, cookie: [6, 7, 8], forward: true, reset: true, host_name: false, unrecognized: [] }
+    let v = encode_init(i)
+    // 0xc123 asks for a report and to continue, 0x9123 only to continue, 0x1123 to stop.
+    put_parameter(mut v, 0xc123, [1, 2])
+    put_parameter(mut v, 0x9123, [3])
+    put_parameter(mut v, 0x1123, [4])
+    put_parameter(mut v, 0xc124, [5])
+    let .Some(d) = decode_init(v) else { assert false; return }
+    assert d.tag == 1 && d.window == 2 && d.outbound == 3 && d.inbound == 4 && d.tsn == 5
+    assert d.cookie == [6u8, 7, 8] && d.forward && d.reset
+    let report: Vec<u8> = []
+    report.push_hex_decoded("0008000ac123000601020000")?
+    assert d.unrecognized == report
+}
+
+test "SCTP: an OPEN has the layout of RFC 8832 section 5.1" {
+    let s = Settings { label: "ab", protocol: "c", ordered: false, reliability: .Lifetime { ms: 300 }, priority: 512 }
+    let expected: Vec<u8> = []
+    expected.push_hex_decoded("038202000000012c00020001616263")?
+    assert encode_open(s) == expected
+    let .Some(d) = decode_open(expected) else { assert false; return }
+    assert d.label == "ab" && d.protocol == "c" && !d.ordered && d.priority == 512
+    assert d.reliability == .Lifetime { ms: 300 }
+    assert decode_open(expected[0..14]) is .None
+    expected[12] = 0xff
+    assert decode_open(expected) is .None
+}
+
+test "SCTP: arbitrary chunks never trap the decoders" (seed: u64, mut t: std.Tape) {
+    let kind = t.pick(16).to_u8()
+    let value = match t.pick(6) {
+        0 => encode_init(Init { tag: 1, window: 2, outbound: 3, inbound: 4, tsn: 5, cookie: t.bytes(80), forward: true, reset: true, host_name: false, unrecognized: [] })
+        1 => encode_sack(Sack { tsn: 7, window: 8, gaps: [Gap { from: 2, to: 3 }], duplicates: [4, 6] })
+        2 => encode_forward(Forward { tsn: 11, skipped: [Skipped { stream: 12, ssn: 13 }] })
+        3 => encode_outgoing_reset(1, 2, 3, [4, 5, 6])
+        4 => encode_open(Settings { label: "label", protocol: "protocol" })
+        _ => t.bytes(200)
+    }
+    let p = packet(kind, t.pick(256).to_u8(), value)
+    for _ in 0..t.pick(6) { p[t.pick(p.len())] = t.pick(256).to_u8() }
+    let raw = t.bool()
+    if !raw { seal(mut p) }
+    let decoded = try decode(p)
+    assert raw || decoded is .Ok(_) || p[14] != 0 || p.len() < 20 || p[15] < 4 || p[15].to_u64() > p.len() - 12
+    let .Ok(d) = decoded else { return }
+    let wrong = 0u64
+    for c in d.chunks {
+        if c.from > c.to || c.to > p.len() { wrong += 1 }
+        let v = p[c.from..c.to]
+        let _ = decode_data(v)
+        let _ = decode_sack(v)
+        let _ = decode_forward(v)
+        let _ = decode_reconfig(v)
+        let _ = decode_open(v)
+        let _ = parameters(v)
+        if decode_init(v) is .Some(i) { if i.unrecognized.len() > 1024 { wrong += 1 } }
+    }
+    assert wrong == 0
+}

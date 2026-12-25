@@ -1,0 +1,280 @@
+/// The receiving half of the data transfer: duplicates, gaps, reassembly, order and acknowledgements
+/// (RFC 9260 sections 6.2 to 6.9) and FORWARD TSN (RFC 3758 section 3.6).
+///
+/// Memory is bounded: new data beyond `receive_buffer` is dropped, and data that fills a hole is taken up
+/// to twice that, because the holes were inside the window when the peer sent. Data that is
+/// acknowledged is never dropped again.
+namespace rtc.sctp
+
+/// TSNs from `from` to `to`, both included.
+@derive(Copy, Eq, Show)
+struct Range { from: u32, to: u32 }
+
+/// A fragment that waits for the rest of its message.
+struct Held { data: Data, flags: u8, bytes: Vec<u8> }
+
+/// A complete ordered message that waits for an earlier one.
+struct Whole { ssn: u16, ppid: u32, bytes: Vec<u8> }
+
+/// The window counts bytes, so this bounds the overhead of many small chunks.
+priv const MAX_PIECES: u64 = 16_384
+priv const MAX_RANGES: u64 = 256
+priv const MAX_DUPLICATES: u64 = 32
+/// A gap block has 16 bits for the distance from the cumulative TSN.
+priv const MAX_AHEAD: u32 = 65_000
+
+/// The window to offer. One too small for a packet counts as none (section 6.2 on the silly window).
+fn Association.window(a: Association) -> u64 {
+    if a.used >= a.config.receive_buffer || a.pieces >= MAX_PIECES { return 0 }
+    let free = a.config.receive_buffer - a.used
+    if free < a.config.mtu { 0u64 } else { free }
+}
+
+/// Bytes and pieces that no longer wait here. Tells the peer when that opens the window by a good part.
+fn Association.release(mut a: Association, bytes: u64, pieces: u64) {
+    a.used -= std.num.min(bytes, a.used)
+    a.pieces -= std.num.min(pieces, a.pieces)
+    if a.is_up() && a.advertised < a.config.receive_buffer / 2 && a.window() >= a.advertised + a.config.receive_buffer / 4 {
+        a.ack_now = true
+    }
+}
+
+fn Association.handle_data(mut a: Association, now: u64, flags: u8, value: [u8]) {
+    let d = decode_data(value) ?? return a.fail_with(.Violation, CAUSE_PROTOCOL)
+    let bytes = value[DATA_HEADER - 4..value.len()]
+    if bytes.is_empty() { return a.fail_with(.Violation, CAUSE_NO_DATA) }
+    // The peer has said that all its data was acknowledged.
+    if a.state == .ShutdownAckSent { return }
+    if flags & IMMEDIATE != 0 { a.ack_now = true }
+    if a.has_tsn(d.tsn) {
+        if a.duplicates.len() < MAX_DUPLICATES { a.duplicates.push(d.tsn) }
+        a.ack_now = true
+        return
+    }
+    let filling = !a.ranges.is_empty() && is_after(a.ranges[a.ranges.len() - 1].to, d.tsn)
+    let share = if filling { 2u64 } else { 1u64 }
+    if ahead(a.cum, d.tsn) > MAX_AHEAD || a.used >= share * a.config.receive_buffer || a.pieces >= share * MAX_PIECES || a.is_early(d) || !a.note(d.tsn) {
+        a.ack_now = true
+        return
+    }
+    if d.stream < MAX_STREAMS {
+        a.used += bytes.len()
+        a.pieces += 1
+        a.hold(Held { data: d, flags, bytes: bytes.to_vec() })
+    }
+    if !a.ended { a.finish_deferred(now) }
+}
+
+priv fn Association.has_tsn(a: Association, tsn: u32) -> bool {
+    if !is_after(tsn, a.cum) { return true }
+    a.ranges.find_index({ r => !is_after(r.from, tsn) && !is_after(tsn, r.to) }) is .Some(_)
+}
+
+/// Whether the chunk belongs after a reset of its stream that still waits for earlier data.
+priv fn Association.is_early(a: Association, d: Data) -> bool {
+    if a.deferred.is_empty() || !is_after(d.tsn, a.deferred[0].tsn) { return false }
+    a.deferred[0].streams.is_empty() || a.deferred[0].streams.contains(d.stream)
+}
+
+/// Records a new TSN. Returns false when that would take one hole too many.
+priv fn Association.note(mut a: Association, tsn: u32) -> bool {
+    if tsn == plus(a.cum, 1) {
+        a.cum = tsn
+        a.absorb()
+        return true
+    }
+    // Most arrive at the end.
+    let i = a.ranges.len()
+    while i > 0 && is_after(a.ranges[i - 1].from, tsn) { i -= 1 }
+    let left = i > 0 && plus(a.ranges[i - 1].to, 1) == tsn
+    let right = i < a.ranges.len() && plus(tsn, 1) == a.ranges[i].from
+    if left && right {
+        a.ranges[i - 1].to = a.ranges[i].to
+        let _ = try a.ranges.remove(i)
+    } else if left {
+        a.ranges[i - 1].to = tsn
+    } else if right {
+        a.ranges[i].from = tsn
+    } else {
+        if a.ranges.len() >= MAX_RANGES { return false }
+        let _ = try a.ranges.insert(i, Range { from: tsn, to: tsn })
+    }
+    true
+}
+
+/// Moves the cumulative TSN over ranges that it reached.
+priv fn Association.absorb(mut a: Association) {
+    let n = 0u64
+    while n < a.ranges.len() && !is_after(a.ranges[n].from, plus(a.cum, 1)) {
+        if is_after(a.ranges[n].to, a.cum) { a.cum = a.ranges[n].to }
+        n += 1
+    }
+    a.ranges.drop_front(n)
+}
+
+/// Adds a fragment, and delivers its message when that completes it.
+priv fn Association.hold(mut a: Association, move h: Held) {
+    if h.flags & FIRST != 0 && h.flags & LAST != 0 {
+        a.arrange(h.data, h.flags, h.bytes)
+        return
+    }
+    let at = a.held.len()
+    while at > 0 && is_after(a.held[at - 1].data.tsn, h.data.tsn) { at -= 1 }
+    let _ = try a.held.insert(at, h)
+    let first = at
+    let size = a.held[at].bytes.len()
+    while a.held[first].flags & FIRST == 0 {
+        if first == 0 || !follows(a.held[first - 1], a.held[first]) { return a.drop_orphans(plus(a.held[first].data.tsn, 0xffff_ffff)) }
+        first -= 1
+        size += a.held[first].bytes.len()
+    }
+    let last = at
+    while a.held[last].flags & LAST == 0 {
+        if last + 1 == a.held.len() || !follows(a.held[last], a.held[last + 1]) {
+            if size > std.num.max(a.config.max_message, LARGEST_OPEN) { a.fail_with(.Violation, CAUSE_RESOURCE) } else { a.drop_orphans(plus(a.held[last].data.tsn, 1)) }
+            return
+        }
+        last += 1
+        size += a.held[last].bytes.len()
+    }
+    if size > std.num.max(a.config.max_message, LARGEST_OPEN) { return a.fail_with(.Violation, CAUSE_RESOURCE) }
+    let whole: Vec<u8> = Vec.with_capacity<u8>(size)
+    for i in first..last + 1 { whole.push_bytes(a.held[i].bytes) }
+    let d = a.held[first].data
+    let flags = a.held[first].flags
+    for _ in first..last + 1 { let _ = try a.held.remove(first) }
+    // The message counts as one piece from here.
+    a.pieces -= last - first
+    a.arrange(d, flags, whole)
+}
+
+/// Whether `y` continues the message of `x`.
+priv fn follows(x: Held, y: Held) -> bool {
+    let same = x.data.stream == y.data.stream && (x.flags ^ y.flags) & UNORDERED == 0 && (x.flags & UNORDERED != 0 || x.data.ssn == y.data.ssn)
+    plus(x.data.tsn, 1) == y.data.tsn && same && x.flags & LAST == 0 && y.flags & FIRST == 0
+}
+
+/// Drops fragments that can never become a message, because the neighbour they need arrived and does
+/// not belong to them. `neighbour` is the TSN to look for first. A peer that follows the standard sends none.
+priv fn Association.drop_orphans(mut a: Association, neighbour: u32) {
+    if !a.has_tsn(neighbour) { return }
+    let i = 0u64
+    let bytes = 0u64
+    let pieces = 0u64
+    while i < a.held.len() {
+        let h = a.held[i].data.tsn
+        let headless = a.held[i].flags & FIRST == 0 && a.has_tsn(plus(h, 0xffff_ffff)) && (i == 0 || !follows(a.held[i - 1], a.held[i]))
+        let endless = a.held[i].flags & LAST == 0 && a.has_tsn(plus(h, 1)) && (i + 1 == a.held.len() || !follows(a.held[i], a.held[i + 1]))
+        if headless || endless {
+            bytes += a.held[i].bytes.len()
+            pieces += 1
+            let _ = try a.held.remove(i)
+            // Its neighbours can now be orphans too.
+            i = if i > 0 { i - 1 } else { 0u64 }
+        } else {
+            i += 1
+        }
+    }
+    a.release(bytes, pieces)
+}
+
+/// Delivers a complete message, or keeps it until those before it on its stream are there.
+priv fn Association.arrange(mut a: Association, d: Data, flags: u8, move bytes: Vec<u8>) {
+    if flags & UNORDERED != 0 {
+        a.deliver(d.stream, d.ppid, bytes)
+        return
+    }
+    let i = a.stream_at(d.stream)
+    if d.ssn != a.streams[i].expected {
+        let at = a.streams[i].waiting.len()
+        while at > 0 && is_after16(a.streams[i].waiting[at - 1].ssn, d.ssn) { at -= 1 }
+        let repeated = at > 0 && a.streams[i].waiting[at - 1].ssn == d.ssn
+        if repeated || !is_after16(d.ssn, a.streams[i].expected) {
+            a.release(bytes.len(), 1)
+        } else {
+            let _ = try a.streams[i].waiting.insert(at, Whole { ssn: d.ssn, ppid: d.ppid, bytes })
+        }
+        return
+    }
+    a.streams[i].expected = plus16(d.ssn, 1)
+    a.deliver(d.stream, d.ppid, bytes)
+    a.deliver_waiting(d.stream, .None)
+}
+
+/// Delivers what is next in order on a stream, and with `through` everything up to that number.
+priv fn Association.deliver_waiting(mut a: Association, stream: u16, through: Option<u16>) {
+    let i = a.find_stream(stream) ?? return
+    let ready: Vec<Whole> = []
+    let next = a.streams[i].expected
+    let n = 0u64
+    while n < a.streams[i].waiting.len() {
+        let ssn = a.streams[i].waiting[n].ssn
+        let skipped = match through { .Some(t) => !is_after16(ssn, t) || ssn == plus16(t, 1), .None => false }
+        if ssn != next && !skipped { break }
+        next = plus16(ssn, 1)
+        ready.push(Whole { ssn, ppid: a.streams[i].waiting[n].ppid, bytes: std.mem.replace(mut a.streams[i].waiting[n].bytes, move []) })
+        n += 1
+    }
+    a.streams[i].waiting.drop_front(n)
+    if through is .Some(t) { if !is_after16(next, t) { next = plus16(t, 1) } }
+    a.streams[i].expected = next
+    for w in ready { a.deliver(stream, w.ppid, w.bytes.clone()) }
+}
+
+/// RFC 3758 section 3.6: the peer gave up on everything up to a TSN.
+fn Association.handle_forward(mut a: Association, now: u64, f: Forward) {
+    a.ack_now = true
+    if !is_after(f.tsn, a.cum) || ahead(a.cum, f.tsn) > MAX_AHEAD || a.state == .ShutdownAckSent { return }
+    a.cum = f.tsn
+    a.absorb()
+    // Fragments of messages that the peer gave up on. One that is complete is not here any more.
+    let bytes = 0u64
+    let n = 0u64
+    while n < a.held.len() && !is_after(a.held[n].data.tsn, f.tsn) {
+        bytes += a.held[n].bytes.len()
+        n += 1
+    }
+    a.held.drop_front(n)
+    a.release(bytes, n)
+    // What is left of a message that lost its start goes with it.
+    a.drop_orphans(f.tsn)
+    for s in f.skipped {
+        // A channel starts with a message that is never given up, so an unknown stream has nothing to skip.
+        let at = a.find_stream(s.stream) ?? continue
+        if !is_after16(a.streams[at].expected, s.ssn) { a.deliver_waiting(s.stream, .Some(s.ssn)) }
+    }
+    a.finish_deferred(now)
+}
+
+// Acknowledgements
+
+/// After a packet with DATA: acknowledge at once or start the delay (section 6.2).
+fn Association.schedule_ack(mut a: Association, now: u64) {
+    a.unacked += 1
+    if a.unacked >= 2 || !a.ranges.is_empty() || !a.data_seen { a.ack_now = true }
+    a.data_seen = true
+    if a.ack_now { a.ack_due = .None } else if a.ack_due is .None { a.ack_due = .Some(now + a.config.ack_delay) }
+    if a.state == .ShutdownSent {
+        // Section 9.2: data after a SHUTDOWN is answered with another one.
+        a.send_shutdown(now)
+    }
+}
+
+fn Association.build_sack(a: Association) -> Vec<u8> {
+    let most = (a.config.mtu - HEADER - DATA_HEADER) / 4
+    let out = Sack { tsn: a.cum, window: a.window().to_u32(), gaps: [], duplicates: a.duplicates.clone() }
+    for r in a.ranges {
+        if out.gaps.len() + out.duplicates.len() >= most { break }
+        out.gaps.push(Gap { from: ahead(a.cum, r.from), to: ahead(a.cum, r.to) })
+    }
+    encode_sack(out)
+}
+
+/// An acknowledgement went out.
+fn Association.acknowledged(mut a: Association) {
+    a.ack_now = false
+    a.ack_due = .None
+    a.unacked = 0
+    a.duplicates.clear()
+    a.advertised = a.window()
+}

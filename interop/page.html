@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>rtc interop</title>
+<style>
+  body { font: 16px system-ui; margin: 1rem; }
+  video { width: 640px; max-width: 100%; background: #000; }
+</style>
+<video id="video" autoplay muted playsinline></video>
+<p id="status">Connecting</p>
+<script type="module">
+// The clip has the number of each frame in its top left corner: 16 cells, light for a 1, with
+// the inverse below.
+const CELL = 32, BITS = 16;
+const video = document.getElementById("video");
+const status = document.getElementById("status");
+const canvas = document.createElement("canvas");
+canvas.width = CELL * BITS;
+canvas.height = CELL * 2;
+const context = canvas.getContext("2d", { willReadFrequently: true });
+
+function marker() {
+  context.drawImage(video, 0, 0, canvas.width, canvas.height, 0, 0, canvas.width, canvas.height);
+  const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
+  const green = (x, y) => data[(y * canvas.width + x) * 4 + 1];
+  let number = 0;
+  for (let bit = 0; bit < BITS; bit++) {
+    const x = bit * CELL + CELL / 2;
+    const top = green(x, CELL / 2), bottom = green(x, CELL * 1.5);
+    if (Math.abs(top - bottom) < 100) return "unreadable";
+    number = number * 2 + (top > bottom ? 1 : 0);
+  }
+  return number;
+}
+
+const micros = (ms) => Math.max(0, Math.round(ms * 1000));
+
+const frames = [];
+function onFrame(now, metadata) {
+  frames.push(`${marker()} ${micros(metadata.expectedDisplayTime)}`);
+  video.requestVideoFrameCallback(onFrame);
+}
+
+async function report(connection) {
+  const all = [...(await connection.getStats()).values()];
+  const media = all.find((s) => s.type === "inbound-rtp" && s.kind === "video") ?? {};
+  const codec = all.find((s) => s.id === media.codecId) ?? {};
+  // These two times are in seconds. What a browser does not report is left out, not shown as zero.
+  const facts = {
+    agent: navigator.userAgent,
+    codec: codec.mimeType && `${codec.mimeType} ${codec.sdpFmtpLine ?? ""}`,
+    size: media.frameWidth && `${media.frameWidth}x${media.frameHeight}`,
+    packets: media.packetsReceived,
+    received: media.framesReceived,
+    keyframes: media.keyFramesDecoded,
+    decoded: media.framesDecoded,
+    dropped: media.framesDropped,
+    lost: media.packetsLost,
+    nacks: media.nackCount,
+    keyframe_requests: media.pliCount,
+    freezes: media.freezeCount,
+    jitter_buffer_us: media.jitterBufferEmittedCount && micros(1000 * media.jitterBufferDelay / media.jitterBufferEmittedCount),
+    decode_us: media.framesDecoded && media.totalDecodeTime !== undefined ? micros(1000 * media.totalDecodeTime / media.framesDecoded) : undefined,
+  };
+  const lines = Object.entries(facts).filter(([, v]) => v !== undefined).map(([k, v]) => `${k} ${v}`);
+  return ["report", ...lines, ...frames.map((f) => `frame ${f}`), ""].join("\n");
+}
+
+const connection = new RTCPeerConnection();
+connection.ontrack = ({ track, receiver }) => {
+  if (track.kind !== "video") return;
+  video.srcObject = new MediaStream([track]);
+  video.requestVideoFrameCallback(onFrame);
+};
+connection.onconnectionstatechange = () => { status.textContent = connection.connectionState; };
+connection.ondatachannel = ({ channel }) => {
+  channel.binaryType = "arraybuffer";
+  channel.onmessage = async ({ data }) => {
+    if (data === "clock") channel.send(`clock ${micros(performance.now())}`);
+    else if (data === "report") channel.send(await report(connection));
+    else channel.send(data);
+  };
+};
+
+const answer = async (body) => {
+  const response = await fetch("answer", { method: "POST", body });
+  if (!response.ok) throw new Error(`answer: ${response.status}`);
+};
+try {
+  const offer = await (await fetch("offer")).text();
+  await connection.setRemoteDescription({ type: "offer", sdp: offer });
+  await connection.setLocalDescription();
+  if (connection.iceGatheringState !== "complete") {
+    await new Promise((resolve) => {
+      connection.onicegatheringstatechange = () => connection.iceGatheringState === "complete" && resolve();
+      setTimeout(resolve, 2000);
+    });
+  }
+  await answer(connection.localDescription.sdp);
+} catch (error) {
+  status.textContent = String(error);
+  await answer(`error ${error}`);
+}
+</script>
+</html>

@@ -1,0 +1,305 @@
+/// Two whole connections with a TURN server between them: what goes directly, what through the
+/// relay, and how one turns into the other.
+namespace check
+
+priv struct NatNode { peer: rtc.peer.Peer, addr: std.sys.SocketAddr, fingerprint: [u8; 32], events: Vec<rtc.peer.Event> }
+
+priv struct Flying { at: u64, from: std.sys.SocketAddr, to: std.sys.SocketAddr, packet: Vec<u8> }
+
+priv struct Nat {
+    nodes: Vec<NatNode>
+    relay: FakeRelay
+    now: u64
+    /// Whether the two machines reach each other without a relay. Each always reaches the server.
+    direct: bool
+    /// The one-way time of a datagram between the machines, and between a machine and the server.
+    delay: u64
+    server_delay: u64
+    /// Candidates of servers that have not reached the other side yet.
+    air: Vec<Flying>
+    /// Datagrams that went straight from one machine to the other.
+    straight: u64
+}
+
+priv const DIRECT_A: str = "192.0.2.1:5000"
+priv const DIRECT_B: str = "192.0.2.2:5000"
+
+priv fn Nat.node(now: u64, who: u8, relay_only: bool) -> NatNode needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let key = rtc.crypto.Primitives.p256_generate()?
+    let certificate = rtc.dtls.certificate(key, [who; 8])?
+    let fingerprint = rtc.crypto.Primitives.sha256(certificate)?
+    let config = rtc.peer.Config.new(who == 0, key, certificate)
+    config.retry = 50_000
+    config.relay_only = relay_only
+    let peer = rtc.peer.Peer.new(now, config, seed_of(3, 20 + who))?
+    let addr = address(if who == 0 { DIRECT_A } else { DIRECT_B })
+    peer.add_local(rtc.ice.Candidate.host(addr, 65535))
+    NatNode { peer, addr, fingerprint, events: [] }
+}
+
+priv fn Nat.new(relay_only: bool, direct: bool) -> Nat needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let now = 7 * SECOND
+    Nat {
+        nodes: [Nat.node(now, 0, relay_only)?, Nat.node(now, 1, relay_only)?], relay: FakeRelay.new(), now, direct, delay: 5_000, server_delay: 20_000
+        air: [], straight: 0
+    }
+}
+
+priv fn Nat.add_relay(mut n: Nat, who: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let addr = n.nodes[who].addr
+    let credentials = rtc.turn.Credentials { username: "viewer", password: "secret" }
+    assert n.nodes[who].peer.add_relay(n.now, addr, credentials, false)? == .Some(0)
+}
+
+/// Lets both sides know each other and their host candidates, as far as they may use them.
+priv fn Nat.introduce(mut n: Nat) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    for i in 0..2u64 {
+        let other = 1 - i
+        let remote = rtc.peer.Remote {
+            credentials: n.nodes[other].peer.credentials(), fingerprint: n.nodes[other].fingerprint, role: if i == 0 { .Client } else { .Server }
+            sctp_port: 5000, max_message: 262_144
+        }
+        assert n.nodes[i].peer.connect(n.now, remote)?
+    }
+}
+
+priv fn Nat.exchange_hosts(mut n: Nat) {
+    for i in 0..2u64 {
+        let c = rtc.ice.Candidate.host(n.nodes[1 - i].addr, 65535)
+        n.nodes[i].peer.add_remote(c)
+    }
+}
+
+priv fn Nat.collect(mut n: Nat) {
+    for i in 0..2u64 {
+        while n.nodes[i].peer.poll_event() is .Some(e) {
+            // Signalling that trickles: what a server gave goes to the other side at once.
+            if e is .Candidate(c) { n.nodes[1 - i].peer.add_remote(c) }
+            n.nodes[i].events.push(e)
+        }
+        while n.nodes[i].peer.poll_transmit() is .Some(t) {
+            assert t.path.local == n.nodes[i].addr
+            n.air.push(Flying { at: n.now + n.delay, from: t.path.local, to: t.path.remote, packet: t.packet })
+        }
+        while n.nodes[i].peer.poll_server() is .Some(m) {
+            n.air.push(Flying { at: n.now + n.server_delay, from: n.nodes[i].addr, to: n.relay.addr, packet: m.packet })
+        }
+    }
+}
+
+priv fn Nat.deliver(mut n: Nat, f: Flying) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let out: Vec<Sent> = []
+    if f.to == n.relay.addr {
+        n.relay.receive(n.now, f.from, f.packet, mut out)?
+    } else if f.to.ip() == n.relay.addr.ip() {
+        n.relay.from_peer(n.now, f.to, f.from, f.packet, mut out)?
+    } else {
+        for i in 0..2u64 {
+            if n.nodes[i].addr != f.to { continue }
+            if f.from == n.relay.addr {
+                n.nodes[i].peer.handle_server(n.now, 0, f.packet)?
+            } else if f.from.ip() == n.relay.addr.ip() {
+                // From a relayed address of the server to the machine itself.
+                n.nodes[i].peer.handle_packet(n.now, f.to, f.from, f.packet)?
+            } else if n.direct {
+                n.straight += 1
+                n.nodes[i].peer.handle_packet(n.now, f.to, f.from, f.packet)?
+            }
+        }
+    }
+    for s in out { n.air.push(Flying { at: n.now + n.server_delay, from: s.from, to: s.to, packet: s.packet.clone() }) }
+}
+
+priv fn Nat.run(mut n: Nat, time: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let end = n.now + time
+    n.collect()
+    let steps = 0u64
+    loop {
+        steps += 1
+        assert steps < 400_000
+        let next = end + 1
+        for f in n.air { next = std.num.min(next, f.at) }
+        for d in n.nodes { if d.peer.deadline() is .Some(t) { next = std.num.min(next, t) } }
+        if next > end { break }
+        n.now = std.num.max(n.now, next)
+        let now = n.now
+        let due = n.air.filter({ f => f.at <= now })
+        n.air.retain({ f => f.at > now })
+        for f in due { n.deliver(f.clone())? }
+        for i in 0..2u64 { if n.nodes[i].peer.deadline() is .Some(t) && t <= now { n.nodes[i].peer.handle_timeout(now)? } }
+        n.collect()
+    }
+    n.now = end
+}
+
+/// Runs until both are connected and gives how long that took.
+priv fn Nat.until_connected(mut n: Nat) -> u64 needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let start = n.now
+    while !(n.nodes[0].peer.is_connected() && n.nodes[1].peer.is_connected()) {
+        assert n.now - start < 30 * SECOND
+        n.run(10_000)?
+    }
+    n.now - start
+}
+
+/// Sends a message over a fresh channel and asserts that it arrives.
+priv fn Nat.talk(mut n: Nat, label: str) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error, rtc.sctp.Refused } {
+    n.nodes[1].events.clear()
+    let channel = n.nodes[0].peer.open_channel(n.now, rtc.sctp.Settings { label: label.clone() })?
+    n.nodes[0].peer.send_message(n.now, channel, .Text, std.bytes.of_str(label))?
+    n.run(SECOND)?
+    let arrived = false
+    for e in n.nodes[1].events { if e is .Data(.Message { channel: _, kind: _, data }) && rtc.crypto.same(data, std.bytes.of_str(label)) { arrived = true } }
+    assert arrived
+}
+
+priv fn Nat.failures(n: Nat) -> u64 {
+    let count = 0u64
+    for d in n.nodes { for e in d.events { if e is .Failed(_) | .RelayFailed { server: _, failure: _ } { count += 1 } } }
+    count
+}
+
+test "relay: two machines that only reach the server connect through it" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Nat.new(false, false)?
+        n.add_relay(0)?
+        n.add_relay(1)?
+        n.introduce()?
+        n.exchange_hosts()
+        let took = n.until_connected()?
+        assert took < 2 * SECOND
+        assert n.nodes[0].peer.is_relayed(n.now) && n.nodes[1].peer.is_relayed(n.now)
+        n.talk("through the relay")?
+        assert n.relay.channel_messages > 0
+        assert n.failures() == 0
+    }
+}
+
+test "relay: with relay only, no datagram and no address goes directly" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Nat.new(true, true)?
+        n.add_relay(0)?
+        n.add_relay(1)?
+        n.introduce()?
+        let _ = n.until_connected()?
+        n.talk("relayed only")?
+        assert n.straight == 0
+        for d in n.nodes {
+            for e in d.events { if e is .Candidate(c) { assert c.kind == rtc.ice.Kind.Relayed } }
+        }
+        let path = n.nodes[0].peer.path(n.now)
+        assert path is .Some(p) && p.local.ip() == n.relay.addr.ip() && p.remote.ip() == n.relay.addr.ip()
+    }
+}
+
+test "relay: a direct path that appears later takes over" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Nat.new(false, false)?
+        n.add_relay(0)?
+        n.add_relay(1)?
+        n.introduce()?
+        n.exchange_hosts()
+        let _ = n.until_connected()?
+        n.talk("before")?
+        // Long enough for the checks of the direct pair to be given up.
+        n.run(45 * SECOND)?
+        assert n.nodes[0].peer.is_relayed(n.now)
+        n.direct = true
+        n.run(45 * SECOND)?
+        assert !n.nodes[0].peer.is_relayed(n.now) && !n.nodes[1].peer.is_relayed(n.now)
+        assert n.nodes[0].peer.path(n.now) == .Some(rtc.ice.Path { local: address(DIRECT_A), remote: address(DIRECT_B) })
+        n.talk("after")?
+        assert n.failures() == 0
+    }
+}
+
+test "relay: a relay that answers late does not delay a direct connection" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let plain = Nat.new(false, true)?
+        plain.introduce()?
+        plain.exchange_hosts()
+        let without = plain.until_connected()?
+
+        let n = Nat.new(false, true)?
+        n.server_delay = 400_000
+        n.add_relay(0)?
+        n.add_relay(1)?
+        n.introduce()?
+        n.exchange_hosts()
+        let with = n.until_connected()?
+        assert with <= without
+        n.run(10 * SECOND)?
+        assert !n.nodes[0].peer.is_relayed(n.now)
+        assert n.failures() == 0
+    }
+}
+
+test "relay: one relay is enough" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Nat.new(false, false)?
+        n.add_relay(1)?
+        n.introduce()?
+        n.exchange_hosts()
+        let _ = n.until_connected()?
+        assert n.nodes[0].peer.is_relayed(n.now)
+        n.talk("one relay")?
+    }
+}
+
+test "relay: allocations, permissions and channels last as long as the connection" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Nat.new(true, false)?
+        // Nonces age out on the way, as on a real server.
+        n.relay.nonce_life = 700 * SECOND
+        n.add_relay(0)?
+        n.add_relay(1)?
+        n.introduce()?
+        let _ = n.until_connected()?
+        for _i in 0..25 { n.run(60 * SECOND)? }
+        n.talk("still there")?
+        assert n.relay.refreshes >= 4 && n.relay.stale_answers > 0
+        assert n.failures() == 0
+    }
+}
+
+test "relay: closing ends the allocations" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Nat.new(true, false)?
+        n.add_relay(0)?
+        n.add_relay(1)?
+        n.introduce()?
+        let _ = n.until_connected()?
+        assert n.relay.allocations.len() == 2
+        for i in 0..2u64 { n.nodes[i].peer.close(n.now)? }
+        n.run(SECOND)?
+        assert n.relay.allocations.len() == 0
+        for d in n.nodes { assert !d.peer.releasing() && d.peer.deadline() is .None }
+    }
+}
+
+test "relay: a wrong password gives up the relay and nothing else" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Nat.new(false, true)?
+        n.relay.password = "other"
+        n.add_relay(0)?
+        n.introduce()?
+        n.exchange_hosts()
+        let _ = n.until_connected()?
+        n.run(SECOND)?
+        let told = false
+        for e in n.nodes[0].events { if e is .RelayFailed { server: 0, failure: .Unauthorized } { told = true } }
+        assert told
+    }
+}
+
+test "relay: a STUN server gives the address behind the NAT" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Nat.new(false, true)?
+        assert n.nodes[0].peer.add_stun(n.now, n.nodes[0].addr)? == .Some(0)
+        n.run(SECOND)?
+        let seen: Option<rtc.ice.Candidate> = .None
+        for e in n.nodes[0].events { if e is .Candidate(c) { seen = .Some(c) } }
+        assert seen is .Some(c) && c.kind == rtc.ice.Kind.ServerReflexive && c.addr == mapped_of(n.nodes[0].addr) && c.base == n.nodes[0].addr
+        assert n.nodes[0].peer.deadline() is .None
+    }
+}

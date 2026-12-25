@@ -1,0 +1,177 @@
+/// The whole way of media: packets, encryption, a lossy link, and back.
+namespace check
+
+priv const VIDEO: u32 = 0x1111
+priv const REPAIR: u32 = 0x2222
+priv const AUDIO: u32 = 0x4444
+priv const VIEWER: u32 = 0x3333
+
+priv fn media_ids() -> rtc.rtp.ExtensionIds {
+    rtc.rtp.ExtensionIds { mid: .Some(1), transport_sequence: .Some(3), playout_delay: .Some(4), abs_send_time: .Some(5) }
+}
+
+priv fn stream_config(codec: rtc.rtp.Codec) -> rtc.rtp.StreamConfig {
+    let video = codec != .Opus
+    rtc.rtp.StreamConfig {
+        codec, payload_type: if video { 96 } else { 111 }, clock_rate: if video { 90_000 } else { 48_000 }
+        ssrc: if video { VIDEO } else { AUDIO }
+        rtx: if video { .Some(rtc.rtp.Rtx { ssrc: REPAIR, payload_type: 97 }) } else { .None }
+        mid: [0x30], first_sequence: 65_500, first_timestamp: 0xffff_ff00
+    }
+}
+
+/// An access unit of one slice behind parameter sets when it is a keyframe, filled from `dice`.
+/// The filling has no zeros, so it needs no emulation prevention.
+priv fn access_unit(codec: rtc.rtp.Codec, key: bool, size: u64, mut dice: std.rand.Rng) -> Vec<u8> {
+    let heads: Vec<Vec<u8>> = if codec == .H264 {
+        if key { [[0x67], [0x68], [0x65]] } else { [[0x41]] }
+    } else {
+        if key { [[0x40, 1], [0x42, 1], [0x44, 1], [0x26, 1]] } else { [[0x02, 1]] }
+    }
+    let out: Vec<u8> = []
+    for i in 0..heads.len() {
+        for b in [0u8, 0u8, 0u8, 1u8] { out.push_byte(b) }
+        for b in heads[i] { out.push_byte(b) }
+        for _ in 0..(if i + 1 == heads.len() { size } else { 12 }) { out.push_byte((1 + dice.below(255)).to_u8()) }
+    }
+    out
+}
+
+priv struct InFlight { at: u64, bytes: Vec<u8> }
+
+/// Sends 120 video frames and some audio through two SRTP sessions, with 5 percent loss each way.
+priv fn transfer(profile: rtc.srtp.Profile, codec: rtc.rtp.Codec, seed: u64) needs { rtc.crypto.Primitives } fails { rtc.srtp.Error, rtc.rtp.Error } {
+    let dice = std.rand.seeded(seed)
+    let there = new_pair(profile)?
+    let back = new_pair(profile)?
+    let sender = rtc.rtp.Sender.new(1_000_000, rtc.rtp.SenderConfig {
+        ids: media_ids(), max_packet: 1200, overhead: profile.overhead() + 28
+        rate: rtc.rtp.RateRange { min: 500_000, start: 4_000_000, max: 8_000_000 }, cname: "host"
+    })
+    assert sender.add_stream(stream_config(codec)) == .Some(0)
+    assert sender.add_stream(stream_config(.Opus)) == .Some(1)
+    let config = rtc.rtp.ReceiverConfig {
+        codec, payload_type: 96, clock_rate: 90_000, ssrc: VIDEO
+        rtx: .Some(rtc.rtp.Rtx { ssrc: REPAIR, payload_type: 97 }), local: VIEWER
+    }
+    let video = rtc.rtp.Receiver.new(config)
+    // As a connection does with what ICE measures.
+    video.set_rtt(20_000)
+    config.codec = .Opus
+    config.payload_type = 111
+    config.clock_rate = 48_000
+    config.ssrc = AUDIO
+    config.rtx = .None
+    let audio = rtc.rtp.Receiver.new(config)
+    let log = rtc.rtp.ArrivalLog.new()
+    let clock = rtc.rtp.ReportClock.new(1_000_000, seed)
+    let to_viewer: std.VecDeque<InFlight> = std.VecDeque.new()
+    let to_host: std.VecDeque<InFlight> = std.VecDeque.new()
+    let frames: Vec<Vec<u8>> = []
+    let sizes = 0u64
+    let shown = 0u64
+    let after = 0u64
+    // Frames without a picture: before the first one, and later.
+    let late = 0u64
+    let gaps = 0u64
+    let heard = 0u64
+    let key = true
+    for tick in 0..3000u64 {
+        let now = 1_000_000 + tick * 1000
+        let lossy = tick < 2000
+        if tick % 16 == 0 && frames.len() < 120 {
+            let frame = access_unit(codec, key, 200 + dice.below(8000), mut dice)
+            if sender.send_frame(now, 0, now, frame) {
+                sizes += frame.len()
+                frames.push(frame)
+                key = false
+            }
+        }
+        if tick % 20 == 0 && tick < 2000 { assert sender.send_frame(now, 1, now, [0x78, (tick / 20).to_u8()]) }
+        for o in sender.poll(now) {
+            let bytes = o.bytes.clone()
+            if o.rtcp { there.out.protect_rtcp(mut bytes)? } else { there.out.protect(mut bytes)? }
+            assert bytes.len() <= 1200
+            if !lossy || dice.unit() >= 0.05 { to_viewer.push_back(InFlight { at: now + 10_000, bytes }) }
+        }
+        while sender.next_event() is .Some(e) { if e == .KeyframeNeeded(0) { key = true } }
+        while to_viewer.front() is .Some(d) {
+            if d.at > now { break }
+            let bytes = d.bytes.clone()
+            let _ = to_viewer.pop_front()
+            if rtc.rtp.classify(bytes) == .Some(.Rtcp) {
+                there.back.unprotect_rtcp(mut bytes)?
+                for p in rtc.rtp.parse_rtcp(bytes)? {
+                    if p is .SenderReport { ssrc, info } {
+                        video.sender_report(now, ssrc, info)
+                        audio.sender_report(now, ssrc, info)
+                    }
+                }
+                continue
+            }
+            assert rtc.rtp.classify(bytes) == .Some(.Rtp)
+            there.back.unprotect(mut bytes)?
+            let p = rtc.rtp.parse(bytes, media_ids())?
+            if p.header.transport_sequence is .Some(n) { log.add(now, n) }
+            if video.wants(p.header.ssrc) { video.receive(now, bytes, p) } else { audio.receive(now, bytes, p) }
+        }
+        while video.next_frame() is .Some(f) {
+            // Each comes out byte for byte, in order, although some may be left out.
+            while after < frames.len() && frames[after] != f.data {
+                after += 1
+                if shown == 0 { late += 1 } else { gaps += 1 }
+            }
+            assert after < frames.len()
+            after += 1
+            shown += 1
+        }
+        while audio.next_frame() is .Some(f) {
+            assert f.data[0] == 0x78 && f.data.len() == 2
+            heard += 1
+        }
+        let feedback = video.poll(now)
+        while log.poll(now, VIEWER, VIDEO) is .Some(f) { feedback.push(.Transport(f)) }
+        if clock.due(now) {
+            let blocks = video.reports(now)
+            for b in audio.reports(now) { blocks.push(b) }
+            for p in rtc.rtp.receiver_report(VIEWER, "viewer", blocks) { feedback.push(p.clone()) }
+        }
+        if !feedback.is_empty() {
+            let bytes: Vec<u8> = []
+            for p in feedback { rtc.rtp.write_rtcp(mut bytes, p) }
+            back.out.protect_rtcp(mut bytes)?
+            if !lossy || dice.unit() >= 0.05 { to_host.push_back(InFlight { at: now + 10_000, bytes }) }
+        }
+        while to_host.front() is .Some(d) {
+            if d.at > now { break }
+            let bytes = d.bytes.clone()
+            let _ = to_host.pop_front()
+            assert rtc.rtp.classify(bytes) == .Some(.Rtcp)
+            back.back.unprotect_rtcp(mut bytes)?
+            sender.receive_rtcp(now, rtc.rtp.parse_rtcp(bytes)?)
+        }
+    }
+    assert frames.len() == 120 && sizes > 200_000
+    // Nobody can miss a packet before the first one that arrives. When the keyframe starts with a lost
+    // packet, a new one has to come, and the request for it can get lost too. After that every
+    // packet can be repaired: there is time for eight requests.
+    assert gaps == 0 && late <= 60 && shown + late == 120
+    assert heard >= 80 && heard <= 100
+    assert video.stats().repaired > 0
+    there.out.close()
+    there.back.close()
+    back.out.close()
+    back.back.close()
+}
+
+test "RTP: H.264 and Opus arrive intact through SRTP on a lossy link" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        transfer(PROFILES[seed % 3], .H264, seed)?
+    }
+}
+
+test "RTP: H.265 arrives intact through SRTP on a lossy link" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        transfer(PROFILES[seed % 3], .H265, seed)?
+    }
+}

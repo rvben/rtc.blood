@@ -1,0 +1,323 @@
+/// The handshake messages of DTLS 1.2 (RFC 5246 section 7.4, RFC 6347 section 4.3.2) as far as the
+/// one cipher suite needs them. Functions that read return `.None` for malformed input.
+namespace rtc.dtls
+
+const CLIENT_HELLO: u8 = 1
+const SERVER_HELLO: u8 = 2
+const HELLO_VERIFY_REQUEST: u8 = 3
+const CERTIFICATE: u8 = 11
+const SERVER_KEY_EXCHANGE: u8 = 12
+const CERTIFICATE_REQUEST: u8 = 13
+const SERVER_HELLO_DONE: u8 = 14
+const CERTIFICATE_VERIFY: u8 = 15
+const CLIENT_KEY_EXCHANGE: u8 = 16
+const FINISHED: u8 = 20
+
+/// DTLS 1.2 on the wire.
+const VERSION_1_2: u16 = 0xfefd
+/// TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 (RFC 5289 section 3.2).
+priv const SUITE: u16 = 0xc02b
+/// TLS_EMPTY_RENEGOTIATION_INFO_SCSV (RFC 5746 section 3.3).
+priv const RENEGOTIATION_SUITE: u16 = 0x00ff
+priv const P256: u16 = 23
+priv const ECDSA_SHA256_SCHEME: u16 = 0x0403
+priv const ECDSA_SIGN: u8 = 64
+priv const NAMED_CURVE: u8 = 3
+
+priv const EXT_GROUPS: u16 = 10
+priv const EXT_POINT_FORMATS: u16 = 11
+priv const EXT_SIGNATURES: u16 = 13
+priv const EXT_USE_SRTP: u16 = 14
+priv const EXT_ALPN: u16 = 16
+priv const EXT_MASTER_SECRET: u16 = 23
+priv const EXT_RENEGOTIATION: u16 = 0xff01
+
+/// What a hello's extensions say. The lists are reduced to whether they contain our one choice.
+struct Extensions {
+    /// `.None` without the extension.
+    p256: Option<bool>
+    ecdsa_sha256: Option<bool>
+    /// SRTP protection profiles in the order of the sender's preference.
+    srtp: Vec<u16>
+    /// The SRTP key identifier, which only a reply must leave empty.
+    srtp_mki: bool
+    webrtc: Option<bool>
+    /// Number of protocol names. A reply has exactly one.
+    protocols: u64
+    extended_master_secret: bool
+    renegotiation: bool
+    /// An extension that a server may send only to a client that asked for it.
+    unknown: bool
+}
+
+struct ClientHello { version: u16, random: [u8; 32], cookie: Vec<u8>, has_suite: bool, extensions: Extensions }
+
+struct ServerHello { version: u16, random: [u8; 32], has_suite: bool, extensions: Extensions }
+
+struct KeyExchange { point: Vec<u8>, params: Vec<u8>, signature: Vec<u8> }
+
+/// A list with a length of one or two bytes in front.
+priv fn list8(mut r: std.bytes.Reader) -> Option<Vec<u8>> {
+    let n = r.u8()?
+    .Some(r.take(n.to_u64())?.to_vec())
+}
+
+priv fn list16(mut r: std.bytes.Reader) -> Option<Vec<u8>> {
+    let n = r.u16_be()?
+    .Some(r.take(n.to_u64())?.to_vec())
+}
+
+priv fn random_of(mut r: std.bytes.Reader) -> Option<[u8; 32]> {
+    let from = r.take(32)?
+    let out = [0u8; 32]
+    for i in 0..32u64 { out[i] = from[i] }
+    .Some(out)
+}
+
+/// The numbers in a list of 16-bit values.
+priv fn values(list: [u8]) -> Option<Vec<u16>> {
+    if list.len() % 2 != 0 { return .None }
+    let out: Vec<u16> = []
+    for i in 0..list.len() / 2 { out.push((list[2 * i].to_u16() << 8) | list[2 * i + 1].to_u16()) }
+    .Some(out)
+}
+
+priv fn has(list: Vec<u16>, wanted: u16) -> bool {
+    for x in list { if x == wanted { return true } }
+    false
+}
+
+priv fn parse_extensions(mut r: std.bytes.Reader) -> Option<Extensions> {
+    let e = Extensions {
+        p256: .None, ecdsa_sha256: .None, srtp: [], srtp_mki: false, webrtc: .None, protocols: 0
+        extended_master_secret: false, renegotiation: false, unknown: false
+    }
+    // Old clients leave the whole block out.
+    if r.is_empty() { return .Some(e) }
+    let block = list16(mut r)?
+    if !r.is_empty() { return .None }
+    let all = std.bytes.Reader.new(block)
+    let seen: Vec<u16> = []
+    while !all.is_empty() {
+        let kind = all.u16_be()?
+        let content = list16(mut all)?
+        if has(seen, kind) || seen.len() >= 64 { return .None }
+        seen.push(kind)
+        let x = std.bytes.Reader.new(content)
+        if kind == EXT_GROUPS {
+            e.p256 = .Some(has(values(list16(mut x)?)?, P256))
+        } else if kind == EXT_SIGNATURES {
+            e.ecdsa_sha256 = .Some(has(values(list16(mut x)?)?, ECDSA_SHA256_SCHEME))
+        } else if kind == EXT_USE_SRTP {
+            e.srtp = values(list16(mut x)?)?
+            e.srtp_mki = !list8(mut x)?.is_empty()
+        } else if kind == EXT_ALPN {
+            let names = list16(mut x)?
+            let n = std.bytes.Reader.new(names)
+            let found = false
+            while !n.is_empty() {
+                let name = list8(mut n)?
+                if name.is_empty() { return .None }
+                e.protocols += 1
+                if rtc.crypto.same(name, b"webrtc") { found = true }
+            }
+            e.webrtc = .Some(found)
+        } else if kind == EXT_MASTER_SECRET {
+            e.extended_master_secret = true
+        } else if kind == EXT_RENEGOTIATION {
+            // Only a second handshake on one connection fills this in, and there is none.
+            if !list8(mut x)?.is_empty() { return .None }
+            e.renegotiation = true
+        } else if kind == EXT_POINT_FORMATS {
+            // Everyone must support the uncompressed format, the only one we use.
+            let _formats = list8(mut x)?
+        } else {
+            e.unknown = true
+            continue
+        }
+        if !x.is_empty() { return .None }
+    }
+    .Some(e)
+}
+
+fn parse_client_hello(body: [u8]) -> Option<ClientHello> {
+    let r = std.bytes.Reader.new(body)
+    let version = r.u16_be()?
+    let random = random_of(mut r)?
+    if list8(mut r)?.len() > 32 { return .None }
+    let cookie = list8(mut r)?
+    let suites = values(list16(mut r)?)?
+    let compression = list8(mut r)?
+    let uncompressed = false
+    for c in compression { if c == 0 { uncompressed = true } }
+    if !uncompressed { return .None }
+    let extensions = parse_extensions(mut r)?
+    if has(suites, RENEGOTIATION_SUITE) { extensions.renegotiation = true }
+    .Some(ClientHello { version, random, cookie, has_suite: has(suites, SUITE), extensions })
+}
+
+fn parse_server_hello(body: [u8]) -> Option<ServerHello> {
+    let r = std.bytes.Reader.new(body)
+    let version = r.u16_be()?
+    let random = random_of(mut r)?
+    if list8(mut r)?.len() > 32 { return .None }
+    let suite = r.u16_be()?
+    if r.u8()? != 0 { return .None }
+    .Some(ServerHello { version, random, has_suite: suite == SUITE, extensions: parse_extensions(mut r)? })
+}
+
+/// The cookie of a HelloVerifyRequest.
+fn parse_verify_request(body: [u8]) -> Option<Vec<u8>> {
+    let r = std.bytes.Reader.new(body)
+    let _version = r.u16_be()?
+    let cookie = list8(mut r)?
+    if !r.is_empty() { return .None }
+    .Some(cookie)
+}
+
+/// The first certificate of the chain. The others do not matter, since trust comes from the
+/// fingerprint of the first.
+fn parse_certificate(body: [u8]) -> Option<Vec<u8>> {
+    let total = u24_at(body, 0)?
+    let len = u24_at(body, 3)?
+    if total != body.len() - 3 || len + 3 > total || len == 0 { return .None }
+    .Some(body[6..6 + len].to_vec())
+}
+
+fn u24_at(d: [u8], at: u64) -> Option<u64> {
+    if at + 3 > d.len() { return .None }
+    .Some((d[at].to_u64() << 16) | (d[at + 1].to_u64() << 8) | d[at + 2].to_u64())
+}
+
+fn parse_key_exchange(body: [u8]) -> Option<KeyExchange> {
+    let r = std.bytes.Reader.new(body)
+    if r.u8()? != NAMED_CURVE || r.u16_be()? != P256 { return .None }
+    let point = list8(mut r)?
+    if point.len() != rtc.crypto.POINT_LEN { return .None }
+    let params = body[0..r.pos()].to_vec()
+    let signature = parse_signature(mut r)?
+    .Some(KeyExchange { point, params, signature })
+}
+
+priv fn parse_signature(mut r: std.bytes.Reader) -> Option<Vec<u8>> {
+    if r.u16_be()? != ECDSA_SHA256_SCHEME { return .None }
+    let signature = list16(mut r)?
+    if !r.is_empty() { return .None }
+    .Some(signature)
+}
+
+/// The signature of a CertificateVerify.
+fn parse_certificate_verify(body: [u8]) -> Option<Vec<u8>> {
+    let r = std.bytes.Reader.new(body)
+    parse_signature(mut r)
+}
+
+/// The point of a ClientKeyExchange.
+fn parse_client_key(body: [u8]) -> Option<Vec<u8>> {
+    let r = std.bytes.Reader.new(body)
+    let point = list8(mut r)?
+    if !r.is_empty() || point.len() != rtc.crypto.POINT_LEN { return .None }
+    .Some(point)
+}
+
+/// Whether our certificate satisfies a CertificateRequest.
+fn accepts_our_certificate(body: [u8]) -> Option<bool> {
+    let r = std.bytes.Reader.new(body)
+    let kinds = list8(mut r)?
+    let schemes = values(list16(mut r)?)?
+    let _authorities = list16(mut r)?
+    if !r.is_empty() { return .None }
+    let ecdsa = false
+    for k in kinds { if k == ECDSA_SIGN { ecdsa = true } }
+    .Some(ecdsa && has(schemes, ECDSA_SHA256_SCHEME))
+}
+
+priv fn put_extension(mut out: Vec<u8>, kind: u16, content: [u8]) {
+    out.push_u16_be(kind)
+    out.push_u16_be(content.len().to_u16())
+    out.push_bytes(content)
+}
+
+/// The content of `use_srtp`: profiles and an empty key identifier (RFC 5764 section 4.1.1).
+priv fn srtp_content(profiles: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_be((profiles.len() * 2).to_u16())
+    for p in profiles { out.push_u16_be(p) }
+    out.push_byte(0)
+    out
+}
+
+priv const ALPN_WEBRTC: [u8; 9] = [0, 7, 6, 'w', 'e', 'b', 'r', 't', 'c']
+
+fn client_hello(random: [u8; 32], cookie: [u8], profiles: [u16]) -> Vec<u8> requires cookie.len() < 256 {
+    let out: Vec<u8> = []
+    out.push_u16_be(VERSION_1_2)
+    out.push_bytes(random)
+    out.push_byte(0)
+    out.push_byte(cookie.len().to_u8())
+    out.push_bytes(cookie)
+    out.push_u16_be(2)
+    out.push_u16_be(SUITE)
+    out.push_bytes([1u8, 0])
+    let ext: Vec<u8> = []
+    put_extension(mut ext, EXT_MASTER_SECRET, [])
+    put_extension(mut ext, EXT_RENEGOTIATION, [0u8])
+    put_extension(mut ext, EXT_GROUPS, [0u8, 2, 0, 23])
+    put_extension(mut ext, EXT_POINT_FORMATS, [1u8, 0])
+    put_extension(mut ext, EXT_SIGNATURES, [0u8, 2, 4, 3])
+    put_extension(mut ext, EXT_ALPN, ALPN_WEBRTC)
+    if !profiles.is_empty() { put_extension(mut ext, EXT_USE_SRTP, srtp_content(profiles)) }
+    out.push_u16_be(ext.len().to_u16())
+    out.push_bytes(ext)
+    out
+}
+
+/// The reply to a client's extensions. A server answers only what the client sent.
+fn server_hello(random: [u8; 32], asked: Extensions, profile: Option<u16>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_be(VERSION_1_2)
+    out.push_bytes(random)
+    out.push_byte(0)
+    out.push_u16_be(SUITE)
+    out.push_byte(0)
+    let ext: Vec<u8> = []
+    put_extension(mut ext, EXT_MASTER_SECRET, [])
+    if asked.renegotiation { put_extension(mut ext, EXT_RENEGOTIATION, [0u8]) }
+    if asked.webrtc == .Some(true) { put_extension(mut ext, EXT_ALPN, ALPN_WEBRTC) }
+    if profile is .Some(p) { put_extension(mut ext, EXT_USE_SRTP, srtp_content([p])) }
+    out.push_u16_be(ext.len().to_u16())
+    out.push_bytes(ext)
+    out
+}
+
+fn certificate_message(certificate: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u24_be((certificate.len() + 3).to_u32())
+    out.push_u24_be(certificate.len().to_u32())
+    out.push_bytes(certificate)
+    out
+}
+
+/// The part of a ServerKeyExchange that is signed.
+fn key_params(point: [u8; 65]) -> Vec<u8> {
+    let out: Vec<u8> = [NAMED_CURVE, 0, 23, 65]
+    out.push_bytes(point)
+    out
+}
+
+/// A signature with its algorithm in front, as in CertificateVerify.
+fn signed(signature: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_be(ECDSA_SHA256_SCHEME)
+    out.push_u16_be(signature.len().to_u16())
+    out.push_bytes(signature)
+    out
+}
+
+fn certificate_request() -> Vec<u8> { [1u8, ECDSA_SIGN, 0, 2, 4, 3, 0, 0] }
+
+fn client_key(point: [u8; 65]) -> Vec<u8> {
+    let out: Vec<u8> = [65u8]
+    out.push_bytes(point)
+    out
+}

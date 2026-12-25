@@ -1,0 +1,379 @@
+/// STUN messages (RFC 8489) with the attributes of ICE (RFC 8445) and TURN (RFC 8656).
+namespace rtc.stun
+
+/// Why bytes are not a STUN message, or not one to act on.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The bytes do not follow the STUN format.
+    Malformed
+    /// The fingerprint or the message integrity is absent or wrong.
+    Unauthentic
+    /// The cryptographic provider failed.
+    Crypto
+}
+
+@derive(Copy, Eq, Show)
+pub enum Class { Request, Indication, Success, Failure }
+
+pub const BINDING: u16 = 0x001
+pub const ALLOCATE: u16 = 0x003
+pub const REFRESH: u16 = 0x004
+pub const SEND: u16 = 0x006
+pub const DATA_INDICATION: u16 = 0x007
+pub const CREATE_PERMISSION: u16 = 0x008
+pub const CHANNEL_BIND: u16 = 0x009
+
+pub const MAPPED_ADDRESS: u16 = 0x0001
+pub const USERNAME: u16 = 0x0006
+pub const MESSAGE_INTEGRITY: u16 = 0x0008
+pub const ERROR_CODE: u16 = 0x0009
+pub const UNKNOWN_ATTRIBUTES: u16 = 0x000a
+pub const CHANNEL_NUMBER: u16 = 0x000c
+pub const LIFETIME: u16 = 0x000d
+pub const XOR_PEER_ADDRESS: u16 = 0x0012
+pub const DATA: u16 = 0x0013
+pub const REALM: u16 = 0x0014
+pub const NONCE: u16 = 0x0015
+pub const XOR_RELAYED_ADDRESS: u16 = 0x0016
+pub const REQUESTED_TRANSPORT: u16 = 0x0019
+pub const MESSAGE_INTEGRITY_SHA256: u16 = 0x001c
+pub const XOR_MAPPED_ADDRESS: u16 = 0x0020
+pub const PRIORITY: u16 = 0x0024
+pub const USE_CANDIDATE: u16 = 0x0025
+pub const SOFTWARE: u16 = 0x8022
+pub const PASSWORD_ALGORITHM: u16 = 0x001d
+pub const PASSWORD_ALGORITHMS: u16 = 0x8002
+pub const ALTERNATE_SERVER: u16 = 0x8023
+pub const FINGERPRINT: u16 = 0x8028
+pub const ICE_CONTROLLED: u16 = 0x8029
+pub const ICE_CONTROLLING: u16 = 0x802a
+
+priv const COOKIE: u32 = 0x2112_a442
+priv const FINGERPRINT_XOR: u32 = 0x5354_554e
+priv const HEADER: u64 = 20
+
+/// More attributes than any message of ICE or TURN holds. Bounds the work for a hostile packet.
+priv const MAX_ATTRIBUTES: u64 = 32
+
+/// Where an attribute's value is in the packet, without its padding.
+@derive(Copy, Eq, Show)
+pub struct Attribute { pub kind: u16, pub start: u64, pub end: u64 }
+
+/// A decoded message. Its attributes refer to the packet it came from, so the accessors take that
+/// packet again.
+@derive(Eq, Show)
+pub struct Message {
+    pub class: Class
+    pub method: u16
+    pub transaction: [u8; 12]
+    /// Attributes in order, without those that follow the message integrity and so are not covered
+    /// by it.
+    pub attributes: Vec<Attribute>
+    /// Where the `MESSAGE-INTEGRITY` attribute starts.
+    integrity_at: Option<u64>
+    /// Where the `FINGERPRINT` attribute starts.
+    fingerprint_at: Option<u64>
+    /// Where the `MESSAGE-INTEGRITY-SHA256` attribute starts, and the length of its value.
+    sha256_at: Option<(u64, u64)>
+}
+
+/// Whether a datagram can be STUN when it shares a socket with DTLS and RTP (RFC 7983).
+pub fn looks_like(packet: [u8]) -> bool {
+    let r = std.bytes.Reader.new(packet)
+    let .Some(first) = r.u8() else { return false }
+    if first > 3 { return false }
+    let .Some(_) = r.skip(3) else { return false }
+    r.u32_be() == .Some(COOKIE)
+}
+
+/// Decodes one datagram. Checks the format only: call `check_fingerprint` and `check_integrity`
+/// before acting on the contents.
+pub fn decode(packet: [u8]) -> Message fails { Error } {
+    let r = std.bytes.Reader.new(packet)
+    let kind = r.u16_be() ?? fail Error.Malformed
+    let length = r.u16_be() ?? fail Error.Malformed
+    let cookie = r.u32_be() ?? fail Error.Malformed
+    let id = r.take(12) ?? fail Error.Malformed
+    // Higher types belong to other protocols on a shared port (RFC 7983 section 7).
+    if kind >= 0x0400 || cookie != COOKIE { fail Error.Malformed }
+    if length % 4 != 0 || length.to_u64() + HEADER != packet.len() { fail Error.Malformed }
+    let transaction: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 { transaction[i] = id[i] }
+
+    let m = Message {
+        class: class_of(kind)
+        method: (kind & 0x000f) | ((kind & 0x00e0) >> 1) | ((kind & 0x3e00) >> 2)
+        transaction
+        attributes: []
+        integrity_at: .None
+        fingerprint_at: .None
+        sha256_at: .None
+    }
+    let covered = true
+    let seen = 0u64
+    while !r.is_empty() {
+        // The fingerprint is the last attribute.
+        if m.fingerprint_at is .Some(_) { fail Error.Malformed }
+        seen += 1
+        if seen > MAX_ATTRIBUTES { fail Error.Malformed }
+        let at = r.pos()
+        let attribute = r.u16_be() ?? fail Error.Malformed
+        let size = (r.u16_be() ?? fail Error.Malformed).to_u64()
+        let start = r.pos()
+        let _ = r.skip((size + 3) / 4 * 4) ?? fail Error.Malformed
+        if attribute == FINGERPRINT {
+            if size != 4 { fail Error.Malformed }
+            m.fingerprint_at = .Some(at)
+        } else if attribute == MESSAGE_INTEGRITY && covered {
+            if size != 20 { fail Error.Malformed }
+            m.integrity_at = .Some(at)
+            covered = false
+        } else if attribute == MESSAGE_INTEGRITY_SHA256 {
+            // RFC 8489 section 14.6: the value may be cut short, to no less than 16 bytes.
+            if size < 16 || size > 32 || size % 4 != 0 { fail Error.Malformed }
+            if m.sha256_at is .None { m.sha256_at = .Some((at, size)) }
+            covered = false
+        } else if covered {
+            m.attributes.push(Attribute { kind: attribute, start, end: start + size })
+        }
+    }
+    m
+}
+
+priv fn class_of(kind: u16) -> Class {
+    match kind & 0x0110 {
+        0x0000 => Class.Request
+        0x0010 => Class.Indication
+        0x0100 => Class.Success
+        _ => Class.Failure
+    }
+}
+
+priv fn type_of(class: Class, method: u16) -> u16 {
+    let bits: u16 = match class {
+        .Request => 0x0000
+        .Indication => 0x0010
+        .Success => 0x0100
+        .Failure => 0x0110
+    }
+    bits | (method & 0x000f) | ((method & 0x0070) << 1) | ((method & 0x0f80) << 2)
+}
+
+/// The value of the first attribute of this kind. Later ones are ignored, as RFC 8489 requires.
+pub fn Message.find(m: Message, packet: [u8], kind: u16) -> Option<[u8]> {
+    for a in m.attributes {
+        if a.kind == kind && a.end <= packet.len() { return .Some(packet[a.start..a.end]) }
+    }
+    .None
+}
+
+pub fn Message.has(m: Message, kind: u16) -> bool {
+    for a in m.attributes { if a.kind == kind { return true } }
+    false
+}
+
+/// A 32-bit attribute, or `.None` when it is absent or has another size.
+pub fn Message.u32_of(m: Message, packet: [u8], kind: u16) -> Option<u32> {
+    let value = m.find(packet, kind)?
+    if value.len() != 4 { return .None }
+    let r = std.bytes.Reader.new(value)
+    r.u32_be()
+}
+
+/// A 64-bit attribute, or `.None` when it is absent or has another size.
+pub fn Message.u64_of(m: Message, packet: [u8], kind: u16) -> Option<u64> {
+    let value = m.find(packet, kind)?
+    if value.len() != 8 { return .None }
+    let r = std.bytes.Reader.new(value)
+    r.u64_be()
+}
+
+/// The code of an `ERROR-CODE` attribute, between 300 and 699.
+pub fn Message.error_code(m: Message, packet: [u8]) -> Option<u16> {
+    let value = m.find(packet, ERROR_CODE)?
+    if value.len() < 4 { return .None }
+    let hundreds = (value[2] & 7).to_u16()
+    let units = value[3].to_u16()
+    if hundreds < 3 || hundreds > 6 || units > 99 { return .None }
+    .Some(hundreds * 100 + units)
+}
+
+/// An address that is combined with the cookie and transaction ID, such as `XOR-MAPPED-ADDRESS`.
+pub fn Message.address(m: Message, packet: [u8], kind: u16) -> Option<std.sys.SocketAddr> {
+    let value = m.find(packet, kind)?
+    let r = std.bytes.Reader.new(value)
+    let _ = r.u8()?
+    let family = r.u8()?
+    let port = r.u16_be()? ^ (COOKIE >> 16).to_u16()
+    if family == 1 && value.len() == 8 {
+        return .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(r.u32_be()? ^ COOKIE), port))
+    }
+    if family == 2 && value.len() == 20 {
+        let mask = address_mask(m.transaction)
+        let ip: [u8; 16] = [0u8; 16]
+        for i in 0..16u64 { ip[i] = value[4 + i] ^ mask[i] }
+        return .Some(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(ip), port))
+    }
+    .None
+}
+
+/// Attributes that this implementation must understand to process the message but does not. RFC 8489
+/// section 6.3.1 answers a request that has any with error 420.
+pub fn Message.unknown(m: Message) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for a in m.attributes {
+        if a.kind < 0x8000 && !is_known(a.kind) { out.push(a.kind) }
+    }
+    out
+}
+
+priv fn is_known(kind: u16) -> bool {
+    kind == MAPPED_ADDRESS || kind == USERNAME || kind == ERROR_CODE || kind == UNKNOWN_ATTRIBUTES ||
+        kind == CHANNEL_NUMBER || kind == LIFETIME || kind == XOR_PEER_ADDRESS || kind == DATA ||
+        kind == REALM || kind == NONCE || kind == XOR_RELAYED_ADDRESS || kind == REQUESTED_TRANSPORT ||
+        kind == XOR_MAPPED_ADDRESS || kind == PRIORITY || kind == USE_CANDIDATE || kind == PASSWORD_ALGORITHM
+}
+
+/// Succeeds when the message ends with a correct fingerprint.
+pub fn Message.check_fingerprint(m: Message, packet: [u8]) fails { Error } {
+    let at = m.fingerprint_at ?? fail Error.Unauthentic
+    if at + 8 != packet.len() { fail Error.Unauthentic }
+    let r = std.bytes.Reader.new(packet[at + 4..at + 8])
+    let sent = r.u32_be() ?? fail Error.Unauthentic
+    if sent != rtc.wire.crc32(packet[0..at]) ^ FINGERPRINT_XOR { fail Error.Unauthentic }
+}
+
+/// Succeeds when the message integrity was made with `key`: the password for ICE, the MD5 of the
+/// long-term credential for TURN.
+pub fn Message.check_integrity(m: Message, packet: [u8], key: [u8]) needs { rtc.crypto.Primitives } fails { Error } {
+    let at = m.integrity_at ?? fail Error.Unauthentic
+    if at + 24 > packet.len() { fail Error.Unauthentic }
+    // The length in the header counts up to the end of the integrity attribute only.
+    let covered = packet[0..at].to_vec()
+    covered.put_u16_be(2, (at + 24 - HEADER).to_u16())
+    let want = rtc.crypto.Primitives.hmac_sha1(key, covered) catch { _ => fail Error.Crypto }
+    if !rtc.crypto.same(want, packet[at + 4..at + 24]) { fail Error.Unauthentic }
+}
+
+/// Succeeds when `MESSAGE-INTEGRITY-SHA256` was made with `key`.
+pub fn Message.check_integrity_sha256(m: Message, packet: [u8], key: [u8]) needs { rtc.crypto.Primitives } fails { Error } {
+    let (at, size) = m.sha256_at ?? fail Error.Unauthentic
+    if at + 4 + size > packet.len() { fail Error.Unauthentic }
+    let covered = packet[0..at].to_vec()
+    covered.put_u16_be(2, (at + 4 + size - HEADER).to_u16())
+    let want = rtc.crypto.Primitives.hmac_sha256(key, covered) catch { _ => fail Error.Crypto }
+    if !rtc.crypto.same(want[0..size], packet[at + 4..at + 4 + size]) { fail Error.Unauthentic }
+}
+
+/// An address in the plain form, such as `ALTERNATE-SERVER` and `MAPPED-ADDRESS`.
+pub fn Message.plain_address(m: Message, packet: [u8], kind: u16) -> Option<std.sys.SocketAddr> {
+    let value = m.find(packet, kind)?
+    let r = std.bytes.Reader.new(value)
+    let _ = r.u8()?
+    let family = r.u8()?
+    let port = r.u16_be()?
+    if family == 1 && value.len() == 8 {
+        return .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(r.u32_be()?), port))
+    }
+    if family == 2 && value.len() == 20 {
+        let ip: [u8; 16] = [0u8; 16]
+        for i in 0..16u64 { ip[i] = value[4 + i] }
+        return .Some(std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(ip), port))
+    }
+    .None
+}
+
+/// Builds one message. Add attributes, then `authenticate` when the message has a password, then
+/// `finish`.
+pub struct Writer { out: Vec<u8> }
+
+pub fn Writer.new(class: Class, method: u16, transaction: [u8; 12]) -> Writer {
+    let out: Vec<u8> = Vec.with_capacity<u8>(128)
+    out.push_u16_be(type_of(class, method))
+    out.push_u16_be(0)
+    out.push_u32_be(COOKIE)
+    out.push_bytes(transaction)
+    Writer { out }
+}
+
+/// Adds an attribute. `value` must stay below 64 KiB; every caller passes a short field or one
+/// datagram.
+pub fn Writer.bytes(mut w: Writer, kind: u16, value: [u8]) requires value.len() < 0xffff {
+    w.out.push_u16_be(kind)
+    w.out.push_u16_be(value.len().to_u16())
+    w.out.push_bytes(value)
+    while w.out.len() % 4 != 0 { w.out.push_byte(0) }
+}
+
+pub fn Writer.flag(mut w: Writer, kind: u16) { w.bytes(kind, b"") }
+
+pub fn Writer.u32(mut w: Writer, kind: u16, value: u32) {
+    w.out.push_u16_be(kind)
+    w.out.push_u16_be(4)
+    w.out.push_u32_be(value)
+}
+
+pub fn Writer.u64(mut w: Writer, kind: u16, value: u64) {
+    w.out.push_u16_be(kind)
+    w.out.push_u16_be(8)
+    w.out.push_u64_be(value)
+}
+
+pub fn Writer.error(mut w: Writer, code: u16, reason: str) requires code >= 300 && code < 700 {
+    let value: Vec<u8> = [0u8, 0u8, (code / 100).to_u8(), (code % 100).to_u8()]
+    value.push_bytes(std.bytes.of_str(reason))
+    w.bytes(ERROR_CODE, value)
+}
+
+/// Adds an address combined with the cookie and transaction ID.
+pub fn Writer.address(mut w: Writer, kind: u16, addr: std.sys.SocketAddr) {
+    let value: Vec<u8> = Vec.with_capacity<u8>(20)
+    value.push_byte(0)
+    value.push_byte(if addr.is_v4() { 1u8 } else { 2u8 })
+    value.push_u16_be(addr.port() ^ (COOKIE >> 16).to_u16())
+    match addr.ip() {
+        .V4(ip) => value.push_u32_be(ip.bits() ^ COOKIE)
+        .V6(ip) => {
+            let transaction: [u8; 12] = [0u8; 12]
+            for i in 0..12u64 { transaction[i] = w.out[8 + i] }
+            let mask = address_mask(transaction)
+            let octets = ip.octets()
+            for i in 0..16u64 { value.push_byte(octets[i] ^ mask[i]) }
+        }
+    }
+    w.bytes(kind, value)
+}
+
+priv fn address_mask(transaction: [u8; 12]) -> [u8; 16] {
+    let mask: [u8; 16] = [0x21u8, 0x12u8, 0xa4u8, 0x42u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    for i in 0..12u64 { mask[4 + i] = transaction[i] }
+    mask
+}
+
+/// Adds the message integrity over everything written so far.
+pub fn Writer.authenticate(mut w: Writer, key: [u8]) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    w.set_length(24)
+    let mac = rtc.crypto.Primitives.hmac_sha1(key, w.out)?
+    w.bytes(MESSAGE_INTEGRITY, mac)
+}
+
+/// Adds `MESSAGE-INTEGRITY-SHA256` over everything written so far.
+pub fn Writer.authenticate_sha256(mut w: Writer, key: [u8]) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    w.set_length(36)
+    let mac = rtc.crypto.Primitives.hmac_sha256(key, w.out)?
+    w.bytes(MESSAGE_INTEGRITY_SHA256, mac)
+}
+
+/// Adds the fingerprint and returns the datagram.
+pub fn Writer.finish(move w: Writer) -> Vec<u8> {
+    w.set_length(8)
+    let sum = rtc.wire.crc32(w.out) ^ FINGERPRINT_XOR
+    w.u32(FINGERPRINT, sum)
+    w.out
+}
+
+/// Sets the header's length to what is written plus `more` bytes that follow.
+priv fn Writer.set_length(mut w: Writer, more: u64) {
+    let length = w.out.len() - HEADER + more
+    w.out.put_u16_be(2, length.to_u16())
+}

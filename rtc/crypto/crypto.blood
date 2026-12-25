@@ -1,0 +1,84 @@
+namespace rtc.crypto
+
+/// Why a cryptographic operation did not produce a result.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Authentication failed: a tag, signature or public key is not valid. Expected for hostile input.
+    Rejected
+    /// A length, key size or key handle is not usable for the operation.
+    BadInput
+    /// The library failed for a reason of its own, such as running out of key slots.
+    Internal
+}
+
+/// Length in bytes of an AES-GCM tag.
+pub const TAG_LEN: u64 = 16
+
+/// Length in bytes of an AES-GCM nonce.
+pub const NONCE_LEN: u64 = 12
+
+/// Length in bytes of an uncompressed P-256 point: `0x04`, X, Y.
+pub const POINT_LEN: u64 = 65
+
+/// A key held by the provider. It stays valid until `Primitives.release`. A released handle is
+/// refused with `Error.BadInput`, also when its slot was used again.
+@derive(Copy, Eq, Show)
+pub struct Key { pub id: u64 }
+
+/// The cryptographic operations of DTLS 1.2, SRTP and STUN.
+///
+/// Every `Key` belongs to the thread that uses it: two threads must not use one key at once.
+pub shareable service Primitives {
+    fn sha256(data: [u8]) -> [u8; 32] fails { Error };
+    fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] fails { Error };
+    fn hmac_sha1(key: [u8], data: [u8]) -> [u8; 20] fails { Error };
+    /// MD5, only for the key of the long-term credentials of STUN and TURN (RFC 8489 section
+    /// 9.2.2). It does not resist collisions: use nothing else from it.
+    fn md5(data: [u8]) -> [u8; 16] fails { Error };
+
+    /// AES-GCM key of 16 or 32 bytes.
+    fn gcm_key(key: [u8]) -> Key fails { Error };
+    /// Encrypts `body` in place. Its last `TAG_LEN` bytes receive the tag.
+    fn gcm_seal(key: Key, nonce: [u8], aad: [u8], mut body: [u8]) fails { Error };
+    /// Checks the tag in the last `TAG_LEN` bytes of `body` and decrypts the rest in place. After a
+    /// failure the contents of `body` must not be used.
+    fn gcm_open(key: Key, nonce: [u8], aad: [u8], mut body: [u8]) fails { Error };
+    /// `gcm_seal` where the first `aad_len` bytes of `packet` are the additional data.
+    fn gcm_seal_packet(key: Key, nonce: [u8], mut packet: [u8], aad_len: u64) fails { Error };
+    /// `gcm_open` where the first `aad_len` bytes of `packet` are the additional data.
+    fn gcm_open_packet(key: Key, nonce: [u8], mut packet: [u8], aad_len: u64) fails { Error };
+
+    /// AES counter mode key of 16 or 32 bytes.
+    fn ctr_key(key: [u8]) -> Key fails { Error };
+    /// Exclusive-or of `data` with the key stream that starts at the 16-byte counter block `iv`.
+    fn ctr_xor(key: Key, iv: [u8], mut data: [u8]) fails { Error };
+
+    /// HMAC-SHA1 key for repeated use.
+    fn mac_key(key: [u8]) -> Key fails { Error };
+    /// HMAC-SHA1 over `head` followed by `tail`.
+    fn mac_sha1(key: Key, head: [u8], tail: [u8]) -> [u8; 20] fails { Error };
+
+    /// A new random P-256 private key, for key agreement or for signing.
+    fn p256_generate() -> Key fails { Error };
+    /// The P-256 private key with this 32-byte secret scalar.
+    fn p256_import(secret: [u8]) -> Key fails { Error };
+    /// The uncompressed public point.
+    fn p256_public(key: Key) -> [u8; 65] fails { Error };
+    /// ECDH: the X coordinate of the shared point. Refuses a `peer` that is not on the curve.
+    fn p256_agree(key: Key, peer: [u8]) -> [u8; 32] fails { Error };
+    /// ECDSA with SHA-256 over `message`. Returns the DER signature.
+    fn p256_sign(key: Key, message: [u8]) -> Vec<u8> fails { Error };
+    /// Succeeds only when `signature` (DER) is valid for `message` under the `public` point.
+    fn p256_verify(public: [u8], message: [u8], signature: [u8]) fails { Error };
+
+    /// Erases a key. Ignores a handle that is not in use.
+    fn release(key: Key);
+}
+
+/// Whether two byte strings are equal, in time that depends only on their lengths.
+pub fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let diff = 0u8
+    for i in 0..a.len() { diff = diff | (a[i] ^ b[i]) }
+    diff == 0
+}

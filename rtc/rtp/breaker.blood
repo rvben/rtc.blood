@@ -1,0 +1,137 @@
+/// Stops a stream that does harm or that nobody receives (RFC 8083). This is a last resort for when
+/// the rate control has failed.
+namespace rtc.rtp
+
+@derive(Copy, Eq, Show)
+pub enum StopReason {
+    /// No reports have come for 15 seconds (section 4.1).
+    NoReports
+    /// Reports come, but say that nothing arrives (section 4.2).
+    NothingArrives
+    /// Ten times more is sent than TCP would send with this much loss (section 4.3).
+    Congestion
+}
+
+/// What a report means for the stream.
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    Continue
+    /// Send ten times less, to see whether that ends the congestion (section 4.3). When it does not,
+    /// `Stop` follows.
+    Ease
+    Stop(StopReason)
+}
+
+/// Three times the smallest report interval of RFC 3550, which section 4.1 prescribes.
+priv const REPORT_TIMEOUT: u64 = 15_000_000
+/// Reports in a row without progress. The interval of the reports is longer than a frame or a round
+/// trip here, so section 4.2 gives five.
+priv const STALLED: u32 = 5
+
+@derive(Copy)
+priv struct Heard { at: u64, loss: f64, rate: f64, packets: u64 }
+
+pub struct Breaker {
+    /// The time of the first packet or the last report.
+    since: Option<u64>
+    highest: Option<u32>
+    stalled: u32
+    packets: u64
+    octets: u64
+    reports: std.VecDeque<Heard>
+    /// Reports since the start or the last `Ease`.
+    heard: u64
+    eased: bool
+    /// The last report showed too much as well.
+    over: bool
+    /// Payload bytes per second above which this is harm.
+    limit: Option<f64>
+}
+
+pub fn Breaker.new() -> Breaker {
+    Breaker { since: .None, highest: .None, stalled: 0, packets: 0, octets: 0, reports: std.VecDeque.new(), heard: 0, eased: false, over: false, limit: .None }
+}
+
+/// Tells that a packet went out.
+pub fn Breaker.sending(mut b: Breaker, now: u64) { if b.since is .None { b.since = .Some(now) } }
+
+pub fn Breaker.deadline(b: Breaker) -> Option<u64> {
+    let at = b.since?
+    .Some(at + REPORT_TIMEOUT)
+}
+
+pub fn Breaker.tick(b: Breaker, now: u64) -> Option<StopReason> {
+    if b.deadline() is .Some(at) { if now >= at { return .Some(.NoReports) } }
+    .None
+}
+
+/// Takes in a report. `packets` and `octets` are what was sent in all; `rtt` is in microseconds.
+pub fn Breaker.report(mut b: Breaker, now: u64, block: ReportBlock, rtt: u64, packets: u64, octets: u64) -> Verdict {
+    let last = b.since.unwrap_or(now)
+    let interval = now - std.num.min(last, now)
+    // Reports that come close together are one in the eyes of the rules.
+    if b.highest is .Some(_) && interval < 250_000 { return .Continue }
+    b.since = .Some(now)
+    let sent = packets - std.num.min(b.packets, packets)
+    let bytes = octets - std.num.min(b.octets, octets)
+    b.packets = packets
+    b.octets = octets
+    let moved = if b.highest is .Some(h) { block.highest != h } else { true }
+    b.highest = .Some(block.highest)
+    if moved { b.stalled = 0 } else if sent > 0 { b.stalled += 1 }
+    if b.stalled >= STALLED { return .Stop(.NothingArrives) }
+    if interval == 0 { return .Continue }
+
+    let seconds = interval.to_f64() / 1_000_000.0
+    b.reports.push_back(Heard { at: interval, loss: block.fraction_lost.to_f64() / 256.0, rate: bytes.to_f64() / seconds, packets: sent })
+    b.heard += 1
+    let size = if packets > 0 { octets.to_f64() / packets.to_f64() } else { 0.0 }
+
+    // Section 4.3: CB_INTERVAL, in reports, with one frame per group and a frame time below the
+    // other terms.
+    let round = rtt.to_f64() / 1_000_000.0
+    let span = std.f64.min(std.f64.max(10.0 * round, 3.0 * seconds), 15.0)
+    let need = std.num.clamp(std.f64.ceil(span / seconds).to_u64(), 3u64, 60u64)
+    while b.reports.len() > need { let _ = b.reports.pop_front() }
+    b.limit = .None
+    if round <= 0.0 { return .Continue }
+    let time = 0.0
+    let loss = 0.0
+    // The rate now, not the mean, so that a sender that has slowed down already is left alone.
+    let sending = 0.0
+    let count = 0u64
+    for i in 0..b.reports.len() {
+        if b.reports.get(i) is .Some(h) {
+            time += h.at.to_f64()
+            loss += h.loss * h.at.to_f64()
+            sending = h.rate
+            count += h.packets
+        }
+    }
+    let p = loss / time
+    if p > 0.0 { b.limit = .Some(10.0 * size / (round * std.f64.pow(2.0 * p / 3.0, 0.5))) }
+    if b.heard <= need { return .Continue }
+    let harm = count >= need && b.limit is .Some(most) && sending > most
+    if !harm {
+        b.eased = false
+        b.over = false
+        return .Continue
+    }
+    // The interval of this report began before anyone here could know of the loss. From now on `limit`
+    // holds the rate control back. The next interval tells whether that works. After `Ease` all of them
+    // began later.
+    if !b.over && !b.eased {
+        b.over = true
+        return .Continue
+    }
+    b.over = false
+    if b.eased { return .Stop(.Congestion) }
+    b.eased = true
+    b.heard = 0
+    b.reports.clear()
+    .Ease
+}
+
+/// The rate in payload bytes per second at which this stops the stream, with the loss of late.
+/// `.None` without loss.
+pub fn Breaker.limit(b: Breaker) -> Option<f64> { b.limit }

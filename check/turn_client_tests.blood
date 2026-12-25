@@ -1,0 +1,157 @@
+/// The TURN client alone against the server of the tests.
+namespace check
+
+priv const CLIENT: str = "192.0.2.1:5000"
+priv const PEER: str = "192.0.2.2:5000"
+
+priv struct Bench { client: rtc.turn.Client, server: FakeRelay, now: u64, events: Vec<rtc.turn.Event>, received: Vec<rtc.turn.Received>, sent: Vec<Sent>, deaf: bool }
+
+priv fn Bench.new(password: str, reliable: bool) -> Bench needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let now = 7 * SECOND
+    let client = rtc.turn.Client.new(now, rtc.turn.Credentials { username: "viewer", password: password.clone() }, reliable, seed_of(9, 1))?
+    Bench { client, server: FakeRelay.new(), now, events: [], received: [], sent: [], deaf: false }
+}
+
+/// Carries messages both ways until nothing is left, without time passing.
+priv fn Bench.settle(mut p: Bench) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    loop {
+        let out: Vec<Sent> = []
+        while p.client.poll_transmit() is .Some(packet) {
+            if !p.deaf { p.server.receive(p.now, address(CLIENT), packet, mut out)? }
+        }
+        if out.is_empty() { break }
+        for s in out {
+            if s.to == address(CLIENT) {
+                if p.client.receive(p.now, s.packet)? is .Some(r) { p.received.push(r) }
+            } else {
+                p.sent.push(s.clone())
+            }
+        }
+    }
+    while p.client.poll_event() is .Some(e) { p.events.push(e) }
+}
+
+/// Runs the timers of the client until `end`.
+priv fn Bench.run(mut p: Bench, time: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let end = p.now + time
+    let steps = 0u64
+    p.settle()?
+    while p.client.deadline() is .Some(t) && t <= end {
+        steps += 1
+        assert steps < 1000
+        p.now = std.num.max(p.now, t)
+        p.client.handle_timeout(p.now)?
+        p.settle()?
+    }
+    p.now = end
+}
+
+priv fn Bench.from_peer(mut p: Bench, data: [u8]) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let out: Vec<Sent> = []
+    let relayed = p.client.relayed() ?? return
+    p.server.from_peer(p.now, relayed, address(PEER), data, mut out)?
+    for s in out { if p.client.receive(p.now, s.packet)? is .Some(r) { p.received.push(r) } }
+}
+
+test "TURN: allocates, permits, binds a channel and releases" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        for reliable in [false, true] {
+            let p = Bench.new("secret", reliable)?
+            p.settle()?
+            assert p.events.len() == 1
+            assert p.events[0] is .Allocated { relayed, mapped: .Some(_) } && relayed == address("203.0.113.10:50000")
+            // Nothing from a peer without a permission.
+            p.from_peer(b"early")?
+            assert p.received.is_empty()
+
+            assert p.client.send(p.now, address(PEER), b"hello")?
+            p.settle()?
+            assert p.sent.len() == 1 && p.server.indications == 1 && rtc.crypto.same(p.sent[0].packet, b"hello")
+            p.from_peer(b"back")?
+            assert p.received.len() == 1 && rtc.crypto.same(p.received[0].data, b"back") && p.received[0].peer == address(PEER)
+
+            p.client.bind(p.now, address(PEER))?
+            p.settle()?
+            assert p.client.send(p.now, address(PEER), b"short")?
+            p.settle()?
+            assert p.server.channel_messages == 1 && rtc.crypto.same(p.sent[1].packet, b"short")
+            p.from_peer(b"again")?
+            assert p.received.len() == 2 && rtc.crypto.same(p.received[1].data, b"again")
+
+            p.client.close(p.now)?
+            p.settle()?
+            assert p.events[1] == rtc.turn.Event.Released && p.client.is_done() && p.server.allocations.is_empty()
+            assert p.client.deadline() is .None
+        }
+    }
+}
+
+test "TURN: a wrong password fails at once" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let p = Bench.new("wrong", false)?
+        p.settle()?
+        assert p.events.len() == 1 && p.events[0] == rtc.turn.Event.Failed(.Unauthorized)
+        assert p.client.is_done()
+    }
+}
+
+test "TURN: a server that never answers is given up" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        for reliable in [false, true] {
+            let p = Bench.new("secret", reliable)?
+            p.deaf = true
+            p.run(39 * SECOND)?
+            assert p.events.is_empty()
+            p.run(SECOND)?
+            assert p.events.len() == 1 && p.events[0] == rtc.turn.Event.Failed(.Timeout)
+        }
+    }
+}
+
+test "TURN: the allocation and what it lets through stay for an hour" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let p = Bench.new("secret", false)?
+        p.server.nonce_life = 700 * SECOND
+        p.settle()?
+        p.client.bind(p.now, address(PEER))?
+        p.run(3600 * SECOND)?
+        assert p.server.stale_answers > 0 && p.server.refreshes >= 6
+        assert p.client.send(p.now, address(PEER), b"late")?
+        p.settle()?
+        assert p.server.channel_messages == 1
+        p.from_peer(b"answer")?
+        assert p.received.len() == 1 && p.events.len() == 1
+    }
+}
+
+test "TURN: an allocation that the server forgot is reported as lost" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let p = Bench.new("secret", false)?
+        p.settle()?
+        p.server.allocations.clear()
+        p.run(600 * SECOND)?
+        assert p.events.len() == 2 && p.events[1] == rtc.turn.Event.Failed(.Lost(437))
+        assert p.client.relayed() is .None && !p.client.send(p.now, address(PEER), b"x")?
+    }
+}
+
+/// Refusals that the server of the tests never gives, written by hand.
+priv fn turned_down(request: [u8], code: u16, other: Option<std.sys.SocketAddr>) -> Vec<u8> fails { rtc.stun.Error } {
+    let m = rtc.stun.decode(request)?
+    let w = rtc.stun.Writer.new(rtc.stun.Class.Failure, m.method, m.transaction)
+    w.error(code, "")
+    if other is .Some(a) { w.address(rtc.stun.ALTERNATE_SERVER, a) }
+    w.finish()
+}
+
+test "TURN: refusals to allocate say what to do next" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        for code in [437u16, 442, 486, 508] {
+            let p = Bench.new("secret", false)?
+            let first = p.client.poll_transmit() ?? []
+            let answer = turned_down(first, code, .None)?
+            let _ = p.client.receive(p.now, answer)?
+            assert p.client.poll_event() == .Some(rtc.turn.Event.Failed(.Refused(code)))
+        }
+    }
+}

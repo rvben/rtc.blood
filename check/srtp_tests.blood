@@ -1,0 +1,321 @@
+/// The vectors are those of RFC 3711 appendix B, RFC 6188 section 7 and RFC 7714 sections 16 and 17.
+namespace check
+
+priv const PROFILES: [rtc.srtp.Profile; 3] = [.Aes128CmSha1_80, .AeadAes128Gcm, .AeadAes256Gcm]
+
+/// The key 00 01 02 ... of the vectors in RFC 7714.
+priv fn counting(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..len { out.push_byte(i.to_u8()) }
+    out
+}
+
+priv fn gcm_keys(len: u64) -> rtc.srtp.SessionKeys {
+    rtc.srtp.SessionKeys { cipher: counting(len), salt: packet("51756964 2070726f 2071756f"), auth: [] }
+}
+
+/// The keys of RFC 3711 appendix B.2, which has none for HMAC-SHA1.
+priv fn cm_keys() -> rtc.srtp.SessionKeys {
+    rtc.srtp.SessionKeys {
+        cipher: packet("2B7E1516 28AED2A6 ABF71588 09CF4F3C")
+        salt: packet("F0F1F2F3 F4F5F6F7 F8F9FAFB FCFD")
+        auth: counting(20)
+    }
+}
+
+priv fn gcm_session(profile: rtc.srtp.Profile) -> rtc.srtp.Session needs { rtc.crypto.Primitives } fails { rtc.srtp.Error } {
+    rtc.srtp.Session.from_session_keys(profile, gcm_keys(profile.key_len()), gcm_keys(profile.key_len()))?
+}
+
+/// Two sessions with the same keys: one to send and one to receive.
+priv struct Pair { out: rtc.srtp.Session, back: rtc.srtp.Session }
+
+priv fn new_pair(profile: rtc.srtp.Profile) -> Pair needs { rtc.crypto.Primitives } fails { rtc.srtp.Error } {
+    let key = counting(profile.key_len())
+    let salt = counting(profile.salt_len())
+    Pair { out: rtc.srtp.Session.new(profile, key, salt)?, back: rtc.srtp.Session.new(profile, key, salt)? }
+}
+
+priv fn rtp_packet(ssrc: u32, sequence: u16, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    rtc.rtp.write(mut out, rtc.rtp.Header.new(96, sequence, 1000, ssrc), rtc.rtp.ExtensionIds.none(), payload)
+    out
+}
+
+test "SRTP: derives the keys of RFC 3711 appendix B.3" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let salt = packet("0EC675AD 498AFEEB B6960B3A ABE6")
+        let master = packet("E1F97A0D 3E018BE0 D64FA32C 06DE4139")
+        let prf = rtc.crypto.Primitives.ctr_key(master)?
+        assert rtc.srtp.expand(prf, salt, 0, 16)? == packet("C61E7A93 744F39EE 10734AFE 3FF7A087")
+        assert rtc.srtp.expand(prf, salt, 2, 14)? == packet("30CBBC08 863D8C85 D49DB34A 9AE1")
+        assert rtc.srtp.expand(prf, salt, 1, 94)? == packet("CEBE321F 6FF7716B 6FD4AB49 AF256A15 6D38BAA4 8F0A0ACF 3C34E235 9E6CDBCE E049646C 43D9327A D175578E F7227098 6371C10C 9A369AC2 F94A8C5F BCDDDC25 6D6E919A 48B610EF 17C2041E 47403576 6B68642C 59BBFC2F 34DB60DB DFB2")
+        let keys = rtc.srtp.derive(.Aes128CmSha1_80, .Rtp, master, salt)?
+        assert keys.cipher == packet("C61E7A93 744F39EE 10734AFE 3FF7A087")
+        assert keys.salt == packet("30CBBC08 863D8C85 D49DB34A 9AE1")
+        assert keys.auth == packet("CEBE321F 6FF7716B 6FD4AB49 AF256A15 6D38BAA4")
+        rtc.crypto.Primitives.release(prf)
+    }
+}
+
+test "SRTP: derives the keys of RFC 6188 section 7.2" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let salt = packet("3b04803d e51ee7c9 6423ab5b 78d2")
+        let prf = rtc.crypto.Primitives.ctr_key(packet("f0f04914 b513f276 3a1b1fa1 30f10e29 98f6f6e4 3e4309d1 e622a0e3 32b9f1b6"))?
+        assert rtc.srtp.expand(prf, salt, 0, 32)? == packet("5ba1064e 30ec5161 3cad926c 5a28ef73 1ec7fb39 7f70a960 653caf06 554cd8c4")
+        assert rtc.srtp.expand(prf, salt, 2, 14)? == packet("fa317916 85ca444a 9e07c6c6 4e93")
+        assert rtc.srtp.expand(prf, salt, 1, 20)? == packet("fd9c32d3 9ed5fbb5 a9dc96b3 0818454d 1313dc05")
+        rtc.crypto.Primitives.release(prf)
+    }
+}
+
+test "SRTP: key stream of RFC 3711 appendix B.2" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        // The payload is zero, so it becomes the key stream.
+        let s = rtc.srtp.Session.from_session_keys(.Aes128CmSha1_80, cm_keys(), cm_keys())?
+        let p = rtp_packet(0, 0, Vec.zeroed_u8(48))
+        s.protect(mut p)?
+        assert p.len() == 12 + 48 + 10
+        assert p[12..60].to_vec() == packet("E03EAD09 35C95E80 E166B16D D92B4EB4 D2351316 2B02D0F7 2A43A2FE 4A5F97AB 41E95B3B B0A2E8DD 477901E4 FCA894C0")
+        s.close()
+    }
+}
+
+test "SRTP: AES-GCM packets of RFC 7714 section 16" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let plain = packet("8040f17b 8041f8d3 5501a0b2 47616c6c 69612065 7374206f 6d6e6973 20646976 69736120 696e2070 61727465 73207472 6573")
+        let cases = [
+            (rtc.srtp.Profile.AeadAes128Gcm, packet("8040f17b 8041f8d3 5501a0b2 f24de3a3 fb34de6c acba861c 9d7e4bca be633bd5 0d294e6f 42a5f47a 51c7d19b 36de3adf 8833899d 7f27beb1 6a9152cf 765ee439 0cce")),
+            (rtc.srtp.Profile.AeadAes256Gcm, packet("8040f17b 8041f8d3 5501a0b2 32b1de78 a822fe12 ef9f78fa 332e33aa b1801238 9a58e2f3 b50b2a02 76ffae0f 1ba63799 b87b7aa3 db36dfff d6b0f9bb 7878d7a7 6c13")),
+        ]
+        for (profile, want) in cases {
+            let s = gcm_session(profile)?
+            let p = plain.clone()
+            s.protect(mut p)?
+            assert p == want
+            let r = gcm_session(profile)?
+            r.unprotect(mut p)?
+            assert p == plain
+            s.close()
+            r.close()
+        }
+    }
+}
+
+test "SRTCP: AES-GCM packets of RFC 7714 section 17" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let plain = packet("81c8000d 4d617273 4e545031 4e545032 52545020 0000042a 0000e930 4c756e61 deadbeef deadbeef deadbeef deadbeef deadbeef")
+        let cases = [
+            (rtc.srtp.Profile.AeadAes128Gcm, packet("81c8000d 4d617273 63e94885 dcdab67c a727d766 2f6b7e99 7ff5c0f7 6c06f32d c676a5f1 730d6fda 4ce09b46 86303ded 0bb9275b c84aa458 96cf4d2f c5abf872 45d9eade 800005d4")),
+            (rtc.srtp.Profile.AeadAes256Gcm, packet("81c8000d 4d617273 d50ae4d1 f5ce5d30 4ba297e4 7d470c28 2c3ece5d bffe0a50 a2eaa5c1 110555be 8415f658 c61de047 6f1b6fad 1d1eb30c 4446839f 57ff6f6c b26ac3be 800005d4")),
+        ]
+        for (profile, want) in cases {
+            let s = gcm_session(profile)?
+            s.resume_rtcp(0x5d4)
+            let p = plain.clone()
+            s.protect_rtcp(mut p)?
+            assert p == want
+            let r = gcm_session(profile)?
+            r.unprotect_rtcp(mut p)?
+            assert p == plain
+            s.close()
+            r.close()
+        }
+    }
+}
+
+test "SRTCP: refuses the packets of RFC 7714 section 17 that are not encrypted" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let r = gcm_session(.AeadAes128Gcm)?
+        let p = packet("81c8000d 4d617273 4e545031 4e545032 52545020 0000042a 0000e930 4c756e61 deadbeef deadbeef deadbeef deadbeef deadbeef 841dd968 3dd78ec9 2ae58790 125f62b3 000005d4")
+        assert (try r.unprotect_rtcp(mut p)) is .Err(.Malformed)
+        r.close()
+    }
+}
+
+test "SRTP: every profile returns what went in, and notices a changed bit" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        for profile in PROFILES {
+            let s = new_pair(profile)?
+            let plain = rtp_packet(7, 65_000, b"some payload")
+            let sealed = plain.clone()
+            s.out.protect(mut sealed)?
+            assert sealed.len() == plain.len() + profile.overhead()
+            for bit in 0..sealed.len() * 8 {
+                let p = sealed.clone()
+                p[bit / 8] ^= 1u8 << (bit % 8).to_u8()
+                assert (try s.back.unprotect(mut p)) is .Err(_)
+            }
+            for len in 0..sealed.len() {
+                let p = sealed.slice(0, len)
+                assert (try s.back.unprotect(mut p)) is .Err(_)
+            }
+            // The forgeries have not used up the place of the real packet.
+            let p = sealed.clone()
+            s.back.unprotect(mut p)?
+            assert p == plain
+            assert (try s.back.unprotect(mut sealed)) is .Err(.Replayed)
+
+            let report = packet("80c90001 00000007")
+            report.push_bytes(b"four")
+            let closed = report.clone()
+            s.out.protect_rtcp(mut closed)?
+            assert closed.len() == report.len() + profile.rtcp_overhead()
+            for bit in 0..closed.len() * 8 {
+                let c = closed.clone()
+                c[bit / 8] ^= 1u8 << (bit % 8).to_u8()
+                assert (try s.back.unprotect_rtcp(mut c)) is .Err(_)
+            }
+            let c = closed.clone()
+            s.back.unprotect_rtcp(mut c)?
+            assert c == report
+            assert (try s.back.unprotect_rtcp(mut closed)) is .Err(.Replayed)
+            s.out.close()
+            s.back.close()
+        }
+    }
+}
+
+test "SRTP: follows the sequence number over many wraps, with loss and reordering" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let s = new_pair(PROFILES[seed % 3])?
+        let dice = seed + 1
+        let held: Vec<Vec<u8>> = []
+        let accepted = 0u64
+        let sent = 0u64
+        let n = 65_000u64
+        // Steps of up to 9000 cross the wrap often. The receiver can follow them as long as a packet
+        // comes within half the number space, and counts from the first that arrives (RFC 3711
+        // section 3.3.1), so the first one and those at that limit are not held back.
+        let newest: Option<u64> = .None
+        while n < 1_000_000 {
+            n += 1 + roll(mut dice, 9000)
+            let p = rtp_packet(9, (n % 0x1_0000).to_u16(), b"x")
+            s.out.protect(mut p)?
+            sent += 1
+            let hold = roll(mut dice, 4) == 0
+            if hold && newest is .Some(last) && n + 9000 - last < 0x8000 { held.push(p) } else {
+                newest = .Some(n)
+                s.back.unprotect(mut p)?
+                accepted += 1
+                for late in mut held {
+                    // Up to 1023 behind is accepted, and older than that is refused, never wrong.
+                    if (try s.back.unprotect(mut late)) is .Ok(_) { accepted += 1 }
+                }
+                held.clear()
+            }
+        }
+        assert accepted > sent / 2 && accepted <= sent
+        s.out.close()
+        s.back.close()
+    }
+}
+
+test "SRTP: accepts reordering within the window, once" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let s = new_pair(.AeadAes128Gcm)?
+        let sealed: Vec<Vec<u8>> = []
+        for i in 0..1100u64 {
+            // The window crosses a wrap of the sequence number.
+            let p = rtp_packet(1, ((65_000 + i) % 0x1_0000).to_u16(), b"abc")
+            s.out.protect(mut p)?
+            sealed.push(p)
+        }
+        let first = sealed[0].clone()
+        s.back.unprotect(mut first)?
+        let last = sealed[1099].clone()
+        s.back.unprotect(mut last)?
+        for i in 1..1099u64 {
+            let p = sealed[i].clone()
+            let taken = (try s.back.unprotect(mut p)) is .Ok(_)
+            assert taken == (1099 - i < rtc.srtp.WINDOW)
+            let again = sealed[i].clone()
+            assert (try s.back.unprotect(mut again)) is .Err(.Replayed)
+        }
+        s.out.close()
+        s.back.close()
+    }
+}
+
+test "SRTP: refuses to protect one sequence number twice" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let s = new_pair(.AeadAes256Gcm)?
+        let a = rtp_packet(1, 5, b"one")
+        let b = rtp_packet(1, 5, b"two")
+        let other = rtp_packet(2, 5, b"two")
+        s.out.protect(mut a)?
+        assert (try s.out.protect(mut b)) is .Err(.Replayed)
+        s.out.protect(mut other)?
+        s.out.close()
+        s.back.close()
+    }
+}
+
+test "SRTP: forged streams take no memory, and real ones are bounded" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let s = new_pair(.AeadAes128Gcm)?
+        for i in 0..200u32 {
+            let forged = rtp_packet(1000 + i, 1, b"sixteen or more bytes")
+            assert (try s.back.unprotect(mut forged)) is .Err(.Unauthentic)
+        }
+        for i in 0..rtc.srtp.MAX_STREAMS {
+            let p = rtp_packet(i.to_u32(), 1, b"x")
+            s.out.protect(mut p)?
+            s.back.unprotect(mut p)?
+        }
+        let more = rtp_packet(999, 1, b"x")
+        assert (try s.out.protect(mut more)) is .Err(.TooManyStreams)
+        s.out.close()
+        s.back.close()
+    }
+}
+
+test "SRTCP: the index ends before it repeats" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let s = new_pair(.Aes128CmSha1_80)?
+        s.out.resume_rtcp(0x7fff_ffff)
+        let last = packet("80c90001 00000007")
+        s.out.protect_rtcp(mut last)?
+        s.back.unprotect_rtcp(mut last)?
+        let more = packet("80c90001 00000007")
+        assert (try s.out.protect_rtcp(mut more)) is .Err(.Exhausted)
+        s.out.close()
+        s.back.close()
+    }
+}
+
+test "SRTP: refuses keys of a wrong length" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        for profile in PROFILES {
+            assert (try rtc.srtp.Session.new(profile, counting(profile.key_len() - 1), counting(profile.salt_len()))) is .Err(.BadKey)
+            assert (try rtc.srtp.Session.new(profile, counting(profile.key_len()), counting(profile.salt_len() + 1))) is .Err(.BadKey)
+            assert rtc.srtp.Profile.from_id(profile.id()) == .Some(profile)
+        }
+        assert rtc.srtp.Profile.from_id(2) is .None
+    }
+}
+
+test "SRTP: random datagrams never trap a session" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let dice = seed + 77
+        for profile in PROFILES {
+            let s = new_pair(profile)?
+            for _ in 0..300u64 {
+                let p = Vec.zeroed_u8(roll(mut dice, 80))
+                for b in mut p { b = roll(mut dice, 256).to_u8() }
+                if p.len() > 0 && roll(mut dice, 4) > 0 { p[0] = 0x80 | (p[0] & 0x3f) }
+                let copy = p.clone()
+                assert (try s.back.unprotect(mut p)) is .Err(_)
+                assert (try s.back.unprotect_rtcp(mut copy)) is .Err(_)
+            }
+            s.out.close()
+            s.back.close()
+        }
+    }
+}
+
+/// A number from 0 up to and not including `n`.
+priv fn roll(mut dice: u64, n: u64) -> u64 {
+    dice = (dice * 1_103_515_245 + 12_345) % 0x8000_0000
+    (dice >> 8) % n
+}

@@ -1,0 +1,228 @@
+/// Transport-wide feedback: the arrival time of every packet, for the sender's bandwidth estimate
+/// (draft-holmer-rmcat-transport-wide-cc-extensions-01).
+///
+/// The draft gives two packet types and describes the one-bit symbols both ways round. This follows
+/// its field table (type 205) and its worked example (0 is "not received").
+namespace rtc.rtp
+
+@derive(Copy, Eq, Show)
+pub struct Arrival {
+    pub sequence: u16
+    /// Microseconds on the receiver's clock, in steps of 250. Only differences have a meaning. It
+    /// can wrap: see `TransportFeedback.reference`.
+    pub time: i64
+}
+
+/// One feedback message. It says that the packets from `base` on, `count` of them, have either
+/// arrived or not been seen.
+@derive(Eq, Show)
+pub struct TransportFeedback {
+    pub sender: u32
+    pub media: u32
+    pub base: u16
+    pub count: u16
+    /// The signed 24-bit reference time, in steps of 64 ms.
+    pub reference: i64
+    pub number: u8
+    /// The packets that arrived, in order of sequence number.
+    pub arrivals: Vec<Arrival>
+}
+
+priv const TICK: i64 = 250
+priv const REFERENCE_TICK: i64 = 64_000
+/// The reference time wraps after this many steps.
+pub const REFERENCE_WRAP: i64 = 0x100_0000
+
+/// Reads the part of the message after its RTCP header.
+priv fn read_transport(sender: u32, media: u32, body: [u8]) -> TransportFeedback fails { Error } {
+    let r = std.bytes.Reader.new(body)
+    let base = r.u16_be() ?? fail Error.Malformed
+    let count = r.u16_be() ?? fail Error.Malformed
+    let time = r.u32_be() ?? fail Error.Malformed
+    let raw = (time >> 8).to_i64()
+    let reference = if raw >= REFERENCE_WRAP / 2 { raw - REFERENCE_WRAP } else { raw }
+
+    // The chunks come first, and tell how many deltas follow. Runs of lost packets are skipped as a
+    // whole, so the work and memory stay in proportion to the size of the message.
+    let arrived: Vec<Arrival> = []
+    let large: Vec<bool> = []
+    let at = 0u64
+    let total = count.to_u64()
+    while at < total {
+        let chunk = r.u16_be() ?? fail Error.Malformed
+        if chunk < 0x8000 {
+            let symbol = (chunk >> 13) & 3
+            let run = std.num.min((chunk & 0x1fff).to_u64(), total - at)
+            if run == 0 || symbol == 3 { fail Error.Malformed }
+            if symbol != 0 {
+                if run > r.remaining() { fail Error.Malformed }
+                for i in 0..run {
+                    arrived.push(Arrival { sequence: nth(base, at + i), time: 0 })
+                    large.push(symbol == 2)
+                }
+            }
+            at += run
+        } else {
+            let wide = chunk & 0x4000 != 0
+            let symbols: u16 = if wide { 7 } else { 14 }
+            for i in 0..symbols {
+                if at == total { break }
+                let symbol = if wide { (chunk >> (12 - i * 2)) & 3 } else { (chunk >> (13 - i)) & 1 }
+                if symbol == 3 { fail Error.Malformed }
+                if symbol != 0 {
+                    arrived.push(Arrival { sequence: nth(base, at), time: 0 })
+                    large.push(symbol == 2)
+                }
+                at += 1
+            }
+        }
+    }
+    let now = reference * REFERENCE_TICK
+    for i in 0..arrived.len() {
+        let delta = if large[i] {
+            (r.i16_be() ?? fail Error.Malformed).to_i64()
+        } else {
+            (r.u8() ?? fail Error.Malformed).to_i64()
+        }
+        now += delta * TICK
+        arrived[i].time = now
+    }
+    TransportFeedback { sender, media, base, count, reference, number: (time & 0xff).to_u8(), arrivals: arrived }
+}
+
+@overflow(wrap)
+priv fn nth(base: u16, i: u64) -> u16 { base + (i & 0xffff).to_u16() }
+
+/// Collects the arrival of packets and makes feedback messages of them.
+pub struct ArrivalLog {
+    /// Packets since the last message, as full sequence numbers with arrival times in ticks.
+    pending: Vec<Seen>
+    highest: Option<u64>
+    /// The first sequence number that no message has covered yet.
+    next: u64
+    number: u8
+    /// When the oldest pending packet arrived.
+    since: Option<u64>
+}
+
+@derive(Copy)
+priv struct Seen { sequence: u64, tick: i64 }
+
+/// How long a packet waits for feedback. Short, because the estimate can only react as fast.
+pub const FEEDBACK_INTERVAL: u64 = 25_000
+/// A message goes out at once when this many packets wait, which keeps it within one datagram.
+priv const FULL: u64 = 200
+/// The widest range of one message.
+priv const MAX_RANGE: u64 = 1000
+
+pub fn ArrivalLog.new() -> ArrivalLog {
+    ArrivalLog { pending: [], highest: .None, next: 0, number: 0, since: .None }
+}
+
+/// Notes a packet that arrived at `now`, in microseconds.
+pub fn ArrivalLog.add(mut log: ArrivalLog, now: u64, sequence: u16) {
+    let full = if log.highest is .Some(h) {
+        extend(h, sequence) ?? return
+    } else {
+        // Leaves room below for a packet that was overtaken.
+        log.next = 0x1_0000 + sequence.to_u64()
+        log.next
+    }
+    log.highest = .Some(std.num.max(full, log.highest.unwrap_or(0)))
+    if log.pending.len() >= FULL * 2 { return }
+    if log.pending.any({ p => p.sequence == full }) { return }
+    log.pending.push(Seen { sequence: full, tick: (now / 250).to_i64() })
+    if log.since is .None { log.since = .Some(now) }
+}
+
+/// When the next message is due.
+pub fn ArrivalLog.deadline(log: ArrivalLog) -> Option<u64> {
+    let .Some(since) = log.since else { return .None }
+    .Some(if log.pending.len() >= FULL { since } else { since + FEEDBACK_INTERVAL })
+}
+
+/// The message to send, when one is due. Call until it returns `.None`.
+pub fn ArrivalLog.poll(mut log: ArrivalLog, now: u64, sender: u32, media: u32) -> Option<TransportFeedback> {
+    let .Some(due) = log.deadline() else { return .None }
+    if now < due { return .None }
+    log.pending.sort_by({ a, b => a.sequence.cmp(b.sequence) })
+    // A packet from before the last message makes the range start earlier. Those that were
+    // reported already then look lost, which the sender has to ignore.
+    let first = log.pending[0].sequence
+    let base = if first < log.next || first - log.next > MAX_RANGE / 2 { first } else { log.next }
+    let reference = log.pending[0].tick / 256
+    let arrivals: Vec<Arrival> = []
+    let last = base
+    let tick = reference * 256
+    for p in log.pending {
+        let delta = p.tick - tick
+        if p.sequence - base >= MAX_RANGE || delta > 0x7fff || delta < -0x8000 || arrivals.len() == FULL { break }
+        arrivals.push(Arrival { sequence: (p.sequence & 0xffff).to_u16(), time: p.tick * TICK })
+        tick = p.tick
+        last = p.sequence
+    }
+    let done = arrivals.len()
+    log.pending.drop_front(done)
+    log.next = std.num.max(log.next, last + 1)
+    log.since = .None
+    for p in log.pending {
+        let arrived = (p.tick * TICK).to_u64()
+        log.since = .Some(std.num.min(arrived, log.since ?? arrived))
+    }
+    let number = log.number
+    log.number = if number == 255 { 0 } else { number + 1 }
+    .Some(TransportFeedback {
+        sender, media, base: (base & 0xffff).to_u16(), count: (last - base + 1).to_u16(), reference, number, arrivals
+    })
+}
+
+/// Appends the part of the message after its RTCP header, without padding.
+priv fn write_transport(mut out: Vec<u8>, f: TransportFeedback) {
+    out.push_u16_be(f.base)
+    out.push_u16_be(f.count)
+    let reference = f.reference % REFERENCE_WRAP
+    let positive = (if reference < 0 { reference + REFERENCE_WRAP } else { reference }).to_u32()
+    out.push_u32_be((positive << 8) | f.number.to_u32())
+
+    let deltas: Vec<u8> = []
+    let symbols: Vec<u8> = Vec.zeroed_u8(f.count.to_u64())
+    let now = f.reference * REFERENCE_TICK
+    for a in f.arrivals {
+        let i = distance(a.sequence, f.base)
+        if i >= symbols.len() { continue }
+        let delta = std.num.clamp((a.time - now) / TICK, -0x8000i64, 0x7fffi64)
+        now += delta * TICK
+        if delta >= 0 && delta <= 255 {
+            symbols[i] = 1
+            deltas.push_byte(delta.to_u8())
+        } else {
+            symbols[i] = 2
+            deltas.push_u16_be((if delta < 0 { delta + 0x1_0000 } else { delta }).to_u16())
+        }
+    }
+    let at = 0u64
+    while at < symbols.len() {
+        let run = 1u64
+        while at + run < symbols.len() && run < 0x1fff && symbols[at + run] == symbols[at] { run += 1 }
+        if run >= 14 || at + run == symbols.len() {
+            out.push_u16_be((symbols[at].to_u16() << 13) | run.to_u16())
+            at += run
+            continue
+        }
+        let end = std.num.min(at + 14, symbols.len())
+        let narrow = true
+        for i in at..end { if symbols[i] == 2 { narrow = false } }
+        let chunk: u16 = if narrow { 0x8000 } else { 0xc000 }
+        if !narrow { end = std.num.min(at + 7, symbols.len()) }
+        for i in at..end {
+            let place = (i - at).to_u16()
+            chunk |= symbols[i].to_u16() << (if narrow { 13 - place } else { 12 - place * 2 })
+        }
+        out.push_u16_be(chunk)
+        at = end
+    }
+    out.push_bytes(deltas)
+}
+
+@overflow(wrap)
+priv fn distance(a: u16, b: u16) -> u64 { (a - b).to_u64() }

@@ -1,0 +1,768 @@
+/// A full ICE agent for one component (RFC 8445), with trickled candidates (RFC 8838), consent
+/// freshness (RFC 7675) and restart.
+///
+/// The caller owns the sockets. It passes in received packets and the time, sends what
+/// `poll_transmit` returns, and calls `handle_timeout` at `deadline`. All times are microseconds on
+/// one clock that never runs backwards.
+namespace rtc.ice
+
+/// What one side tells the other before the checks start: its user name fragment and password, and the
+/// time between two checks that it proposes, in milliseconds. The larger proposal holds for both sides
+/// (RFC 8445 section 14.2). A side that proposes nothing means `DEFAULT_PACING`.
+@derive(Eq)
+pub struct Credentials { pub ufrag: str, pub pwd: str, pub pacing: u16 = DEFAULT_PACING }
+
+/// Whether the credentials have the lengths and characters of RFC 8839 section 5.4.
+pub fn Credentials.is_valid(c: Credentials) -> bool {
+    c.ufrag.len() >= 4 && c.ufrag.len() <= 256 && c.pwd.len() >= 22 && c.pwd.len() <= 256 &&
+        ice_chars(std.bytes.of_str(c.ufrag)) && ice_chars(std.bytes.of_str(c.pwd))
+}
+
+priv fn ice_chars(text: [u8]) -> bool {
+    for b in text {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '/'
+        if !ok { return false }
+    }
+    true
+}
+
+/// The addresses that packets travel between: `local` is the address of our own socket.
+@derive(Copy, Eq, Show)
+pub struct Path { pub local: std.sys.SocketAddr, pub remote: std.sys.SocketAddr }
+
+@derive(Eq)
+pub struct Transmit { pub path: Path, pub packet: Vec<u8> }
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    /// Media and data may flow, over `Agent.path`. Sent again when the path changes.
+    PathChanged(Path)
+    /// The other side has stopped confirming that it wants our packets. Nothing may be sent until a
+    /// restart succeeds.
+    ConsentLost
+    /// No path was found. A restart may still find one.
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+priv enum PairState { Frozen, Waiting, InProgress, Succeeded, Failed }
+
+@derive(Copy)
+priv struct Pair {
+    local: Candidate
+    remote: Candidate
+    state: PairState
+    /// The other side has chosen this pair, or accepted our choice of it.
+    nominated: bool
+    /// The other side chose this pair before our own check of it succeeded.
+    nominate_on_success: bool
+    /// A check is due out of turn, because the other side checked this pair.
+    triggered: bool
+    /// Consent ends here, 30 seconds after the last answer. 0 before the first.
+    consent_until: u64
+    rtt: Option<u64>
+}
+
+/// A request that waits for its answer.
+@derive(Copy)
+priv struct Request {
+    id: [u8; 12]
+    path: Path
+    consent: bool
+    nominate: bool
+    controlling: bool
+    first_sent: u64
+    last_sent: u64
+    sent: u64
+    rto: u64
+    /// The time of the next copy, or of giving up when no copies are left.
+    next: u64
+    /// No more copies are sent, but a late answer still counts (RFC 8445 section 7.3.1.4).
+    cancelled: bool
+}
+
+/// Everything that a restart replaces.
+priv struct Generation {
+    local: Credentials
+    remote: Option<Credentials>
+    /// The time between two checks (Ta).
+    interval: u64
+    locals: Vec<Candidate>
+    remotes: Vec<Candidate>
+    pairs: Vec<Pair>
+    requests: Vec<Request>
+    /// When the next ordinary or triggered check may go out.
+    next_check: u64
+    next_consent: u64
+    /// When both sides' credentials were known.
+    started: Option<u64>
+    first_success: Option<u64>
+    /// Given up, or consent for the chosen pair ended. Only a restart helps.
+    failed: bool
+    /// While a relayed pair is chosen: when to try the direct pairs that failed again. 0 otherwise.
+    retry_direct: u64
+}
+
+pub struct Agent {
+    controlling: bool
+    tie_breaker: u64
+    random: rtc.wire.Random
+    current: Generation
+    /// The generation before a restart, if there was one. It carries traffic until the new one has a
+    /// path. Never more than one.
+    previous: Vec<Generation>
+    announced: Option<Path>
+    out: std.VecDeque<Transmit>
+    events: std.VecDeque<Event>
+}
+
+/// Milliseconds between two checks when a side proposes nothing (RFC 8839 section 5.5).
+pub const DEFAULT_PACING: u16 = 50
+/// The time between two checks to propose, in microseconds. A machine with several addresses has many
+/// pairs that lead nowhere, and each one tried before the first that works delays the connection by
+/// this much. All connections of a machine together may not check more often than every 5 ms.
+pub const INTERVAL: u64 = 10_000
+
+priv const MAX_PAIRS: u64 = 100
+priv const MAX_CANDIDATES: u64 = 50
+priv const MIN_RTO: u64 = 500_000
+/// Copies of a request, and how many initial timeouts to wait after the last (RFC 8489 section 6.2.1).
+priv const COPIES: u64 = 7
+priv const LAST_WAIT: u64 = 16
+/// RFC 7675 section 5.1.
+priv const CONSENT_LIFETIME: u64 = 30_000_000
+priv const CONSENT_INTERVAL: u64 = 5_000_000
+/// How long the controlling side waits for a better pair after the first one works.
+priv const NOMINATION_PATIENCE: u64 = 200_000
+/// How often the direct pairs are tried again while packets go through a relay.
+priv const DIRECT_RETRY: u64 = 30_000_000
+/// Shortest time before giving up: one check that is never answered (RFC 8863 section 4).
+priv const FAILURE_PATIENCE: u64 = 39_500_000
+
+/// `interval` is the time between two checks to propose. It counts in whole milliseconds.
+pub fn Agent.new(controlling: bool, seed: [u8; 32], interval: u64) -> Agent needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } requires interval >= 5000 && interval <= 1_000_000 {
+    let random = rtc.wire.Random.new(seed)
+    let tie_breaker = random.u64()?
+    let current = generation(mut random, ((interval + 999) / 1000).to_u16())?
+    Agent {
+        controlling, tie_breaker, random, current, previous: [], announced: .None
+        out: std.VecDeque.new<Transmit>(), events: std.VecDeque.new<Event>()
+    }
+}
+
+priv fn generation(mut random: rtc.wire.Random, pacing: u16) -> Generation needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let ufrag = random.text(8)?
+    let pwd = random.text(32)?
+    Generation {
+        local: Credentials { ufrag, pwd, pacing }, remote: .None, interval: pacing.to_u64() * 1000, locals: [], remotes: [], pairs: [], requests: []
+        next_check: 0, next_consent: 0, started: .None, first_success: .None, failed: false, retry_direct: 0
+    }
+}
+
+pub fn Agent.is_controlling(a: Agent) -> bool { a.controlling }
+
+pub fn Agent.local_credentials(a: Agent) -> Credentials { a.current.local.clone() }
+
+/// Local candidates in the order they were added, for sending to the other side.
+pub fn Agent.local_candidates(a: Agent) -> [Candidate] { a.current.locals }
+
+pub fn Agent.poll_transmit(mut a: Agent) -> Option<Transmit> { a.out.pop_front() }
+
+pub fn Agent.poll_event(mut a: Agent) -> Option<Event> { a.events.pop_front() }
+
+/// Where to send now. `.None` while no path is known to work or without the other side's consent.
+pub fn Agent.path(a: Agent, now: u64) -> Option<Path> {
+    if a.current.best(now) is .Some(i) { return .Some(a.current.pairs[i].path()) }
+    for g in a.previous {
+        if g.best(now) is .Some(i) { return .Some(g.pairs[i].path()) }
+    }
+    .None
+}
+
+/// Round-trip time of the current path in microseconds, if a check measured it.
+pub fn Agent.rtt(a: Agent, now: u64) -> Option<u64> {
+    let i = a.current.best(now)?
+    a.current.pairs[i].rtt
+}
+
+/// Starts over with new credentials and no candidates, while the current path stays in use. The
+/// caller sends the new credentials and candidates to the other side.
+pub fn Agent.restart(mut a: Agent, now: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let fresh = generation(mut a.random, a.current.local.pacing)?
+    let old = std.mem.replace(mut a.current, move fresh)
+    // Keep only the path in use. An unfinished restart has none, and leaves the older one in place.
+    if old.best(now) is .Some(i) {
+        let path = old.pairs[i]
+        path.nominated = true
+        old.pairs = [path]
+        old.requests = old.requests.filter(|r| r.consent)
+        a.previous.clear()
+        a.previous.push(old)
+    }
+}
+
+/// Sets the other side's credentials. Checks start now.
+pub fn Agent.set_remote_credentials(mut a: Agent, now: u64, move remote: Credentials) -> bool {
+    if !remote.is_valid() { return false }
+    if a.current.remote is .Some(_) { return false }
+    a.current.interval = std.num.max(a.current.local.pacing, remote.pacing).to_u64() * 1000
+    a.current.remote = .Some(remote)
+    a.current.started = .Some(now)
+    a.current.next_check = now
+    true
+}
+
+/// False for a candidate that says nothing new, such as a server-reflexive one without NAT.
+pub fn Agent.add_local(mut a: Agent, c: Candidate) -> bool {
+    if a.current.locals.len() >= MAX_CANDIDATES { return false }
+    for known in a.current.locals { if known.addr == c.addr && known.base == c.base { return false } }
+    a.current.locals.push(c)
+    // A reflexive candidate sends from its base, whose own pairs already cover it.
+    if c.kind == Kind.ServerReflexive || c.kind == Kind.PeerReflexive { return true }
+    let remotes = a.current.remotes.clone()
+    for r in remotes { a.current.add_pair(c, r, a.controlling) }
+    true
+}
+
+/// Whether the pair in use has a relayed candidate on either side.
+pub fn Agent.is_relayed(a: Agent, now: u64) -> bool {
+    if a.current.best(now) is .Some(i) { return a.current.pairs[i].is_relayed() }
+    !a.previous.is_empty() && a.previous[0].on_relay()
+}
+
+/// The other side's candidates, as added.
+pub fn Agent.remote_candidates(a: Agent) -> [Candidate] { a.current.remotes }
+
+pub fn Agent.add_remote(mut a: Agent, c: Candidate) {
+    if a.current.remotes.len() >= MAX_CANDIDATES { return }
+    for i in 0..a.current.remotes.len() {
+        if a.current.remotes[i].addr == c.addr { return }
+    }
+    a.current.remotes.push(c)
+    a.current.identify(c, a.controlling)
+    let locals = a.current.locals.clone()
+    for l in locals {
+        if l.kind == Kind.ServerReflexive || l.kind == Kind.PeerReflexive { continue }
+        a.current.add_pair(l, c, a.controlling)
+    }
+}
+
+/// When `handle_timeout` has something to do.
+pub fn Agent.deadline(a: Agent) -> Option<u64> {
+    let t = a.current.deadline(a.controlling)
+    for g in a.previous { t = sooner(t, g.deadline(a.controlling)) }
+    t
+}
+
+priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y))
+        (.Some(x), .None) => .Some(x)
+        (.None, y) => y
+    }
+}
+
+pub fn Agent.handle_timeout(mut a: Agent, now: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let ctx = Context { controlling: a.controlling, tie_breaker: a.tie_breaker, interval: a.current.interval, now }
+    a.current.run(ctx, mut a.random, mut a.out)?
+    if !a.previous.is_empty() {
+        a.previous[0].keep_alive(ctx, mut a.random, mut a.out)?
+        if a.previous[0].best(now) is .None { a.previous.clear() }
+    }
+    a.settle(now)
+}
+
+/// Announces changes of the path, loss of consent and failure.
+priv fn Agent.settle(mut a: Agent, now: u64) {
+    if a.current.best(now) is .Some(i) {
+        if a.current.pairs[i].nominated { a.previous.clear() }
+    }
+    let path = a.path(now)
+    if path != a.announced {
+        a.announced = path
+        match path {
+            .Some(p) => a.events.push_back(Event.PathChanged(p))
+            .None => a.events.push_back(Event.ConsentLost)
+        }
+    }
+    if !a.current.failed && path is .None && a.current.is_hopeless(now) {
+        a.current.failed = true
+        a.events.push_back(Event.Failed)
+    }
+}
+
+/// Handles a STUN packet that arrived at the socket with address `local`. Returns whether it was
+/// valid. An invalid packet is dropped without an answer, so that a stranger learns nothing.
+pub fn Agent.handle_packet(mut a: Agent, now: u64, local: std.sys.SocketAddr, from: std.sys.SocketAddr, packet: [u8]) -> bool needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let .Ok(m) = try rtc.stun.decode(packet) else { return false }
+    if m.method != rtc.stun.BINDING { return false }
+    if (try m.check_fingerprint(packet)) is .Err(_) { return false }
+    let path = Path { local, remote: from }
+    let valid = match m.class {
+        .Request => a.handle_request(now, path, m, packet)?
+        .Success => a.handle_answer(now, path, m, packet)
+        .Failure => a.handle_answer(now, path, m, packet)
+        // A keepalive. It needs no answer and proves nothing.
+        .Indication => false
+    }
+    if valid { a.settle(now) }
+    valid
+}
+
+priv fn Agent.handle_request(mut a: Agent, now: u64, path: Path, m: rtc.stun.Message, packet: [u8]) -> bool needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let .Some(name) = m.find(packet, rtc.stun.USERNAME) else { return false }
+    if !a.previous.is_empty() && a.previous[0].is_addressed(name) {
+        let old = a.previous[0].local.pwd.clone()
+        if (try m.check_integrity(packet, std.bytes.of_str(old))) is .Err(_) { return false }
+        // Traffic still uses this generation: keep confirming, but start nothing new.
+        a.answer(path, m, old, .None)?
+        return true
+    }
+    if !a.current.is_addressed(name) { return false }
+    let pwd = a.current.local.pwd.clone()
+    if (try m.check_integrity(packet, std.bytes.of_str(pwd))) is .Err(_) { return false }
+    if !m.unknown().is_empty() {
+        a.answer(path, m, pwd, .Some(420))?
+        return true
+    }
+    let theirs = m.u64_of(packet, if a.controlling { rtc.stun.ICE_CONTROLLING } else { rtc.stun.ICE_CONTROLLED })
+    if theirs is .Some(their_tie) {
+        // Both sides claim one role. The larger tie breaker is or becomes controlling.
+        if a.controlling == (a.tie_breaker >= their_tie) {
+            a.answer(path, m, pwd, .Some(487))?
+            return true
+        }
+        a.switch_role(!a.controlling)
+    }
+    let .Some(priority) = m.u32_of(packet, rtc.stun.PRIORITY) else {
+        a.answer(path, m, pwd, .Some(400))?
+        return true
+    }
+    a.answer(path, m, pwd, .None)?
+    if a.current.failed { return true }
+    let known = a.current.find_or_add(path, priority, a.controlling)
+    let .Some(i) = known else { return true }
+    let chosen = m.has(rtc.stun.USE_CANDIDATE) && !a.controlling
+    if a.current.pairs[i].state == PairState.Succeeded {
+        if chosen { a.current.settle_on(i) }
+        return true
+    }
+    if chosen {
+        for k in 0..a.current.pairs.len() { a.current.pairs[k].nominate_on_success = k == i }
+    }
+    // Check the same pair ourselves at the next opportunity.
+    a.current.cancel(path)
+    a.current.pairs[i].state = PairState.Waiting
+    a.current.pairs[i].triggered = true
+    if a.current.next_check < now { a.current.next_check = now }
+    true
+}
+
+priv fn Agent.answer(mut a: Agent, path: Path, m: rtc.stun.Message, pwd: str, refusal: Option<u16>) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let class = if refusal is .Some(_) { rtc.stun.Class.Failure } else { rtc.stun.Class.Success }
+    let w = rtc.stun.Writer.new(class, rtc.stun.BINDING, m.transaction)
+    match refusal {
+        .None => w.address(rtc.stun.XOR_MAPPED_ADDRESS, path.remote)
+        .Some(code) => {
+            w.error(code, "")
+            if code == 420 {
+                let list: Vec<u8> = []
+                for kind in m.unknown() { list.push_u16_be(kind) }
+                w.bytes(rtc.stun.UNKNOWN_ATTRIBUTES, list)
+            }
+        }
+    }
+    w.authenticate(std.bytes.of_str(pwd))?
+    a.out.push_back(Transmit { path, packet: w.finish() })
+}
+
+priv fn Agent.switch_role(mut a: Agent, controlling: bool) {
+    a.controlling = controlling
+    a.current.sort(controlling)
+    // Our own choice of a pair means nothing once the other side decides.
+    if !controlling { for r in mut a.current.requests { r.nominate = false } }
+}
+
+priv fn Agent.handle_answer(mut a: Agent, now: u64, path: Path, m: rtc.stun.Message, packet: [u8]) -> bool needs { rtc.crypto.Primitives } {
+    let conflict = m.class == rtc.stun.Class.Failure && m.error_code(packet) == .Some(487)
+    let outcome = a.current.accept(now, path, m, packet)
+    if outcome is .None {
+        if a.previous.is_empty() { return false }
+        return a.previous[0].accept(now, path, m, packet) is .Some(_)
+    }
+    if conflict {
+        if outcome is .Some(request) {
+            // Another answer may already have changed the role since this request went out.
+            if request.controlling == a.controlling { a.switch_role(!a.controlling) }
+            if a.current.find(request.path) is .Some(i) {
+                a.current.pairs[i].state = PairState.Waiting
+                a.current.pairs[i].triggered = true
+            }
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct Context { controlling: bool, tie_breaker: u64, interval: u64, now: u64 }
+
+priv fn Pair.path(p: Pair) -> Path { Path { local: p.local.base, remote: p.remote.addr } }
+
+/// RFC 8445 section 6.1.2.3.
+priv fn Pair.priority(p: Pair, controlling: bool) -> u64 {
+    let ours = p.local.priority.to_u64()
+    let theirs = p.remote.priority.to_u64()
+    let g = if controlling { ours } else { theirs }
+    let d = if controlling { theirs } else { ours }
+    (std.num.min(g, d) << 32) + 2 * std.num.max(g, d) + (if g > d { 1u64 } else { 0u64 })
+}
+
+/// Whether a user name was made for this generation: `ours:theirs`.
+priv fn Generation.is_addressed(g: Generation, name: [u8]) -> bool {
+    let ours = std.bytes.of_str(g.local.ufrag)
+    if name.len() <= ours.len() || name[ours.len()] != ':' { return false }
+    if !rtc.crypto.same(name[0..ours.len()], ours) { return false }
+    let .Some(remote) = g.remote else { return true }
+    rtc.crypto.same(name[ours.len() + 1..name.len()], std.bytes.of_str(remote.ufrag))
+}
+
+priv fn Generation.find(g: Generation, path: Path) -> Option<u64> {
+    for i in 0..g.pairs.len() { if g.pairs[i].path() == path { return .Some(i) } }
+    .None
+}
+
+priv fn Generation.add_pair(mut g: Generation, local: Candidate, remote: Candidate, controlling: bool) {
+    if !compatible(local.base, remote.addr) { return }
+    let pair = Pair {
+        local, remote, state: PairState.Frozen, nominated: false, nominate_on_success: false, triggered: false
+        consent_until: 0, rtt: .None
+    }
+    if g.find(pair.path()) is .Some(_) { return }
+    if g.pairs.len() >= MAX_PAIRS {
+        // The pairs are sorted, so the last is the worst. Replace it only by a better one that
+        // does not throw away work.
+        let last = g.pairs[g.pairs.len() - 1]
+        let idle = last.state == PairState.Frozen || last.state == PairState.Failed
+        if !idle || last.priority(controlling) >= pair.priority(controlling) { return }
+        g.pairs.truncate(g.pairs.len() - 1)
+    }
+    g.pairs.push(pair)
+    g.sort(controlling)
+}
+
+priv fn Generation.sort(mut g: Generation, controlling: bool) {
+    g.pairs.sort_by(|a, b| b.priority(controlling).cmp(a.priority(controlling)))
+}
+
+/// The pair for a request that arrived on `path`. An address that was not announced becomes a
+/// peer-reflexive candidate with the priority that the request states.
+priv fn Generation.find_or_add(mut g: Generation, path: Path, priority: u32, controlling: bool) -> Option<u64> {
+    if g.find(path) is .Some(i) { return .Some(i) }
+    let local: Option<Candidate> = .None
+    for l in g.locals { if l.base == path.local && l.kind != Kind.ServerReflexive && l.kind != Kind.PeerReflexive { local = .Some(l) } }
+    let ours = local?
+    let remote = Candidate {
+        kind: Kind.PeerReflexive, addr: path.remote, base: path.remote, priority
+        foundation: foundation_of(Kind.PeerReflexive, path.remote)
+    }
+    g.add_pair(ours, remote, controlling)
+    g.find(path)
+}
+
+/// A check can arrive before the signaling says what its source is. The pairs made for it then take
+/// the announced kind and priority: an address on a relay must not rank as a direct one.
+priv fn Generation.identify(mut g: Generation, c: Candidate, controlling: bool) {
+    let changed = false
+    for i in 0..g.pairs.len() {
+        if g.pairs[i].remote.kind != Kind.PeerReflexive || g.pairs[i].remote.addr != c.addr { continue }
+        g.pairs[i].remote = c
+        changed = true
+    }
+    if changed { g.sort(controlling) }
+}
+
+/// Whether the chosen pair goes through a relay.
+priv fn Generation.on_relay(g: Generation) -> bool {
+    for p in g.pairs { if p.nominated && p.is_relayed() { return true } }
+    false
+}
+
+priv fn Pair.is_relayed(p: Pair) -> bool { p.local.kind == Kind.Relayed || p.remote.kind == Kind.Relayed }
+
+/// Whether an ordinary check of pair `i` can still change anything: nothing is chosen yet, or it can
+/// replace a relayed pair by a direct one.
+priv fn Generation.is_wanted(g: Generation, i: u64) -> bool {
+    !g.is_nominated() || (g.on_relay() && !g.pairs[i].is_relayed())
+}
+
+/// Marks a pair as chosen and stops testing the others, except direct ones when the choice is relayed.
+/// The last choice counts: the other side makes another one only after it gave up the first, or to
+/// leave a relay.
+priv fn Generation.settle_on(mut g: Generation, i: u64) {
+    for k in 0..g.pairs.len() {
+        g.pairs[k].nominated = false
+        g.pairs[k].nominate_on_success = false
+    }
+    g.pairs[i].nominated = true
+    let relayed = g.pairs[i].is_relayed()
+    for k in 0..g.requests.len() {
+        if g.requests[k].consent { continue }
+        if relayed && g.find(g.requests[k].path) is .Some(j) && !g.pairs[j].is_relayed() && !g.requests[k].nominate { continue }
+        g.requests[k].cancelled = true
+    }
+}
+
+/// Stops sending copies of the unanswered requests on `path`. Our choice of a pair goes on: the other
+/// side may have it already, so a second one could leave the two sides on different pairs.
+priv fn Generation.cancel(mut g: Generation, path: Path) {
+    for i in 0..g.requests.len() { if g.requests[i].path == path && !g.requests[i].consent && !g.requests[i].nominate { g.requests[i].cancelled = true } }
+}
+
+/// The working pair to send on: a nominated one first, then the best by priority.
+priv fn Generation.best(g: Generation, now: u64) -> Option<u64> {
+    let working: Option<u64> = .None
+    for i in 0..g.pairs.len() {
+        let p = g.pairs[i]
+        if p.state != PairState.Succeeded || p.consent_until <= now { continue }
+        if p.nominated { return .Some(i) }
+        if working is .None { working = .Some(i) }
+    }
+    working
+}
+
+priv fn Generation.is_nominated(g: Generation) -> bool {
+    for p in g.pairs { if p.nominated { return true } }
+    false
+}
+
+/// Whether nothing is left to try and the other side has had time to reach us as well.
+priv fn Generation.is_hopeless(g: Generation, now: u64) -> bool {
+    let .Some(started) = g.started else { return false }
+    if now < started + FAILURE_PATIENCE { return false }
+    for p in g.pairs { if p.state != PairState.Failed && p.state != PairState.Succeeded { return false } }
+    true
+}
+
+priv fn Generation.deadline(g: Generation, controlling: bool) -> Option<u64> {
+    if g.failed { return .None }
+    let .Some(started) = g.started else { return .None }
+    let t: Option<u64> = .None
+    let checks = false
+    let settled = g.is_nominated()
+    let relayed = g.on_relay()
+    for p in g.pairs {
+        let open = !settled || (relayed && !p.is_relayed())
+        if p.triggered || (open && (p.state == PairState.Waiting || p.state == PairState.Frozen)) { checks = true }
+        if relayed && g.retry_direct > 0 && p.state == PairState.Failed && !p.is_relayed() { t = sooner(t, .Some(g.retry_direct)) }
+        if p.state == PairState.Succeeded {
+            t = sooner(t, .Some(p.consent_until))
+            t = sooner(t, .Some(g.next_consent))
+        }
+    }
+    if checks { t = sooner(t, .Some(g.next_check)) }
+    if controlling { if g.choice() is .Some(c) { t = sooner(t, .Some(c.due)) } }
+    for r in g.requests { t = sooner(t, .Some(r.next)) }
+    if t is .None { t = .Some(started + FAILURE_PATIENCE) }
+    t
+}
+
+priv fn Generation.run(mut g: Generation, ctx: Context, mut random: rtc.wire.Random, mut out: std.VecDeque<Transmit>) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    if g.remote is .None { return }
+    g.keep_alive(ctx, mut random, mut out)?
+    if g.failed { return }
+    if ctx.controlling { g.nominate(ctx, mut random, mut out)? }
+    g.retry(ctx.now)
+    if ctx.now < g.next_check { return }
+    if g.next_pair() is .Some(i) {
+        g.next_check = ctx.now + ctx.interval
+        g.pairs[i].triggered = false
+        g.pairs[i].state = PairState.InProgress
+        g.ask(ctx, g.pairs[i].path(), false, false, mut random, mut out)?
+    }
+}
+
+/// A direct path may start to work later, such as when a firewall opens: while packets go through a
+/// relay, the direct pairs that failed are tried again now and then.
+priv fn Generation.retry(mut g: Generation, now: u64) {
+    if !g.on_relay() {
+        g.retry_direct = 0
+        return
+    }
+    if g.retry_direct == 0 { g.retry_direct = now + DIRECT_RETRY }
+    if now < g.retry_direct { return }
+    g.retry_direct = now + DIRECT_RETRY
+    for i in 0..g.pairs.len() {
+        if g.pairs[i].state == PairState.Failed && !g.pairs[i].is_relayed() { g.pairs[i].state = PairState.Waiting }
+    }
+}
+
+/// The pair to check now (RFC 8445 section 6.1.4.2): one that the other side checked, else the best
+/// waiting one, else the best frozen one whose foundation nobody else is testing.
+priv fn Generation.next_pair(g: Generation) -> Option<u64> {
+    for i in 0..g.pairs.len() { if g.pairs[i].triggered { return .Some(i) } }
+    for i in 0..g.pairs.len() { if g.pairs[i].state == PairState.Waiting && g.is_wanted(i) { return .Some(i) } }
+    let fallback: Option<u64> = .None
+    for i in 0..g.pairs.len() {
+        if g.pairs[i].state != PairState.Frozen || !g.is_wanted(i) { continue }
+        if fallback is .None { fallback = .Some(i) }
+        let busy = false
+        for other in g.pairs {
+            if other.state == PairState.InProgress && other.local.foundation == g.pairs[i].local.foundation &&
+                other.remote.foundation == g.pairs[i].remote.foundation { busy = true }
+        }
+        if !busy { return .Some(i) }
+    }
+    fallback
+}
+
+@derive(Copy)
+priv struct Choice { pair: u64, due: u64 }
+
+/// The pair to nominate, for the controlling side, and when: the best one that works, at once if no
+/// better one is still being tested, else after a short wait. A direct pair that works replaces a
+/// chosen relayed one.
+priv fn Generation.choice(g: Generation) -> Option<Choice> {
+    let chosen = g.is_nominated()
+    if chosen && !g.on_relay() { return .None }
+    for r in g.requests { if r.nominate && !r.cancelled { return .None } }
+    if chosen {
+        for i in 0..g.pairs.len() {
+            if g.pairs[i].state == PairState.Succeeded && !g.pairs[i].is_relayed() { return .Some(Choice { pair: i, due: 0 }) }
+        }
+        return .None
+    }
+    let since = g.first_success?
+    let due = 0u64
+    for i in 0..g.pairs.len() {
+        let state = g.pairs[i].state
+        if state == PairState.Succeeded { return .Some(Choice { pair: i, due }) }
+        if state != PairState.Failed { due = since + NOMINATION_PATIENCE }
+    }
+    .None
+}
+
+priv fn Generation.nominate(mut g: Generation, ctx: Context, mut random: rtc.wire.Random, mut out: std.VecDeque<Transmit>) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    if g.choice() is .Some(c) {
+        if c.due <= ctx.now { g.ask(ctx, g.pairs[c.pair].path(), true, false, mut random, mut out)? }
+    }
+}
+
+/// Repeats unanswered requests, and asks for consent again on the pair in use.
+priv fn Generation.keep_alive(mut g: Generation, ctx: Context, mut random: rtc.wire.Random, mut out: std.VecDeque<Transmit>) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    for i in 0..g.pairs.len() {
+        if g.pairs[i].state != PairState.Succeeded || g.pairs[i].consent_until > ctx.now { continue }
+        g.pairs[i].state = PairState.Failed
+        if g.pairs[i].nominated { g.failed = true }
+        g.pairs[i].nominated = false
+    }
+    if g.failed {
+        g.requests.clear()
+        return
+    }
+    let kept: Vec<Request> = []
+    for r in g.requests.clone() {
+        if r.next > ctx.now {
+            kept.push(r)
+            continue
+        }
+        if r.cancelled || r.consent { continue }
+        if r.sent >= COPIES {
+            g.give_up(r)
+            continue
+        }
+        let again = r
+        again.sent += 1
+        again.last_sent = ctx.now
+        // The wait doubles with every copy, except after the last.
+        again.next = ctx.now + (if again.sent == COPIES { r.rto * LAST_WAIT } else { r.rto << r.sent })
+        g.send(ctx, again, mut out)?
+        kept.push(again)
+    }
+    g.requests = kept
+    if ctx.now < g.next_consent { return }
+    if g.best(ctx.now) is .Some(b) {
+        // Between 0.8 and 1.2 times the interval, so that many connections do not ask in step.
+        g.next_consent = ctx.now + CONSENT_INTERVAL * 4 / 5 + random.u64()? % (CONSENT_INTERVAL * 2 / 5)
+        g.ask(ctx, g.pairs[b].path(), false, true, mut random, mut out)?
+    }
+}
+
+priv fn Generation.give_up(mut g: Generation, r: Request) {
+    if g.find(r.path) is .Some(i) {
+        g.pairs[i].state = PairState.Failed
+        g.pairs[i].nominate_on_success = false
+    }
+}
+
+/// Starts a new request on `path`.
+priv fn Generation.ask(mut g: Generation, ctx: Context, path: Path, nominate: bool, consent: bool, mut random: rtc.wire.Random, mut out: std.VecDeque<Transmit>) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let bytes = random.block()?
+    let id: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 { id[i] = bytes[i] }
+    let active = 0u64
+    for p in g.pairs { if p.state == PairState.InProgress || p.state == PairState.Waiting { active += 1 } }
+    let rto = std.num.max(MIN_RTO, ctx.interval * active)
+    // A consent request is not repeated (RFC 7675 section 5.1), but its answer may come late.
+    let next = ctx.now + (if consent { CONSENT_LIFETIME } else { rto })
+    let r = Request { id, path, consent, nominate, controlling: ctx.controlling, first_sent: ctx.now, last_sent: ctx.now, sent: 1, rto, next, cancelled: false }
+    g.requests.push(r)
+    g.send(ctx, r, mut out)?
+}
+
+priv fn Generation.send(g: Generation, ctx: Context, r: Request, mut out: std.VecDeque<Transmit>) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let .Some(remote) = g.remote else { return }
+    let w = rtc.stun.Writer.new(rtc.stun.Class.Request, rtc.stun.BINDING, r.id)
+    let name = "${remote.ufrag}:${g.local.ufrag}"
+    w.bytes(rtc.stun.USERNAME, std.bytes.of_str(name))
+    // The priority that a peer-reflexive candidate found by this check would have.
+    let preference = if g.find(r.path) is .Some(i) { ((g.pairs[i].local.priority >> 8) & 0xffff).to_u16() } else { 0u16 }
+    w.u32(rtc.stun.PRIORITY, priority_of(Kind.PeerReflexive, preference))
+    w.u64(if r.controlling { rtc.stun.ICE_CONTROLLING } else { rtc.stun.ICE_CONTROLLED }, ctx.tie_breaker)
+    if r.nominate { w.flag(rtc.stun.USE_CANDIDATE) }
+    w.authenticate(std.bytes.of_str(remote.pwd))?
+    out.push_back(Transmit { path: r.path, packet: w.finish() })
+}
+
+/// Applies the answer to one of our requests. `.None` when it is not one.
+priv fn Generation.accept(mut g: Generation, now: u64, path: Path, m: rtc.stun.Message, packet: [u8]) -> Option<Request> needs { rtc.crypto.Primitives } {
+    let at: Option<u64> = .None
+    for i in 0..g.requests.len() { if g.requests[i].id == m.transaction { at = .Some(i) } }
+    let i = at?
+    let .Some(remote) = g.remote else { return .None }
+    if (try m.check_integrity(packet, std.bytes.of_str(remote.pwd))) is .Err(_) { return .None }
+    let r = g.requests[i]
+    // A path that works already worked both ways, so an answer by another route is somebody's copy.
+    // The real one may still come.
+    if path != r.path && g.pairs.any({ x => x.path() == r.path && x.state == PairState.Succeeded && x.consent_until > now }) { return .None }
+    g.requests.retain(|other| other.id != r.id)
+    let .Some(p) = g.find(r.path) else { return .Some(r) }
+    // An answer from or to another address than the request's shows a path that does not work both
+    // ways (RFC 8445 section 7.2.5.2.1).
+    if path != r.path {
+        if !r.consent { g.give_up(r) }
+        return .Some(r)
+    }
+    if m.class == rtc.stun.Class.Failure {
+        if !r.consent { g.give_up(r) }
+        return .Some(r)
+    }
+    g.pairs[p].state = PairState.Succeeded
+    g.pairs[p].triggered = false
+    // Consent counts from when the request was sent: the answer says nothing about later. After the
+    // last copy of a request, that can be more than the whole lifetime after the first.
+    g.pairs[p].consent_until = std.num.max(g.pairs[p].consent_until, r.last_sent + CONSENT_LIFETIME)
+    if r.sent == 1 { g.pairs[p].rtt = .Some(now - r.first_sent) }
+    if g.first_success is .None {
+        g.first_success = .Some(now)
+        g.next_consent = now + CONSENT_INTERVAL
+    }
+    if r.nominate || g.pairs[p].nominate_on_success {
+        g.settle_on(p)
+    }
+    let done = g.pairs[p]
+    for k in 0..g.pairs.len() {
+        if g.pairs[k].state == PairState.Frozen && g.pairs[k].local.foundation == done.local.foundation &&
+            g.pairs[k].remote.foundation == done.remote.foundation { g.pairs[k].state = PairState.Waiting }
+    }
+    .Some(r)
+}
