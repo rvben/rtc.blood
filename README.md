@@ -81,7 +81,8 @@ Signaling is yours, and so is its security: whoever can change the fingerprint i
 
 `make check` runs the tests. They pass on macOS (Apple silicon) and Linux (x86-64) with Blood 0.0.21 and 0.0.23.
 `make seeds` repeats the tests with simulated networks on more seeds, and passed on 1,000. `make fuzz` gives hostile
-bytes to every parser and state machine. `make outside` uses the library from another project.
+bytes to every parser and state machine. `make outside` uses the library from another project,
+and `make installed` does so with the commands above and the published version.
 
 ## License
 

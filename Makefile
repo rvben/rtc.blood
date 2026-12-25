@@ -9,7 +9,7 @@ SEEDS ?= 0:200
 # Blood refuses links inside a package, which some cargo setups make for `target`.
 export CARGO_TARGET_DIR := $(CURDIR)/.build/rust
 
-.PHONY: check lint pure test fuzz seeds example outside interop-build str0m chrome firefox safari deny
+.PHONY: check lint pure test fuzz seeds example outside installed interop-build str0m chrome firefox safari deny
 
 check: pure lint test example
 
@@ -41,6 +41,10 @@ example:
 # Uses the last commit from another project.
 outside:
 	./scripts/outside.sh $(BLOOD)
+
+# Uses the published version, with the commands of the README. Run it after a release.
+installed:
+	./scripts/installed.sh $(BLOOD) ".Stdio, .Random"
 
 # The runs against other implementations.
 interop-build:
