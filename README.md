@@ -1,0 +1,91 @@
+# rtc
+
+A WebRTC transport in [Blood](https://github.com/anomalyco/blood) that does no I/O. You pass in packets, the time and
+random bytes, and it says what to send and when to call again. ICE, DTLS, SRTP, SCTP and the rest are plain Blood,
+written from the standards.
+
+> **Experimental, and not audited.** Nobody outside this project has reviewed this code, and it terminates DTLS and
+> parses packets from strangers. Do not rely on it to protect anything that matters. Blood itself is pre-alpha.
+
+It was written to send a desktop to a browser or to another program, and its choices follow from that.
+
+| Part | What it does |
+|---|---|
+| ICE, STUN, TURN | Host, reflexive and relayed candidates, trickle, restart. TURN over UDP or TCP |
+| DTLS | 1.2 with one cipher suite and certificates on both sides |
+| SRTP, SRTCP | AES-GCM and AES128-CM-SHA1-80 |
+| RTP, RTCP | H.264, H.265 and Opus, NACK with RTX, keyframe requests, bandwidth estimation, pacing |
+| SCTP | Data channels, reliable or not, ordered or not |
+| SDP | Offers to browsers, and their answers |
+
+For an SFU, LiveKit, or a stack without native code, look at
+[blood-rtc](https://github.com/CapacityLove/blood-rtc), which is another project.
+
+## Use it
+
+```sh
+blood pkg add github:rvben/rtc.blood@v0.1.0 --path rtc
+blood pkg add github:rvben/rtc.blood@v0.1.0 --path openssl --name rtc.openssl --allow-ffi
+```
+
+`rtc` has no dependencies, capabilities or native code. It needs a provider of `rtc.crypto.Primitives`. The second
+package, `rtc.openssl`, is one on libcrypto of the OpenSSL on your system (3.5 and 4.1 are tested). It finds these:
+
+- Linux: the development package of your distribution, such as `libssl-dev`.
+- macOS on Apple silicon: `brew install openssl`, linked into `/opt/homebrew`.
+
+For anything else, such as Windows or an Intel Mac, copy `openssl/` into your project and change its `package.blood`,
+or write a provider of your own.
+
+A peer is driven like this:
+
+```blood
+let peer = rtc.peer.Peer.new(now, rtc.peer.Config.new(controlling, key, certificate), seed)?
+peer.add_local(rtc.ice.Candidate.host(address, 65535))
+peer.connect(now, move remote)?   // what your signaling brought from the other side. False if it is not usable
+
+// Then again and again:
+while peer.poll_transmit() is .Some(t) { /* send t.packet from t.path.local to t.path.remote */ }
+while peer.poll_event() is .Some(e) { /* connected, a frame, a message, ... */ }
+/* wait for a datagram, or until peer.deadline() */
+peer.handle_packet(now, local, from, datagram)?
+peer.handle_timeout(now)?
+```
+
+- [`example/main.blood`](example/main.blood) is complete: two peers in one program exchange a message (`make example`).
+- [`interop/udp.blood`](interop/udp.blood) is the same loop with UDP sockets and a clock.
+- [`interop/browser.blood`](interop/browser.blood) sends video to a browser with `Peer.offer` and `Peer.accept`.
+
+Signaling is yours, and so is its security: whoever can change the fingerprint in it can take over the connection.
+
+## What it does not do
+
+- DTLS 1.3, session resumption, or server cookies.
+- Answer an offer. Our side always makes the offer. Two programs that both use `rtc` need no SDP.
+- More than one video stream in an offer, simulcast, VP8, VP9 or AV1.
+- Encode, decode or capture anything, or hide lost sound.
+- ICE over TCP.
+- Resolve names. It skips a candidate with an mDNS name, so resolve that first.
+- TLS to a TURN server. You can carry the TURN messages over a TLS stream of your own.
+- Path MTU discovery. Datagrams are at most 1200 bytes.
+
+## What was tested
+
+| Against | Result |
+|---|---|
+| str0m 0.26, both ICE roles and both DTLS roles (`make str0m`) | Passes on Linux x86-64: 60 frames and 4 messages there and back |
+| Chrome on macOS (`make chrome`) | Passes: 60 of 60 frames decoded, all messages came back |
+| Firefox (`make firefox`) | Passed with an earlier version |
+| Safari (`make safari`) | Not run |
+| coturn 4.6 over UDP and TCP | Passed in the program that `rtc` comes from. Not part of this repository |
+
+`make check` runs the tests. They pass on macOS (Apple silicon) and Linux (x86-64) with Blood 0.0.21 and 0.0.23.
+`make seeds` repeats the tests with simulated networks on more seeds, and passed on 1,000. `make fuzz` gives hostile
+bytes to every parser and state machine. `make outside` uses the library from another project.
+
+## License
+
+MIT, see [LICENSE](LICENSE). OpenSSL is not included and has its own license (Apache-2.0).
+
+The license covers this code only. H.264 and H.265 are covered by patents, and a program that encodes or decodes them
+may need a license for those.
