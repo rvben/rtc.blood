@@ -108,6 +108,7 @@ of the standard:
 | str0m 0.26, both ICE roles and both DTLS roles (`make str0m`) | Passes on Linux x86-64: 60 frames and 4 messages there and back |
 | Chrome on macOS (`make chrome`) | Passes: 60 of 60 frames decoded with 30 seconds of silence halfway, all messages came back |
 | Firefox on macOS (`make firefox`) | Passes, the same |
+| The same two browsers, with their processes stopped for 5 seconds during a video | The video was held within 2 seconds. It and the messages went on when the browser did. Run by hand |
 | Safari (`make safari`) | Not run |
 | coturn 4.6 over UDP and TCP | Passed in the program that `rtc` comes from. Not part of this repository |
 
