@@ -833,6 +833,13 @@ pub fn Estimator.deadline(e: Estimator) -> Option<u64> {
     .Some(std.num.max(e.halved_at, oldest) + SILENCE)
 }
 
+/// Tells that packets go out again after a time in which the other side could not be reached. No feedback about
+/// what was lost before counts as one more silence.
+pub fn Estimator.goes_on(mut e: Estimator, now: u64) {
+    e.halved_at = now
+    e.silent = true
+}
+
 /// Lowers the rate when feedback stays away although packets go out.
 pub fn Estimator.tick(mut e: Estimator, now: u64) {
     // Feedback ends the draining too, but none comes while nothing is sent.

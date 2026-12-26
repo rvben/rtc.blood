@@ -97,6 +97,19 @@ pub fn Breaker.sending(mut b: Breaker, now: u64) {
     if b.unheard is .None { b.unheard = .Some(now) }
 }
 
+/// Tells that nothing was sent for `time`, because the sender was held. Only the time in which something was sent
+/// says anything about the path.
+pub fn Breaker.held(mut b: Breaker, time: u64) {
+    b.since = moved(b.since, time)
+    b.unheard = moved(b.unheard, time)
+    b.progress = moved(b.progress, time)
+}
+
+priv fn moved(at: Option<u64>, time: u64) -> Option<u64> {
+    let t = at?
+    .Some(t + time)
+}
+
 pub fn Breaker.deadline(b: Breaker) -> Option<u64> {
     let at = b.unheard?
     .Some(at + REPORT_TIMEOUT)

@@ -78,6 +78,11 @@ These rules are of our own design. None of them needs signaling.
   nothing came over the old path for half a second (7.5 seconds when only checks come from the new one). This follows
   the path validation and migration of RFC 9000 and section 6 of RFC 9146. Who only copies packets cannot take over the
   path while the real ones still arrive.
+- **The other side stops answering**: nothing for four round trips (1 to 5 seconds) after something went out that it has
+  to answer, and no answer to a check either. The video, the sound and the timers of SCTP then stand still, and a check
+  goes out every half second. With the first answer everything that waited goes out at once, the video with a keyframe
+  and at the rate that it had. After 30 seconds without consent the connection ends, as RFC 7675 says. Not covered is a
+  network that blocks only our way out while the other side keeps sending: what waits is a few seconds late after that.
 - **The circuit breaker stops the video because nothing arrives or nobody reports.** That is a pause (`Paused`): the
   video goes on by itself when the other side answers a check, and not before the pause lasted as long as the trouble
   took to show, as section 4.5 of RFC 8083 asks. Congestion stops the video for good (`Stopped`), and so does a stream

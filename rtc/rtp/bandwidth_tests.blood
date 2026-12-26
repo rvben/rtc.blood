@@ -81,6 +81,12 @@ priv fn Pipe.train(mut p: Pipe, rate: u64) {
     p.e.probe_sent(p.now)
 }
 
+/// Sends nothing for `time`, as when the other side does not answer, and then goes on.
+priv fn Pipe.hold(mut p: Pipe, time: u64) {
+    p.now += time
+    p.e.goes_on(p.now)
+}
+
 /// Lets time pass, and gives the mean target over that time.
 priv fn Pipe.run(mut p: Pipe, time: u64) -> u64 {
     let end = p.now + time
@@ -454,6 +460,33 @@ test "after an outage, a sender with little to send finds the rate again within 
     assert p.e.target() < 1_500_000
     let _ = p.run(2_000_000)
     assert p.e.target() > 14_000_000 && p.e.target() < 24_000_000
+}
+
+test "a sender that was held goes on with the rate that it had" (seed: u64) {
+    // On a slow link, one message tells of all that got lost before.
+    for rate in [1_000_000u64, 10_000_000] {
+        let p = Pipe.new(seed, RateRange { min: 100_000, start: 1_000_000, max: rate }, 11_000_000)
+        let _ = p.run(20_000_000)
+        let (known, losses) = p.e.losses()
+        // Half a second goes by until the sender is held, and the network is back shortly before it goes on.
+        p.outage = (p.now, p.now + 8_000_000)
+        let _ = p.run(500_000)
+        p.hold(7_600_000)
+        assert p.e.deadline() == .Some(p.now + 1_000_000)
+        for _ in 0..10 { assert p.run(300_000) >= rate * 9 / 10 && p.e.loss() == 0.0 }
+        let (told, after) = p.e.losses()
+        assert told > known + 300 && after <= losses + 1
+    }
+}
+
+test "a sender that was held at the start still finds a fast link quickly" {
+    let p = Pipe.new(1, RANGE, 40_000_000)
+    let _ = p.run(300_000)
+    p.outage = (p.now, p.now + 5_000_000)
+    let _ = p.run(200_000)
+    p.hold(4_900_000)
+    let _ = p.run(6_000_000)
+    assert p.e.target() > 30_000_000
 }
 
 test "what gets lost in an outage is one loss, and not a sign of too much traffic" (seed: u64) {

@@ -42,6 +42,12 @@ pub enum Event {
     ConsentLost
     /// No path was found. A restart may still find one.
     Failed
+    /// The other side has stopped answering on the path in use: neither what was sent, which
+    /// `Agent.expects` tells, nor the checks that followed. More of them go out, so that `Answering` comes
+    /// soon after it can be reached again. Else `ConsentLost` follows.
+    Silent
+    /// The other side answers again after `Silent`.
+    Answering
 }
 
 @derive(Copy, Eq, Show)
@@ -99,6 +105,10 @@ priv struct Elsewhere {
     data: bool
 }
 
+/// The checks that go out because nothing answers: since when, and when the next one is due.
+@derive(Copy)
+priv struct Doubt { since: u64, next: u64 }
+
 /// Everything that a restart replaces.
 priv struct Generation {
     local: Credentials
@@ -122,6 +132,11 @@ priv struct Generation {
     /// When the chosen path last showed life, or was chosen.
     heard: u64
     elsewhere: Option<Elsewhere>
+    /// When the first packet since then went out that the other side has to answer.
+    asked: Option<u64>
+    doubt: Option<Doubt>
+    /// The first check of the doubt got no answer in time either.
+    silent: bool
 }
 
 pub struct Agent {
@@ -133,6 +148,8 @@ pub struct Agent {
     /// path. Never more than one.
     previous: Vec<Generation>
     announced: Option<Path>
+    /// Whether `Silent` was the last word about the path in use.
+    silent: bool
     out: std.VecDeque<Transmit>
     events: std.VecDeque<Event>
 }
@@ -165,6 +182,12 @@ priv const MOVED: u64 = 500_000
 /// The same when only checks come from there. Anyone can repeat a check, and an idle path shows life only
 /// every 4 to 6 seconds.
 priv const MOVED_IDLE: u64 = 7_500_000
+/// How long an answer may take before a check asks for one, and how long the answer to that check may take before
+/// the path counts as silent: this many round trips, within these limits. Receivers of media answer several times
+/// each second.
+priv const ANSWER_TRIPS: u64 = 4
+priv const MIN_PATIENCE: u64 = 1_000_000
+priv const MAX_PATIENCE: u64 = 5_000_000
 
 /// `interval` is the time between two checks to propose. It counts in whole milliseconds.
 pub fn Agent.new(controlling: bool, seed: [u8; 32], interval: u64) -> Agent needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } requires interval >= 5000 && interval <= 1_000_000 {
@@ -172,7 +195,7 @@ pub fn Agent.new(controlling: bool, seed: [u8; 32], interval: u64) -> Agent need
     let tie_breaker = random.u64()?
     let current = generation(mut random, ((interval + 999) / 1000).to_u16())?
     Agent {
-        controlling, tie_breaker, random, current, previous: [], announced: .None
+        controlling, tie_breaker, random, current, previous: [], announced: .None, silent: false
         out: std.VecDeque.new<Transmit>(), events: std.VecDeque.new<Event>()
     }
 }
@@ -183,7 +206,7 @@ priv fn generation(mut random: rtc.wire.Random, pacing: u16) -> Generation needs
     Generation {
         local: Credentials { ufrag, pwd, pacing }, remote: .None, interval: pacing.to_u64() * 1000, locals: [], remotes: [], pairs: [], requests: []
         next_check: 0, next_consent: 0, started: .None, first_success: .None, failed: false, retry_direct: 0
-        heard: 0, elsewhere: .None
+        heard: 0, elsewhere: .None, asked: .None, doubt: .None, silent: false
     }
 }
 
@@ -302,12 +325,13 @@ pub fn Agent.handle_timeout(mut a: Agent, now: u64) needs { rtc.crypto.Primitive
     a.current.run(ctx, mut a.random, mut a.out)?
     if !a.previous.is_empty() {
         a.previous[0].keep_alive(ctx, mut a.random, mut a.out)?
+        a.previous[0].watch(ctx, mut a.random, mut a.out)?
         if a.previous[0].best(now) is .None { a.previous.clear() }
     }
     a.settle(now)
 }
 
-/// Announces changes of the path, loss of consent and failure.
+/// Announces changes of the path, loss of consent, failure and silence.
 priv fn Agent.settle(mut a: Agent, now: u64) {
     if a.current.best(now) is .Some(i) {
         if a.current.pairs[i].nominated { a.previous.clear() }
@@ -319,6 +343,11 @@ priv fn Agent.settle(mut a: Agent, now: u64) {
             .Some(p) => a.events.push_back(Event.PathChanged(p))
             .None => a.events.push_back(Event.ConsentLost)
         }
+    }
+    let silent = path is .Some(_) && (if a.current.best(now) is .Some(_) { a.current.silent } else { a.previous.any({ g => g.silent }) })
+    if silent != a.silent {
+        a.silent = silent
+        if path is .Some(_) { a.events.push_back(if silent { Event.Silent } else { Event.Answering }) }
     }
     if !a.current.failed && path is .None && a.current.is_hopeless(now) {
         a.current.failed = true
@@ -335,8 +364,8 @@ pub fn Agent.handle_packet(mut a: Agent, now: u64, local: std.sys.SocketAddr, fr
     let path = Path { local, remote: from }
     let valid = match m.class {
         .Request => a.handle_request(now, path, m, packet)?
-        .Success => a.handle_answer(now, path, m, packet)
-        .Failure => a.handle_answer(now, path, m, packet)
+        .Success => a.handle_answer(now, path, m, packet)?
+        .Failure => a.handle_answer(now, path, m, packet)?
         // A keepalive. It needs no answer and proves nothing.
         .Indication => false
     }
@@ -349,8 +378,22 @@ pub fn Agent.handle_packet(mut a: Agent, now: u64, local: std.sys.SocketAddr, fr
 /// It then sends to the new address, once a check has shown that the other side answers there.
 pub fn Agent.heard(mut a: Agent, now: u64, path: Path, arrival: rtc.wire.Arrival) {
     if arrival == rtc.wire.Arrival.Unproven { return }
-    if a.current.notice(now, path, arrival == rtc.wire.Arrival.Fresh, true, a.controlling) { a.settle(now) }
+    let moved = a.current.notice(now, path, arrival == rtc.wire.Arrival.Fresh, true, a.controlling)
+    for g in mut a.previous { let _ = g.sees(now, path) }
+    if moved { a.settle(now) }
 }
+
+/// Tells that a packet went out over the path in use that the other side has to answer soon, if only with a
+/// packet about something else. Without an answer the agent looks whether the other side can still be reached.
+pub fn Agent.expects(mut a: Agent, now: u64) {
+    if a.current.is_nominated() {
+        a.current.asks(now)
+        return
+    }
+    for g in mut a.previous { g.asks(now) }
+}
+
+priv fn Generation.asks(mut g: Generation, now: u64) { if g.asked is .None { g.asked = .Some(now) } }
 
 priv fn Agent.handle_request(mut a: Agent, now: u64, path: Path, m: rtc.stun.Message, packet: [u8]) -> bool needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
     let .Some(name) = m.find(packet, rtc.stun.USERNAME) else { return false }
@@ -359,6 +402,7 @@ priv fn Agent.handle_request(mut a: Agent, now: u64, path: Path, m: rtc.stun.Mes
         if (try m.check_integrity(packet, std.bytes.of_str(old))) is .Err(_) { return false }
         // Traffic still uses this generation: keep confirming, but start nothing new.
         a.answer(path, m, old, .None)?
+        let _ = a.previous[0].sees(now, path)
         return true
     }
     if !a.current.is_addressed(name) { return false }
@@ -425,12 +469,12 @@ priv fn Agent.switch_role(mut a: Agent, controlling: bool) {
     if !controlling { for r in mut a.current.requests { r.nominate = false } }
 }
 
-priv fn Agent.handle_answer(mut a: Agent, now: u64, path: Path, m: rtc.stun.Message, packet: [u8]) -> bool needs { rtc.crypto.Primitives } {
+priv fn Agent.handle_answer(mut a: Agent, now: u64, path: Path, m: rtc.stun.Message, packet: [u8]) -> bool needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
     let conflict = m.class == rtc.stun.Class.Failure && m.error_code(packet) == .Some(487)
-    let outcome = a.current.accept(now, path, m, packet)
+    let outcome = a.current.accept(now, path, m, packet, mut a.random)?
     if outcome is .None {
         if a.previous.is_empty() { return false }
-        return a.previous[0].accept(now, path, m, packet) is .Some(_)
+        return a.previous[0].accept(now, path, m, packet, mut a.random)? is .Some(_)
     }
     if conflict {
         if outcome is .Some(request) {
@@ -554,13 +598,9 @@ priv fn Generation.check_soon(mut g: Generation, now: u64, i: u64) {
 /// new, and an answer from the new address. The silence on the old path keeps out who only copies packets,
 /// however fast.
 priv fn Generation.notice(mut g: Generation, now: u64, path: Path, fresh: bool, data: bool, controlling: bool) -> bool {
+    if g.sees(now, path) { return false }
     let .Some(c) = g.chosen() else { return false }
     let chosen = g.pairs[c]
-    if chosen.path() == path {
-        g.heard = now
-        g.elsewhere = .None
-        return false
-    }
     if !fresh || path.local != chosen.path().local { return false }
     let e = g.elsewhere.unwrap_or(Elsewhere { path, since: now, last: now, data })
     if e.path != path {
@@ -576,6 +616,68 @@ priv fn Generation.notice(mut g: Generation, now: u64, path: Path, fresh: bool, 
     let known = g.pairs[i].state == PairState.Succeeded && g.pairs[i].consent_until > now + CONSENT_LIFETIME - CONSENT_INTERVAL
     if !asked && !known { g.check_soon(now, i) }
     g.follow(now)
+}
+
+/// Something of the other side arrived over `path`. Whether that is the chosen path.
+priv fn Generation.sees(mut g: Generation, now: u64, path: Path) -> bool {
+    let .Some(c) = g.chosen() else { return false }
+    if g.pairs[c].path() != path { return false }
+    g.hears(now)
+    true
+}
+
+/// The other side showed on the chosen path that it is there. That does not end a silence: our packets may still
+/// get lost on the way to it.
+priv fn Generation.hears(mut g: Generation, now: u64) {
+    g.heard = now
+    g.elsewhere = .None
+    if g.silent { return }
+    g.asked = .None
+    g.doubt = .None
+}
+
+/// The other side answered a check on the chosen path, which therefore works both ways.
+priv fn Generation.works(mut g: Generation, now: u64) {
+    g.silent = false
+    g.hears(now)
+}
+
+/// Asks for a sign of life when something went out that got no answer, and goes on asking until one comes.
+/// Without one after the first question the path is silent, and then only an answer ends that.
+///
+/// These are checks of the path, not the checks of consent that RFC 7675 section 5.1 allows every 4 seconds at
+/// most: something has to go wrong before they start. Consent lasts as long as it would without them, or longer
+/// when one is answered.
+priv fn Generation.watch(mut g: Generation, ctx: Context, mut random: rtc.wire.Random, mut out: std.VecDeque<Transmit>) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let .Some(c) = g.chosen() else { return }
+    let .Some(asked) = g.asked else { return }
+    let patience = g.pairs[c].patience()
+    if ctx.now < asked + patience { return }
+    let d = g.doubt.unwrap_or(Doubt { since: ctx.now, next: ctx.now })
+    if ctx.now >= d.since + patience { g.silent = true }
+    let due = ctx.now >= d.next
+    if due {
+        d.next = ctx.now + MIN_RTO
+        // This asks for consent as well.
+        g.next_consent = ctx.now + consent_pause(mut random)?
+    }
+    g.doubt = .Some(d)
+    if due { g.ask(ctx, g.pairs[c].path(), false, true, mut random, mut out)? }
+}
+
+/// When `watch` has something to do.
+priv fn Generation.watch_at(g: Generation) -> Option<u64> {
+    let patience = g.pairs[g.chosen()?].patience()
+    let asked = g.asked?
+    let .Some(d) = g.doubt else { return .Some(asked + patience) }
+    if g.silent { .Some(d.next) } else { .Some(std.num.min(d.next, d.since + patience)) }
+}
+
+/// How long an answer over this pair may take. The time of a round trip is unknown as long as each answer came after
+/// a second copy of its request, so then it can be long.
+priv fn Pair.patience(p: Pair) -> u64 {
+    let .Some(rtt) = p.rtt else { return MAX_PATIENCE }
+    std.num.clamp(rtt * ANSWER_TRIPS, MIN_PATIENCE, MAX_PATIENCE)
 }
 
 /// Sends to the other address from now on when the other side has moved there, and gives whether it has.
@@ -594,8 +696,8 @@ priv fn Generation.follow(mut g: Generation, now: u64) -> bool {
 /// The last choice counts: the other side makes another one only after it gave up the first, or to
 /// leave a relay.
 priv fn Generation.settle_on(mut g: Generation, now: u64, i: u64) {
-    g.heard = now
-    g.elsewhere = .None
+    // A choice that comes again says nothing about our way out, which can be silent.
+    if !g.pairs[i].nominated { g.works(now) }
     for k in 0..g.pairs.len() {
         g.pairs[k].nominated = false
         g.pairs[k].nominate_on_success = false
@@ -658,6 +760,7 @@ priv fn Generation.deadline(g: Generation, controlling: bool) -> Option<u64> {
     if checks { t = sooner(t, .Some(g.next_check)) }
     if controlling { if g.choice() is .Some(c) { t = sooner(t, .Some(c.due)) } }
     for r in g.requests { t = sooner(t, .Some(r.next)) }
+    t = sooner(t, g.watch_at())
     if t is .None { t = .Some(started + FAILURE_PATIENCE) }
     t
 }
@@ -667,6 +770,7 @@ priv fn Generation.run(mut g: Generation, ctx: Context, mut random: rtc.wire.Ran
     g.keep_alive(ctx, mut random, mut out)?
     if g.failed { return }
     if ctx.controlling { g.nominate(ctx, mut random, mut out)? }
+    g.watch(ctx, mut random, mut out)?
     g.retry(ctx.now)
     if ctx.now < g.next_check { return }
     if g.next_pair() is .Some(i) {
@@ -777,10 +881,15 @@ priv fn Generation.keep_alive(mut g: Generation, ctx: Context, mut random: rtc.w
     g.requests = kept
     if ctx.now < g.next_consent { return }
     if g.best(ctx.now) is .Some(b) {
-        // Between 0.8 and 1.2 times the interval, so that many connections do not ask in step.
-        g.next_consent = ctx.now + CONSENT_INTERVAL * 4 / 5 + random.u64()? % (CONSENT_INTERVAL * 2 / 5)
+        g.next_consent = ctx.now + consent_pause(mut random)?
         g.ask(ctx, g.pairs[b].path(), false, true, mut random, mut out)?
     }
+}
+
+/// The time to the next check for consent: between 0.8 and 1.2 times the interval, so that many connections do not
+/// ask in step (RFC 7675 section 5.1).
+priv fn consent_pause(mut random: rtc.wire.Random) -> u64 needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    CONSENT_INTERVAL * 4 / 5 + random.u64()? % (CONSENT_INTERVAL * 2 / 5)
 }
 
 /// The pair of this request does not work. A cancelled request tells nothing about it: a later one decides, and
@@ -823,7 +932,7 @@ priv fn Generation.send(g: Generation, ctx: Context, r: Request, mut out: std.Ve
 }
 
 /// Applies the answer to one of our requests. `.None` when it is not one.
-priv fn Generation.accept(mut g: Generation, now: u64, path: Path, m: rtc.stun.Message, packet: [u8]) -> Option<Request> needs { rtc.crypto.Primitives } {
+priv fn Generation.accept(mut g: Generation, now: u64, path: Path, m: rtc.stun.Message, packet: [u8], mut random: rtc.wire.Random) -> Option<Request> needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
     let at: Option<u64> = .None
     for i in 0..g.requests.len() { if g.requests[i].id == m.transaction { at = .Some(i) } }
     let i = at?
@@ -853,13 +962,10 @@ priv fn Generation.accept(mut g: Generation, now: u64, path: Path, m: rtc.stun.M
     if r.sent == 1 { g.pairs[p].rtt = .Some(now - r.first_sent) }
     if g.first_success is .None {
         g.first_success = .Some(now)
-        g.next_consent = now + CONSENT_INTERVAL
+        g.next_consent = now + consent_pause(mut random)?
     }
     if r.nominate || g.pairs[p].nominate_on_success { g.settle_on(now, p) }
-    if g.pairs[p].nominated {
-        g.heard = now
-        g.elsewhere = .None
-    }
+    if g.pairs[p].nominated { g.works(now) }
     let done = g.pairs[p]
     for k in 0..g.pairs.len() {
         if g.pairs[k].state == PairState.Frozen && g.pairs[k].local.foundation == done.local.foundation &&

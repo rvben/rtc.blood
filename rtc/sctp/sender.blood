@@ -509,7 +509,7 @@ fn Association.measure(mut a: Association, sample: u64) {
 }
 
 /// The timeout that the measurements give, without the doubling of timeouts that passed.
-priv fn Association.measured_rto(a: Association) -> Option<u64> {
+fn Association.measured_rto(a: Association) -> Option<u64> {
     let smooth = a.srtt ?? return .None
     .Some(std.num.clamp(smooth + std.num.max(4 * a.rttvar, 1000), a.config.min_rto, a.config.max_rto))
 }

@@ -230,6 +230,75 @@ test "SCTP: an ABORT after the last step of a shutdown is not a failure" {
     }
 }
 
+test "SCTP: what waits for an answer goes out again at once when the peer can be reached again" {
+    provide { Weak } {
+        let now = 1_000_000u64
+        let a = Association.new(true, [1u8; 32], Config {})?
+        let b = Association.new(false, [2u8; 32], Config {})?
+        assert !a.is_waiting()
+        a.again(now)
+        assert drain(mut a, now).is_empty()
+        // The start, of which nothing arrives at first.
+        a.connect(now)
+        assert drain(mut a, now).len() == 1 && a.is_waiting()
+        now += 100_000
+        // However often that is, the peer does not count as gone.
+        for _ in 0..20 {
+            a.again(now)
+            let _ = drain(mut a, now)
+            now += 1_000_000
+        }
+        a.again(now)
+        for _ in 0..4 {
+            for p in drain(mut a, now) { let _ = b.handle_packet(now, p)? }
+            for p in drain(mut b, now) { let _ = a.handle_packet(now, p)? }
+        }
+        assert a.is_connected() && b.is_connected()
+        let c = a.open(now, Settings {})?
+        for _ in 0..4 {
+            for p in drain(mut a, now) { let _ = b.handle_packet(now, p)? }
+            for p in drain(mut b, now) { let _ = a.handle_packet(now, p)? }
+        }
+        assert !a.is_waiting()
+        for i in 0..3u64 {
+            // A message, the end of a channel, and that of all.
+            match i {
+                0 => a.send(now, c, .Binary, [1u8, 2, 3])?
+                1 => a.close(now, c)
+                _ => a.shutdown(now)
+            }
+            assert !drain(mut a, now).is_empty() && a.is_waiting()
+            // The timer grows while nothing arrives.
+            for _ in 0..3 {
+                now = a.deadline() ?? 0
+                a.handle_timeout(now)
+                let _ = drain(mut a, now)
+            }
+            assert (a.deadline() ?? 0) > now + 4_000_000
+            for _ in 0..20 {
+                now += 100_000
+                a.again(now)
+                assert !drain(mut a, now).is_empty()
+            }
+            now += 100_000
+            a.again(now)
+            let packets = drain(mut a, now)
+            assert !packets.is_empty()
+            // When that gets lost, it does not take as long again.
+            assert (a.deadline() ?? 0) < now + 3_000_000
+            for p in packets { let _ = b.handle_packet(now, p)? }
+            for _ in 0..4 {
+                for p in drain(mut b, now) { let _ = a.handle_packet(now, p)? }
+                for p in drain(mut a, now) { let _ = b.handle_packet(now, p)? }
+            }
+            assert !a.is_waiting()
+        }
+        assert a.is_ended() && b.is_ended()
+        a.again(now)
+        assert drain(mut a, now).is_empty()
+    }
+}
+
 test "SCTP: answers that nobody can send do not pile up" {
     provide { Weak } {
         let a = Association.new(true, [1u8; 32], Config {})?

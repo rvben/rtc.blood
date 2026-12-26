@@ -19,6 +19,21 @@ test "stops when no report comes for 15 seconds" {
     assert b.tick(29_999_999) is .None && b.tick(30_000_000) == .Some(.NoReports)
 }
 
+test "the time in which nothing could be sent does not count" {
+    let b = Breaker.new()
+    b.held(9_000_000)
+    assert b.deadline() is .None
+    b.sending(0)
+    let _ = b.report(1_000_000, block(7, 0), 50_000, out(100, 100_000))
+    b.sending(1_500_000)
+    // Seven seconds without a report, and a minute in which nothing went out.
+    b.held(60_000_000)
+    assert b.tick(76_499_999) is .None && b.tick(76_500_000) == .Some(.NoReports)
+    // Nor does it make the rate lower, or a pause longer.
+    let _ = b.report(62_000_000, block(7, 0), 50_000, out(200, 200_000))
+    assert b.rate() == 100_000.0 && b.rest(65_000_000, .NothingArrives) == .Some(4_000_000)
+}
+
 test "a stream that sends nothing needs no reports" {
     let b = Breaker.new()
     b.sending(0)

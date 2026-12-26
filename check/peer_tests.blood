@@ -20,6 +20,8 @@ struct Link {
     cut: bool
     /// Nothing gets through that this side sends.
     mute: [bool; 2]
+    /// Only the checks of the path get through.
+    only_checks: bool
     air: Vec<Parcel>
     sent: u64
 }
@@ -40,7 +42,7 @@ fn Link.new(seed: u64) -> Link needs { rtc.crypto.Primitives } fails { rtc.crypt
     let now = 7 * SECOND
     Link {
         ends: [Link.end(now, seed, 0)?, Link.end(now, seed, 1)?], now, seed: seed % 0x7fff_ffff, loss: 0, delay: 10_000, jitter: 0
-        rate: 1_000_000_000, free: [0u64, 0], cut: false, mute: [false, false], air: [], sent: 0
+        rate: 1_000_000_000, free: [0u64, 0], cut: false, mute: [false, false], only_checks: false, air: [], sent: 0
     }
 }
 
@@ -79,6 +81,7 @@ fn Link.collect(mut n: Link) {
             assert t.packet.len() <= rtc.dtls.MTU
             assert t.path.local == n.ends[i].addr
             if n.cut || n.mute[i] || n.dice(100) < n.loss { continue }
+            if n.only_checks && rtc.rtp.classify(t.packet) != .Some(rtc.rtp.Protocol.Stun) { continue }
             let start = std.num.max(n.now, n.free[i])
             if start > n.now + 200_000 { continue }
             n.free[i] = start + (t.packet.len() + 28) * 8_000_000 / n.rate
@@ -175,6 +178,9 @@ fn Link.frames(n: Link) -> Vec<u32> {
     out
 }
 
+/// Whether the first side has asked its program for a keyframe.
+fn Link.asks_keyframe(n: Link) -> bool { n.ends[0].events.any({ e => e is .Media(.KeyframeNeeded(_)) }) }
+
 test "connection: both sides connect and media and data arrive" {
     provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
         let n = Link.new(1)?
@@ -241,6 +247,18 @@ test "connection: the rate follows a narrow path" {
     }
 }
 
+/// Both sides look for a path again, over an ideal signalling channel.
+fn Link.reconnect(mut n: Link) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    for i in 0..2u64 { n.ends[i].peer.restart(n.now)? }
+    for i in 0..2u64 {
+        let addr = n.ends[i].addr
+        n.ends[i].peer.add_local(rtc.ice.Candidate.host(addr, 65535))
+        let credentials = n.ends[1 - i].peer.credentials()
+        assert n.ends[i].peer.reconnect(n.now, credentials)?
+    }
+    n.exchange_candidates()
+}
+
 test "connection: comes back after the path was gone" {
     provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
         let n = Link.new(4)?
@@ -256,14 +274,7 @@ test "connection: comes back after the path was gone" {
 
         n.cut = false
         n.ends[1].events.clear()
-        for i in 0..2u64 { n.ends[i].peer.restart(n.now)? }
-        for i in 0..2u64 {
-            let addr = n.ends[i].addr
-            n.ends[i].peer.add_local(rtc.ice.Candidate.host(addr, 65535))
-            let credentials = n.ends[1 - i].peer.credentials()
-            assert n.ends[i].peer.reconnect(n.now, credentials)?
-        }
-        n.exchange_candidates()
+        n.reconnect()?
         n.run(2 * SECOND)?
         n.film(60, 4000)?
         n.run(200_000)?
@@ -364,10 +375,11 @@ test "connection: a pause lasts as long as the trouble took to show, also when t
         n.video()
         n.connect()?
         n.film(180, 4000)?
-        n.cut = true
+        // The other side answers the checks, so the path is there. But the media is not.
+        n.only_checks = true
         let took = n.film_until_pause(16)?
         assert n.ends[0].events.any({ e => e is .Media(.Paused(.NoReports)) }) && took > 14 * SECOND
-        n.cut = false
+        n.only_checks = false
         let from = n.now
         // Nobody gives it a frame meanwhile, so it has to know the time by itself.
         while n.ends[0].peer.is_paused() {
@@ -388,14 +400,235 @@ test "connection: a pause ends at once on another path" {
         n.video()
         n.connect()?
         n.film(180, 4000)?
-        n.cut = true
+        n.only_checks = true
         let _ = n.film_until_pause(16)?
-        n.cut = false
+        n.only_checks = false
         n.ends[1].outside = address("198.51.100.7:40000")
         n.film(150, 4000)?
         assert !n.ends[0].peer.is_paused()
         n.run(200_000)?
         assert n.frames().len() > 200
+    }
+}
+
+/// Whether the first side heard this message.
+fn Link.heard(n: Link, text: [u8]) -> bool { n.ends[0].events.any({ e => if e is .Data(.Message { data }) { rtc.crypto.same(data, text) } else { false } }) }
+
+/// The first side films while the network is away for `time`, and until it is back for a second. Both sides then have to
+/// go on at once.
+fn Link.survives(mut n: Link, time: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error, rtc.sctp.Refused } {
+    n.video()
+    n.connect()?
+    let id = n.ends[1].peer.open_channel(n.now, rtc.sctp.Settings { label: "input" })?
+    n.film(180, 4000)?
+    n.cut = true
+    n.ends[1].peer.send_message(n.now, id, .Binary, b"key down")?
+    let took = n.film_until_pause(3)?
+    assert took >= 1_900_000
+    // Some time passes before the second side has asked for the last time as well.
+    n.run(500_000)?
+    let before = n.sent
+    let left = time - took - 500_000
+    n.film((left / 16_667).to_u32(), 4000)?
+    // Two checks each second, and what the second side says about the media.
+    let checks = 2 * (2 * left / SECOND + 2)
+    assert n.sent - before <= checks + 5 * left / SECOND + 5
+    assert n.ends[0].peer.is_paused() && !n.heard(b"key down")
+    n.cut = false
+    n.ends[1].events.clear()
+    // A check each half second, a round trip, and a keyframe.
+    n.film(45, 4000)?
+    assert !n.frames().is_empty() && n.heard(b"key down")
+    n.ends[1].events.clear()
+    n.film(60, 4000)?
+    n.run(200_000)?
+    assert n.frames().len() == 60
+    for x in n.ends { for e in x.events { assert !(e is .Media(.Stopped(_)) || e is .Media(.Paused(_)) || e is .Failed(_)) } }
+}
+
+test "connection: picture and messages go on at once after the network was away" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Link.new(seed)?
+        // Up to 23 seconds, longer than the circuit breaker waits.
+        n.survives(4 * SECOND + seed * 7 % 20 * SECOND)?
+    }
+}
+
+test "connection: the picture goes on at once after the way back was blocked" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Link.new(4)?
+        n.video()
+        n.connect()?
+        n.film(180, 4000)?
+        n.mute[1] = true
+        let took = n.film_until_pause(3)?
+        assert took >= 1_900_000
+        n.film(600, 4000)?
+        assert n.ends[0].peer.is_paused()
+        n.mute[1] = false
+        n.ends[1].events.clear()
+        n.film(45, 4000)?
+        assert !n.frames().is_empty()
+        assert !n.ends[0].events.any({ e => e is .Media(.Paused(_)) })
+    }
+}
+
+test "connection: over a long way a message goes out again as soon as the other side answers" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Link.new(4)?
+        n.delay = 300_000
+        n.connect()?
+        let id = n.ends[1].peer.open_channel(n.now, rtc.sctp.Settings { label: "input" })?
+        for _ in 0..20 {
+            n.ends[1].peer.send_message(n.now, id, .Binary, b"key up")?
+            n.run(SECOND)?
+        }
+        assert !n.ends[1].peer.is_paused()
+        n.cut = true
+        n.ends[1].peer.send_message(n.now, id, .Binary, b"key down")?
+        n.run(5 * SECOND)?
+        assert n.ends[1].peer.is_paused()
+        n.cut = false
+        // A check each half second, its round trip, and the way of the message. The timer of SCTP would end later.
+        n.run(1_500_000)?
+        assert !n.ends[1].peer.is_paused() && n.heard(b"key down")
+    }
+}
+
+test "connection: a pause does not end while the other side is silent" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Link.new(4)?
+        n.video()
+        n.connect()?
+        let id = n.ends[0].peer.open_channel(n.now, rtc.sctp.Settings { label: "input" })?
+        n.film(180, 4000)?
+        n.only_checks = true
+        let _ = n.film_until_pause(16)?
+        // The checks show that the path is there, so that the pause can end.
+        n.only_checks = false
+        n.run(7 * SECOND)?
+        n.cut = true
+        n.ends[0].peer.send_message(n.now, id, .Binary, b"key down")?
+        n.run(4 * SECOND)?
+        let before = n.sent
+        n.ends[0].events.clear()
+        n.film(600, 4000)?
+        assert n.ends[0].peer.is_paused() && n.sent - before <= 100
+        // A frame that is made now is for nobody.
+        assert !n.asks_keyframe()
+        n.cut = false
+        n.ends[1].events.clear()
+        n.film(45, 4000)?
+        assert !n.ends[0].peer.is_paused() && n.asks_keyframe() && !n.frames().is_empty()
+    }
+}
+
+test "connection: after a silence the rate goes on, but starts again on another path" {
+    for moves in [false, true] {
+        provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+            let n = Link.new(4)?
+            n.rate = 30_000_000
+            n.video()
+            n.connect()?
+            n.film(900, 25_000)?
+            let known = n.ends[0].peer.target()
+            assert known > 15_000_000
+            n.cut = true
+            n.film(180, 25_000)?
+            assert n.ends[0].peer.is_paused()
+            if moves { n.ends[1].outside = address("198.51.100.7:40000") }
+            n.cut = false
+            while n.ends[0].peer.is_paused() { n.run(10_000)? }
+            // The start of the range, or a part of what is known until the first answer.
+            assert (n.ends[0].peer.target() == 5_000_000) == moves
+            n.film(30, 25_000)?
+            assert moves || n.ends[0].peer.target() >= known * 8 / 10
+        }
+    }
+}
+
+test "connection: a video that stopped for good starts again when the path was lost and there is a new one" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Link.new(4)?
+        n.video()
+        n.connect()?
+        n.film(180, 4000)?
+        n.only_checks = true
+        n.film(3600, 4000)?
+        assert n.ends[0].events.any({ e => e is .Media(.Stopped(_)) })
+        n.only_checks = false
+        n.cut = true
+        n.run(40 * SECOND)?
+        assert n.ends[0].events.any({ e => e is .Failed(.NoPath) })
+        n.cut = false
+        n.ends[1].events.clear()
+        n.reconnect()?
+        n.run(2 * SECOND)?
+        n.film(60, 4000)?
+        n.run(200_000)?
+        assert n.frames().len() == 60
+    }
+}
+
+test "connection: a silence does not bring back a video that stopped for good" {
+    for moves in [false, true] {
+        provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+            let n = Link.new(4)?
+            n.video()
+            n.connect()?
+            let id = n.ends[0].peer.open_channel(n.now, rtc.sctp.Settings { label: "input" })?
+            n.film(180, 4000)?
+            // The first time it is a pause. When nothing arrives after that either, there is no reason to go on.
+            n.only_checks = true
+            n.film(3600, 4000)?
+            assert n.ends[0].events.any({ e => e is .Media(.Stopped(_)) }) && !n.ends[0].peer.is_paused()
+            n.only_checks = false
+            n.run(5 * SECOND)?
+            n.cut = true
+            n.ends[0].peer.send_message(n.now, id, .Binary, b"key down")?
+            n.run(20 * SECOND)?
+            assert n.ends[0].peer.is_paused()
+            n.ends[0].events.clear()
+            if moves { n.ends[1].outside = address("198.51.100.7:40000") }
+            n.cut = false
+            n.run(10 * SECOND)?
+            assert !n.ends[0].peer.is_paused() && n.ends[0].events.any({ e => e is .PathChanged(_) }) == moves
+            assert !n.asks_keyframe()
+            n.ends[1].events.clear()
+            n.film(60, 4000)?
+            assert n.frames().is_empty()
+        }
+    }
+}
+
+test "connection: data survives 20 seconds in which only the way out is blocked" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Link.new(4)?
+        n.connect()?
+        let id = n.ends[0].peer.open_channel(n.now, rtc.sctp.Settings { label: "input" })?
+        n.run(SECOND)?
+        n.mute[0] = true
+        n.ends[0].peer.send_message(n.now, id, .Binary, b"key down")?
+        n.run(20 * SECOND)?
+        n.mute[0] = false
+        n.run(SECOND)?
+        assert n.ends[1].events.any({ e => if e is .Data(.Message { data }) { rtc.crypto.same(data, b"key down") } else { false } })
+        for e in n.ends { assert !e.events.any({ x => x is .Data(.Ended(_)) }) }
+    }
+}
+
+test "connection: loss and a long way are not silence" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Link.new(seed)?
+        n.loss = 5
+        n.delay = 10_000 + seed % 8 * 100_000
+        n.jitter = 50_000
+        n.video()
+        n.connect()?
+        for _ in 0..20 {
+            n.film(30, 2000)?
+            assert !n.ends[0].peer.is_paused()
+        }
     }
 }
 

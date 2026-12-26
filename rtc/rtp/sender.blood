@@ -172,6 +172,8 @@ pub struct Sender {
     stopped: bool
     /// Set after `Paused`.
     rest: Option<Rest>
+    /// Since when nothing goes out because of `hold`.
+    held: Option<u64>
 }
 
 pub fn Sender.new(now: u64, move config: SenderConfig) -> Sender {
@@ -180,7 +182,7 @@ pub fn Sender.new(now: u64, move config: SenderConfig) -> Sender {
     Sender {
         config, streams: [], estimator, audio: std.VecDeque.new(), repairs: std.VecDeque.new(), video: std.VecDeque.new()
         waiting: 0, credit: 1, refilled: now, next_group: now, clock: ReportClock.new(now, now), feedback: []
-        events: std.VecDeque.new(), announced: start, remote_estimate: .None, rtt: .None, probe: .None, filmed: .None, stopped: false, rest: .None
+        events: std.VecDeque.new(), announced: start, remote_estimate: .None, rtt: .None, probe: .None, filmed: .None, stopped: false, rest: .None, held: .None
     }
 }
 
@@ -264,7 +266,7 @@ priv fn max_payload(s: Sender, stream: u64) -> u64 {
 /// next one has to be a keyframe. After congestion the sender may leave out frames that it took. It
 /// then asks for a keyframe, and leaves out all before that too.
 pub fn Sender.send_frame(mut s: Sender, now: u64, stream: u64, captured: u64, frame: [u8]) -> bool {
-    if stream >= s.streams.len() || s.stopped { return false }
+    if stream >= s.streams.len() || s.stopped || s.held is .Some(_) { return false }
     let audio = s.streams[stream].config.codec == .Opus
     let payloads = packetize(s.streams[stream].config.codec, frame, max_payload(s, stream))
     if payloads.is_empty() { return false }
@@ -336,6 +338,7 @@ priv fn earned(s: Sender, now: u64) -> i64 {
 /// The packets to send now, in order, ready to be encrypted. Then see `deadline`.
 pub fn Sender.poll(mut s: Sender, now: u64) -> Vec<Outgoing> {
     let out: Vec<Outgoing> = []
+    if s.held is .Some(_) { return out }
     if !s.stopped {
         for i in 0..s.streams.len() {
             if s.streams[i].breaker.tick(now) is .Some(why) { stop(mut s, now, i, why) }
@@ -452,7 +455,7 @@ priv fn filling(mut s: Sender) -> Option<Queued> {
 
 /// When to call `poll` next, at the latest.
 pub fn Sender.deadline(s: Sender) -> Option<u64> {
-    if s.stopped { return .None }
+    if s.stopped || s.held is .Some(_) { return .None }
     if !s.audio.is_empty() || !s.feedback.is_empty() { return .Some(0) }
     let first: Option<u64> = .None
     if s.probe is .Some(_) || !s.video.is_empty() || !s.repairs.is_empty() { first = .Some(s.next_group) }
@@ -596,6 +599,8 @@ priv fn report(mut s: Sender, now: u64) {
 
 /// Takes in what the receiver says. Packets about other streams are ignored.
 pub fn Sender.receive_rtcp(mut s: Sender, now: u64, packets: Vec<Rtcp>) {
+    // Nothing goes out, so this is about what went out before, and `go_on` begins with a keyframe anyway.
+    if s.held is .Some(_) { return }
     for p in packets {
         match p {
             .SenderReport { reports } => { for b in reports { heard(mut s, now, b) } }
@@ -721,6 +726,35 @@ priv fn stop(mut s: Sender, now: u64, i: u64, why: StopReason) {
 /// The pause that is going on.
 pub fn Sender.rest(s: Sender) -> Option<Rest> { s.rest }
 
+/// Whether nothing goes out now for a reason that ends by itself. After a stop for good, a silence does not count.
+pub fn Sender.waits(s: Sender) -> bool { if s.stopped { s.rest is .Some(_) } else { s.held is .Some(_) } }
+
+/// Sends nothing until `go_on`, because the other side does not answer. Unlike a pause, this says nothing about what
+/// the path carries.
+pub fn Sender.hold(mut s: Sender, now: u64) {
+    if s.held is .Some(_) { return }
+    s.held = .Some(now)
+    s.audio.clear()
+    drop_waiting(mut s, now)
+}
+
+/// Ends `hold`. The video goes on with a keyframe: what the receiver missed comes too late to be of use.
+pub fn Sender.go_on(mut s: Sender, now: u64) {
+    let .Some(since) = s.held else { return }
+    s.held = .None
+    for x in mut s.streams { x.breaker.held(now - std.num.min(since, now)) }
+    s.estimator.goes_on(now)
+    // A pause that began before lasts as long as it has to.
+    if s.stopped { return }
+    for i in 0..s.streams.len() {
+        if s.streams[i].config.codec == .Opus { continue }
+        s.streams[i].useful = s.streams[i].next
+        s.streams[i].broken = true
+        s.streams[i].keyframe_at = .None
+        ask_keyframe(mut s, now, i)
+    }
+}
+
 /// Starts sending again after a stop or in a pause, with what is known of the path forgotten. The next video
 /// frames have to be keyframes.
 pub fn Sender.resume(mut s: Sender, now: u64) {
@@ -731,6 +765,7 @@ pub fn Sender.resume(mut s: Sender, now: u64) {
     s.estimator.open = next
     s.stopped = false
     s.rest = .None
+    s.held = .None
     s.credit = 1
     s.refilled = now
     s.next_group = now

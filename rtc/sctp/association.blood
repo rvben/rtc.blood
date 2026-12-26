@@ -290,6 +290,28 @@ pub fn Association.handle_timeout(mut a: Association, now: u64) {
     if !a.ended { a.progress(now) }
 }
 
+/// Whether something went out that the peer has to answer.
+pub fn Association.is_waiting(a: Association) -> bool {
+    a.retransmit is .Some(_) || a.setup is .Some(_) || a.closing is .Some(_) || a.reset_timer is .Some(_)
+}
+
+/// Tells that the peer can be reached again after a time in which nothing went out. What waits for an answer goes
+/// out again now, not when a timer ends that grew while nothing could arrive.
+pub fn Association.again(mut a: Association, now: u64) {
+    if a.ended { return }
+    a.rto = a.measured_rto() ?? a.rto
+    a.wait = a.rto
+    a.reset_wait = a.rto
+    // The peer is there, as after the answer to a heartbeat (section 8.3). What failed before does not count.
+    a.errors = 0
+    a.tries = 0
+    if a.retransmit is .Some(_) { a.retransmit = .Some(now) }
+    if a.setup is .Some(_) { a.setup = .Some(now) }
+    if a.closing is .Some(_) { a.closing = .Some(now) }
+    if a.reset_timer is .Some(_) { a.reset_timer = .Some(now) }
+    a.handle_timeout(now)
+}
+
 /// Ends the association in order: everything sent so far still arrives. Messages of the peer
 /// arrive until it has finished too. `Event.Ended` follows.
 pub fn Association.shutdown(mut a: Association, now: u64) {

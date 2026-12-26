@@ -122,6 +122,9 @@ pub struct Peer {
     /// The first path is there, and the handshake with it.
     started: bool
     path_lost: bool
+    /// The other side does not answer on the path. Only checks and feedback go out, so that both sides know at once
+    /// when it does again. More would get lost, and fill the queues on the way when it does not.
+    silent: bool
     over: bool
     stats: Stats
 }
@@ -142,7 +145,7 @@ pub fn Peer.new(now: u64, move config: Config, seed: [u8; 32]) -> Peer needs { r
     Peer {
         agent, random, config, ssrc, cname, sender, receivers: [], arrivals: rtc.rtp.ArrivalLog.new(), heard: 0
         reports: rtc.rtp.ReportClock.new(now, ssrc.to_u64()), secure: [], media: [], data: [], remote: .None, offered: [], offers: 0, early: [], greeting: []
-        servers: [], out: std.VecDeque.new(), to_servers: std.VecDeque.new(), events: std.VecDeque.new(), started: false, path_lost: false, over: false
+        servers: [], out: std.VecDeque.new(), to_servers: std.VecDeque.new(), events: std.VecDeque.new(), started: false, path_lost: false, silent: false, over: false
         stats: Stats { datagrams: 0, dropped: 0 }
     }
 }
@@ -234,12 +237,15 @@ pub fn Peer.receive_stream(mut p: Peer, config: rtc.rtp.ReceiverConfig) -> u64 {
 
 /// Whether media is held back because nothing shows that it would arrive. `send_frame` takes nothing then. This ends
 /// by itself, or with `.Failed`.
-pub fn Peer.is_paused(p: Peer) -> bool { p.path_lost || p.sender.rest() is .Some(_) }
+pub fn Peer.is_paused(p: Peer) -> bool { p.is_cut() || p.sender.rest() is .Some(_) }
+
+/// Whether nothing shows that the other side can be reached. Data stays with SCTP then, whose timers stand still.
+priv fn Peer.is_cut(p: Peer) -> bool { p.path_lost || p.silent }
 
 /// Sends one encoded frame. False when it was not taken: the next video frame then has to be a
 /// keyframe.
 pub fn Peer.send_frame(mut p: Peer, now: u64, stream: u64, captured: u64, frame: [u8]) -> bool needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
-    if p.media.is_empty() || p.over || p.path_lost { return false }
+    if p.media.is_empty() || p.over || p.is_cut() { return false }
     let taken = p.sender.send_frame(now, stream, captured, frame)
     p.pump(now)?
     taken
@@ -324,17 +330,18 @@ priv fn Peer.connection_deadline(p: Peer) -> Option<u64> {
     let t = p.agent.deadline()
     for d in p.secure { t = sooner(t, d.deadline()) }
     if p.path_lost { return t }
-    for d in p.data { t = sooner(t, d.deadline()) }
+    if !p.silent { for d in p.data { t = sooner(t, d.deadline()) } }
     if p.media.is_empty() { return t }
-    t = sooner(sooner(t, p.sender.deadline()), p.arrivals.deadline())
-    if p.answered_pause() is .Some(until) { t = sooner(t, .Some(until)) }
+    t = sooner(sooner(sooner(t, p.sender.deadline()), p.answered_pause()), p.arrivals.deadline())
     for r in p.receivers { t = sooner(t, r.deadline()) }
     if !p.receivers.is_empty() { t = sooner(t, .Some(p.reports.deadline())) }
     t
 }
 
-/// The earliest end of a pause of the media during which the other side answered a check.
+/// The earliest end of a pause of the media during which the other side answered a check. No pause ends while the
+/// path is silent.
 priv fn Peer.answered_pause(p: Peer) -> Option<u64> {
+    if p.silent { return .None }
     let rest = p.sender.rest()?
     let at = p.agent.confirmed()?
     if at >= rest.since { .Some(rest.until) } else { .None }
@@ -351,7 +358,7 @@ pub fn Peer.handle_timeout(mut p: Peer, now: u64) needs { rtc.crypto.Primitives 
     if p.over { return }
     if p.agent.deadline() is .Some(t) && t <= now { p.agent.handle_timeout(now)? }
     for d in mut p.secure { d.handle_timeout(now) }
-    if !p.path_lost {
+    if !p.is_cut() {
         for d in mut p.data { if d.deadline() is .Some(t) && t <= now { d.handle_timeout(now) } }
     }
     p.pump(now)?
@@ -465,13 +472,23 @@ priv fn Peer.path_news(mut p: Peer, now: u64, e: rtc.ice.Event) needs { rtc.cryp
             p.greeting.clear()
             p.started = true
             // What stopped the media was on the other path.
-            if p.is_paused() && !p.media.is_empty() { p.sender.resume(now) }
+            if (p.path_lost || p.sender.waits()) && !p.media.is_empty() { p.sender.resume(now) }
             p.path_lost = false
             p.events.push_back(.PathChanged(path))
         }
         .ConsentLost | .Failed => {
             p.path_lost = true
+            p.silent = false
             p.events.push_back(.Failed(.NoPath))
+        }
+        .Silent => {
+            p.silent = true
+            if !p.media.is_empty() { p.sender.hold(now) }
+        }
+        .Answering => {
+            p.silent = false
+            p.sender.go_on(now)
+            for d in mut p.data { d.again(now) }
         }
     }
 }
@@ -511,14 +528,14 @@ priv fn Peer.secure_news(mut p: Peer, now: u64, e: rtc.dtls.Event) needs { rtc.c
 priv fn Peer.send_data(mut p: Peer, now: u64) needs { rtc.crypto.Primitives } {
     // What arrived counts, also when the way back is gone.
     for i in 0..p.data.len() { while p.data[i].poll_event() is .Some(e) { p.events.push_back(.Data(e)) } }
-    // Without a path the data stays with SCTP, whose timers stand still until there is one.
-    if p.path_lost { return }
+    if p.is_cut() { return }
     for i in 0..p.data.len() {
         while p.data[i].poll_transmit(now) is .Some(packet) {
             // The other side sees a failure as a loss, and SCTP repeats it.
             if (try p.secure[0].send(packet)) is .Err(_) { p.stats.dropped += 1 }
         }
         while p.data[i].poll_event() is .Some(e) { p.events.push_back(.Data(e)) }
+        if p.data[i].is_waiting() { p.agent.expects(now) }
     }
 }
 
@@ -537,7 +554,11 @@ priv fn Peer.send_media(mut p: Peer, now: u64) needs { rtc.crypto.Primitives } {
         p.sender.set_rtt(rtt)
         for r in mut p.receivers { r.set_rtt(rtt) }
     }
-    for packet in p.sender.poll(now) { p.protect(now, path, packet.rtcp, packet.bytes.clone()) }
+    for packet in p.sender.poll(now) {
+        p.protect(now, path, packet.rtcp, packet.bytes.clone())
+        // Receivers tell what arrives.
+        if !packet.rtcp { p.agent.expects(now) }
+    }
     while p.sender.next_event() is .Some(e) { p.events.push_back(.Media(e)) }
 
     let feedback: Vec<rtc.rtp.Rtcp> = []
