@@ -463,6 +463,24 @@ test "ICE: consent keeps an idle path open and ends 30 seconds after a cut" {
     }
 }
 
+test "ICE: a long way does not prevent agreement" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = World.new(seed, seed % 3 != 0, seed % 3 == 1)?
+        w.delay = 200_000 + seed % 14 * 100_000
+        w.jitter = seed % 2 * 100_000
+        w.add_hosts()
+        w.introduce()
+        // Three round trips: a check, the choice, and one for the roles.
+        w.run(w.now + 6 * (w.delay + w.jitter) + SECOND)?
+        assert w.agree() && w.a.confirmed() is .Some(_) && w.b.confirmed() is .Some(_)
+        // What still comes of the checks before does not change that.
+        let path = w.a.path(w.now)
+        let events = (w.a_events.len(), w.b_events.len())
+        w.run(w.now + 60 * SECOND)?
+        assert w.agree() && w.a.path(w.now) == path && (w.a_events.len(), w.b_events.len()) == events
+    }
+}
+
 test "ICE: a restart moves to a new path without a gap" {
     provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
         let w = World.new(7, true, false)?

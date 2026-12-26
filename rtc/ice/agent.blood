@@ -81,6 +81,13 @@ priv struct Request {
     cancelled: bool
 }
 
+/// Sends no more copies. The answer may come for as long as it could without this: over a long way it comes
+/// after the first copies, and the other side's own checks cancel each of ours before that.
+priv fn Request.cancel(mut r: Request) {
+    r.cancelled = true
+    r.next = r.first_sent + r.rto * ((1u64 << (COPIES - 1)) - 1 + LAST_WAIT)
+}
+
 /// Another address than the chosen one that packets of the other side come from, since the last sign of life
 /// on the chosen path.
 @derive(Copy)
@@ -597,14 +604,14 @@ priv fn Generation.settle_on(mut g: Generation, now: u64, i: u64) {
     for k in 0..g.requests.len() {
         if g.requests[k].consent { continue }
         if relayed && g.find(g.requests[k].path) is .Some(j) && !g.pairs[j].is_relayed() && !g.requests[k].nominate { continue }
-        g.requests[k].cancelled = true
+        g.requests[k].cancel()
     }
 }
 
 /// Stops sending copies of the unanswered requests on `path`. Our choice of a pair goes on: the other
 /// side may have it already, so a second one could leave the two sides on different pairs.
 priv fn Generation.cancel(mut g: Generation, path: Path) {
-    for i in 0..g.requests.len() { if g.requests[i].path == path && !g.requests[i].consent && !g.requests[i].nominate { g.requests[i].cancelled = true } }
+    for i in 0..g.requests.len() { if g.requests[i].path == path && !g.requests[i].consent && !g.requests[i].nominate { g.requests[i].cancel() } }
 }
 
 /// The working pair to send on: a nominated one first, then the best by priority.
