@@ -348,7 +348,10 @@ pub fn Sender.poll(mut s: Sender, now: u64) -> Vec<Outgoing> {
     s.estimator.tick(now)
     while s.audio.pop_front() is .Some(q) { emit(mut s, now, q, mut out) }
     check_tails(mut s, now)
-    if s.estimator.is_draining() && s.queue_time() > LATE && has_old(s) { start_afresh(mut s, now) }
+    // Missing packets have to arrive before the queued pictures can be used. Reserve half the
+    // waiting time for recovery when both repairs and old pictures compete on a congested path.
+    let late = if s.repairs.is_empty() { LATE } else { LATE / 2 }
+    if s.estimator.is_draining() && s.queue_time() > late && has_old(s) { start_afresh(mut s, now) }
     begin_probe(mut s, now)
     if s.probe is .Some(_) || !s.video.is_empty() || !s.repairs.is_empty() { release(mut s, now, mut out) }
     if s.streams.any({ x => x.stats.packets > 0 }) && s.clock.due(now) { report(mut s, now) }
@@ -707,7 +710,11 @@ priv fn drop_waiting(mut s: Sender, now: u64) {
         s.streams[q.stream].sent[slot] = .Some(now)
     }
     s.waiting = 0
-    s.probe = .None
+    // A partial train cannot measure capacity. Stop classifying later media as part of it.
+    if s.probe is .Some(_) {
+        end_train(mut s.estimator, now, false)
+        s.probe = .None
+    }
     s.filmed = .None
 }
 

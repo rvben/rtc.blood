@@ -719,6 +719,53 @@ test "after congestion only a keyframe goes on, right after the last packet" {
     }
 }
 
+test "when draining, pending repairs shorten the wait for a fresh picture" {
+    for repairs in [false, true] {
+        let s = video_sender(0, NORMAL)
+        assert s.send_frame(0, 0, 0, encoded(0, true, 500))
+        let _ = s.poll(0)
+        while s.next_event() is .Some(_) {}
+        assert s.send_frame(50_000, 0, 50_000, encoded(1, false, 16_000))
+        if repairs {
+            s.receive_rtcp(50_000, [.Nack { sender: 9, media: VIDEO, lost: [65_500] }])
+            assert s.repairs.len() == 1
+        }
+        s.estimator.draining = .Some(5_000_000)
+        assert s.queue_time() > 50_000 && s.queue_time() < 100_000
+        let _ = s.poll(50_000)
+        if repairs {
+            assert s.queue_time() == 0 && s.next_event() == .Some(.KeyframeNeeded(0))
+        } else {
+            assert s.queue_time() > 0 && !s.streams[0].broken
+        }
+    }
+}
+
+test "a train cut short by congestion leaves the next picture out of the train" {
+    let s = video_sender(0, NORMAL)
+    assert s.send_frame(0, 0, 0, encoded(0, true, 500))
+    let first = only_video(s.poll(0))
+    let number = parse(first[0], ids_of_sender())?.header.transport_sequence ?? fail Error.Malformed
+    s.receive_rtcp(40_000, [.Transport(TransportFeedback {
+        sender: 9, media: VIDEO, base: number, count: 1, reference: 0, number: 0, arrivals: [Arrival { sequence: number, time: 0 }]
+    })])
+    assert s.send_frame(40_000, 0, 40_000, encoded(1, false, 48_000))
+    let _ = s.poll(40_000)
+    assert s.probe is .Some(_) && s.estimator.train is .Some(_)
+    s.receive_rtcp(50_000, [.Nack { sender: 9, media: VIDEO, lost: [65_501] }])
+    assert s.repairs.len() == 1
+    s.estimator.draining = .Some(1_000_000)
+    assert s.queue_time() > 50_000 && s.queue_time() < 100_000
+    let _ = s.poll(50_000)
+    assert s.queue_time() == 0 && s.probe is .None
+    let first_after = s.estimator.next
+    assert s.send_frame(60_000, 0, 60_000, encoded(2, true, 500))
+    let _ = s.poll(60_000)
+    assert s.estimator.next > first_after && !in_train(s.estimator, first_after)
+    s.estimator.draining = .None
+    assert s.estimator.probe_rate(3_000_000) is .Some(_)
+}
+
 test "the keyframe after congestion goes out, also when it takes long" {
     let s = congested(1)
     s.estimator.draining = .Some(5_000_000)

@@ -270,11 +270,41 @@ test "trains that find nothing stay two seconds apart, and find a link that got 
     assert p.e.target() > 25_000_000
 }
 
+test "a link that gets faster over a longer path can still be probed" (seed: u64) {
+    let p = Pipe.new(seed, RANGE, 4_000_000)
+    p.trains = true
+    let _ = p.run(5_000_000)
+    let _ = p.run(60_000_000)
+    p.capacity = 40_000_000
+    p.detour = 30_000
+    let _ = p.run(3_000_000)
+    assert p.e.target() > 25_000_000
+}
+
 /// Feedback that `count` packets from `first` on arrived, a millisecond apart.
 priv fn all_arrived(first: u64, count: u64) -> TransportFeedback {
     let arrivals: Vec<Arrival> = []
     for i in 0..count { arrivals.push(Arrival { sequence: ((first + i) & 0xffff).to_u16(), time: (i * 1000).to_i64() }) }
     TransportFeedback { sender: 1, media: 2, base: (first & 0xffff).to_u16(), count: count.to_u16(), reference: 0, number: 0, arrivals }
+}
+
+test "a waiting queue holds off both rate increases and probe trains until it clears" {
+    let p = Pipe.new(7, RANGE, 20_000_000)
+    let _ = p.run(600_000)
+    let e = p.e
+    // The path has been measured, and the next train is due.
+    e.starting = false
+    e.probe_at = .Some(p.now)
+    e.queue = 21_000
+    let before = e.by_delay
+    by_delay(mut e, p.now + 50_000, 0)
+    assert e.by_delay == before
+    assert e.probe_rate(p.now + 50_000) is .None && e.probe_due() is .None
+    // No new timer is needed when the queue drains.
+    e.queue = 0
+    assert e.probe_due() == .Some(p.now) && e.probe_rate(p.now + 75_000) is .Some(_)
+    by_delay(mut e, p.now + 75_000, 0)
+    assert e.by_delay > before
 }
 
 test "news of a train that stays away does not hold up the next one" {

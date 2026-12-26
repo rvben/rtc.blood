@@ -52,8 +52,10 @@ priv const SILENCE: u64 = 1_000_000
 
 /// Every packet waits at least this long in a queue: overuse, even when the queue does not grow.
 priv const STANDING: i64 = 60_000
-/// When the delay does not fall for this long, and two round trips, although less is sent, the path
-/// has become longer. What is sent while a queue drains is so much less that it would show.
+/// Leave time for the next picture and a probe train before a queue becomes noticeable.
+priv const GROW_LIMIT: i64 = 20_000
+/// A persistent step in the delay can mean a longer path. Give a queue this long and two
+/// round trips to change while the sender holds or reduces its rate.
 priv const STANDING_TIME: i64 = 400_000
 /// A fall of the delay that shows that a queue drains.
 priv const DRAINED: i64 = 10_000
@@ -488,9 +490,13 @@ pub fn Estimator.probe_due(e: Estimator) -> Option<u64> {
     if probes(e) { e.probe_at } else { .None }
 }
 
+/// Once the path has been measured, let a queue subside before sending any faster.
+/// This includes queues that stay level and do not yet count as overuse.
+priv fn waiting(e: Estimator) -> bool { !e.starting && e.queue > GROW_LIMIT }
+
 /// Whether there is room above the estimate, and nothing in the way of looking for it.
 priv fn probes(e: Estimator) -> bool {
-    if e.train is .Some(_) || e.eased is .Some(_) || e.draining is .Some(_) { return false }
+    if waiting(e) || e.train is .Some(_) || e.eased is .Some(_) || e.draining is .Some(_) { return false }
     allowed(e) < std.f64.min(e.range.max.to_f64(), e.cap) * 0.95
 }
 
@@ -584,18 +590,23 @@ priv fn stands(mut e: Estimator, now: i64, delay: i64) -> bool {
     e.base_now = .Some(low)
     e.queue = delay - std.num.min(low, e.base.unwrap_or(low))
     if e.draining is .Some(until) { if e.queue < DRAINED || now >= until.to_i64() { e.draining = .None } }
-    if e.queue < STANDING {
+    if e.queue <= GROW_LIMIT {
         e.standing = .None
         return false
     }
-    // Only a sender that fills the path can have made the queue.
-    let .Some(rate) = received_rate(e) else { return false }
-    if idle(e, now, rate) { return false }
+    // At moderate delays keep looking for a new baseline, even when there is little to send.
+    // Only a sender that fills the path should slow down for a standing queue.
     let since = e.standing ?? (now, delay)
-    // As long as the queue grows or drains, it is a queue.
-    if delay > since.1 + DRAINED || delay < since.1 - DRAINED { since = (now, delay) }
+    // At moderate delays the sender holds its rate. Even a small fluctuation can be a
+    // queue. When it actively slows down, a draining queue makes a larger difference.
+    let change = if e.queue < STANDING { 2_000 } else { DRAINED }
+    if delay > since.1 + change || delay < since.1 - change { since = (now, delay) }
     e.standing = .Some(since)
-    if now - since.0 < STANDING_TIME + 2 * e.rtt.to_i64() { return true }
+    if now - since.0 < STANDING_TIME + 2 * e.rtt.to_i64() {
+        if e.queue < STANDING { return false }
+        let .Some(rate) = received_rate(e) else { return false }
+        return !idle(e, now, rate)
+    }
     e.base = .Some(delay)
     e.base_now = .Some(delay)
     e.standing = .None
@@ -741,6 +752,7 @@ priv fn by_delay(mut e: Estimator, now: u64, state: i64) {
             }
         }
         .Increase => {
+            if waiting(e) { return }
             let .Some(rate) = received else { return }
             let seconds = std.f64.min(since.to_f64() / 1_000_000.0, 1.0)
             let near = if e.link is .Some(link) {
