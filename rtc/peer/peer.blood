@@ -308,6 +308,18 @@ pub fn Peer.close(mut p: Peer, now: u64) needs { rtc.crypto.Primitives } fails {
     p.release(now)?
 }
 
+/// Ends the connection here and says nothing to the other side, for which it is as if the network
+/// failed. For a caller that starts again over a new connection. Relays hear of it as after `close`.
+pub fn Peer.leave(mut p: Peer, now: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    if !p.over {
+        // This also makes a last message, which nobody takes out after the end.
+        for d in mut p.secure { d.close() }
+        p.end()
+        p.out.clear()
+    }
+    p.release(now)?
+}
+
 /// Releases the keys. No media can go either way after it.
 priv fn Peer.end(mut p: Peer) needs { rtc.crypto.Primitives } {
     p.over = true

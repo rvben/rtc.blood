@@ -645,6 +645,24 @@ test "connection: the other side hears a close" {
     }
 }
 
+test "connection: a side that leaves says nothing, and for the other one the network failed" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Link.new(5)?
+        n.connect()?
+        let id = n.ends[1].peer.open_channel(n.now, rtc.sctp.Settings { label: "input" })?
+        n.run(SECOND)?
+        // Something is on its way in each layer.
+        n.ends[0].peer.send_message(n.now, id, .Binary, b"key down")?
+        n.ends[0].peer.leave(n.now)?
+        assert n.ends[0].peer.poll_transmit() is .None && n.ends[0].peer.deadline() is .None
+        assert !n.ends[0].peer.is_connected() && !n.ends[0].peer.takes_messages()
+        n.ends[1].peer.send_message(n.now, id, .Binary, b"is anybody there")?
+        n.run(5 * SECOND)?
+        assert !n.ends[1].events.any({ e => e is .Closed | .Data(.Ended(_)) | .Failed(_) })
+        assert n.ends[1].peer.is_connected() && n.ends[1].peer.is_paused()
+    }
+}
+
 test "connection: the other side hears of an end that gets lost at first" {
     provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
         let n = Link.new(5)?
