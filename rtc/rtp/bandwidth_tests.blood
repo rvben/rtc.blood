@@ -258,15 +258,15 @@ test "a train that the link stretches tells what it carries" (seed: u64) {
     assert p.longest_queue < 150_000
 }
 
-test "trains become rare when they find nothing, and find a link that got faster" (seed: u64) {
+test "trains that find nothing stay two seconds apart, and find a link that got faster soon" (seed: u64) {
     let p = Pipe.new(seed, RANGE, 4_000_000)
     p.trains = true
     let _ = p.run(5_000_000)
     let count = p.count
     let _ = p.run(60_000_000)
-    assert p.count - count < 25
+    assert p.count - count <= 30
     p.capacity = 40_000_000
-    let _ = p.run(12_000_000)
+    let _ = p.run(3_000_000)
     assert p.e.target() > 25_000_000
 }
 
@@ -454,7 +454,6 @@ test "after an outage, a sender with little to send finds the rate again within 
     let p = Pipe.new(seed, RANGE, 20_000_000)
     p.trains = true
     p.ahead = 7_000_000
-    // By now, trains have become rare.
     let _ = p.run(30_000_000)
     p.most = 3_000_000
     p.outage = (p.now, p.now + 5_000_000)

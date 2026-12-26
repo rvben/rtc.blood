@@ -282,6 +282,20 @@ test "a link that gets slower leaves the picture going with little delay" (seed:
     assert w.stopped is .None
 }
 
+test "the rate is back within three seconds of a slow time, however long that was" (seed: u64) {
+    for slow in [6u64, 10, 15, 20] {
+        let w = World.new(seed, RateRange { min: 300_000, start: 5_000_000, max: 100_000_000 }, 20_000_000)
+        w.delay = 25_000
+        w.run(8_000_000)
+        w.capacity = 5_000_000
+        w.run(slow * 1_000_000)
+        assert w.s.target() < 6_000_000
+        w.capacity = 20_000_000
+        w.run(3_000_000)
+        assert w.s.target() > 12_000_000
+    }
+}
+
 test "an idle session wakes up rarely" {
     let w = World.new(1, NORMAL, 50_000_000)
     w.run(1_000_000)

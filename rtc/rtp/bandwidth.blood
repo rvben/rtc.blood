@@ -72,15 +72,14 @@ priv const STILL_PACKETS: f64 = 4.0
 /// How much faster than the estimate a train goes: while nothing is known of the path, and later.
 priv const FIRST_PROBE: f64 = 3.0
 priv const LATER_PROBE: f64 = 2.0
-/// The time between two trains. It doubles each time that one finds nothing new.
+/// The time between two trains when they find nothing new. After a slow time the rate is only back when
+/// the next train goes, so this is also how long that takes. Waiting longer saves little: a train is a
+/// hundredth of what goes out in this time, and it holds up one frame by some milliseconds.
 priv const PROBE_WAIT: u64 = 2_000_000
-priv const MAX_PROBE_WAIT: u64 = 8_000_000
 /// News of a train that takes longer than this is no use any more.
 priv const PROBE_PATIENCE: u64 = 1_000_000
 /// A train that arrives at this part of its speed went through as it was.
 priv const PROBE_THROUGH: f64 = 0.9
-/// A cut to less than this part is a large drop.
-priv const PROBE_DROP: f64 = 0.6
 /// The part of what a train found that the estimate goes to.
 priv const PROBE_TRUST: f64 = 0.9
 
@@ -202,7 +201,6 @@ pub struct Estimator {
     train: Option<Train>
     /// When the next train may go. `.None` until the first feedback.
     probe_at: Option<u64>
-    probe_wait: u64
 }
 
 pub fn Estimator.new(range: RateRange) -> Estimator {
@@ -220,7 +218,7 @@ pub fn Estimator.new(range: RateRange) -> Estimator {
         phase: .Increase, starting: true, by_delay: start.to_f64(), by_loss: max.to_f64(), cap: max.to_f64(), eased: .None
         link: .None, link_variance: 0.4, changed_at: .None, decreased_at: .None
         window: 1, window_since: 0, window_packets: 0, window_lost: 0, counted: 0, loss: 0.0, rtt: 100_000
-        sent_bytes: std.VecDeque.new(), train: .None, probe_at: .None, probe_wait: PROBE_WAIT
+        sent_bytes: std.VecDeque.new(), train: .None, probe_at: .None
     }
 }
 
@@ -405,7 +403,7 @@ pub fn Estimator.feedback(mut e: Estimator, now: u64, f: TransportFeedback) {
 
 /// After a silence, the path stood still until the first packet that arrived again. The halved rate says
 /// nothing about what it carries. So the rate doubles each second as at the start, up to what the link is
-/// known to carry, and a train goes at once, however rare they had become.
+/// known to carry, and a train goes at once.
 priv fn end_silence(mut e: Estimator, now: u64, base: u64, f: TransportFeedback) {
     for a in f.arrivals {
         let sequence = base + distance(a.sequence, f.base)
@@ -417,7 +415,6 @@ priv fn end_silence(mut e: Estimator, now: u64, base: u64, f: TransportFeedback)
         e.stop = .Some(Stop { from, until: p.at.to_i64(), end, lossy: false })
         e.starting = e.link is .None
         e.train = .None
-        e.probe_wait = PROBE_WAIT
         e.probe_at = .Some(now)
         // The rate at which packets arrive counts from here. Spread over the silence it would be far too low, and
         // a queue right now would lower the target to that. What arrived before goes too: when only the feedback
@@ -544,13 +541,7 @@ priv fn judge_train(mut e: Estimator, now: u64) {
 /// After a train that found more, the next one goes at once.
 priv fn end_train(mut e: Estimator, now: u64, more: bool) {
     e.train = .None
-    if more {
-        e.probe_wait = PROBE_WAIT
-        e.probe_at = .Some(now)
-    } else {
-        e.probe_at = .Some(now + e.probe_wait)
-        e.probe_wait = std.num.min(e.probe_wait * 2, MAX_PROBE_WAIT)
-    }
+    e.probe_at = .Some(if more { now } else { now + PROBE_WAIT })
 }
 
 /// How fast the packets in `first..end` went out and came in, in bits per second. Counts from the end
@@ -741,13 +732,8 @@ priv fn by_delay(mut e: Estimator, now: u64, state: i64) {
             }
             e.decreased_at = .Some(now)
             let lower = BETA * (if quiet { e.by_delay } else { rate })
-            // After a large drop, much may come back soon. The small ones belong to a link in full use,
-            // and trains stay rare there.
-            let soon = now + PROBE_WAIT
-            if lower < PROBE_DROP * e.by_delay {
-                e.probe_wait = PROBE_WAIT
-                e.probe_at = .Some(soon)
-            } else { e.probe_at = .Some(std.num.max(e.probe_at.unwrap_or(soon), soon)) }
+            // The link is full right now, so there is nothing to find.
+            e.probe_at = .Some(now + PROBE_WAIT)
             if lower < e.by_delay { e.by_delay = std.f64.max(lower, e.range.min.to_f64()) }
             if !quiet {
                 learn_link(mut e, rate)
