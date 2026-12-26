@@ -436,7 +436,8 @@ priv fn Agent.handle_answer(mut a: Agent, now: u64, path: Path, m: rtc.stun.Mess
         if outcome is .Some(request) {
             // Another answer may already have changed the role since this request went out.
             if request.controlling == a.controlling { a.switch_role(!a.controlling) }
-            if a.current.find(request.path) is .Some(i) {
+            // Only a pair that is not known to work has to be checked again.
+            if a.current.find(request.path) is .Some(i) && a.current.pairs[i].state != PairState.Succeeded {
                 a.current.pairs[i].state = PairState.Waiting
                 a.current.pairs[i].triggered = true
             }
@@ -782,7 +783,10 @@ priv fn Generation.keep_alive(mut g: Generation, ctx: Context, mut random: rtc.w
     }
 }
 
+/// The pair of this request does not work. A cancelled request tells nothing about it: a later one decides, and
+/// the other side may have chosen the pair since.
 priv fn Generation.give_up(mut g: Generation, r: Request) {
+    if r.consent || r.cancelled { return }
     if g.find(r.path) is .Some(i) {
         g.pairs[i].state = PairState.Failed
         g.pairs[i].nominate_on_success = false
@@ -834,11 +838,11 @@ priv fn Generation.accept(mut g: Generation, now: u64, path: Path, m: rtc.stun.M
     // An answer from or to another address than the request's shows a path that does not work both
     // ways (RFC 8445 section 7.2.5.2.1).
     if path != r.path {
-        if !r.consent { g.give_up(r) }
+        g.give_up(r)
         return .Some(r)
     }
     if m.class == rtc.stun.Class.Failure {
-        if !r.consent { g.give_up(r) }
+        g.give_up(r)
         return .Some(r)
     }
     g.pairs[p].state = PairState.Succeeded

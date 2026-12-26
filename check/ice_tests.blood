@@ -481,6 +481,21 @@ test "ICE: a long way does not prevent agreement" (seed: u64) {
     }
 }
 
+test "ICE: a refusal that comes late does not end a path that works" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        for i in 0..10u64 {
+            let w = World.new(seed * 10 + i, i % 2 == 0, i % 2 == 0)?
+            w.delay = 50_000
+            w.jitter = 400_000
+            w.add_hosts()
+            w.introduce()
+            w.run(w.now + 20 * SECOND)?
+            assert !w.a_events.contains(rtc.ice.Event.ConsentLost) && !w.b_events.contains(rtc.ice.Event.ConsentLost)
+            assert w.agree() && w.a.confirmed() is .Some(_) && w.b.confirmed() is .Some(_)
+        }
+    }
+}
+
 test "ICE: a restart moves to a new path without a gap" {
     provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
         let w = World.new(7, true, false)?
