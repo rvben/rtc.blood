@@ -242,14 +242,15 @@ pub fn Connection.handle_timeout(mut c: Connection, now: u64) needs { rtc.crypto
     }
 }
 
-/// Handles one datagram. Input that is not valid is dropped.
-pub fn Connection.handle_packet(mut c: Connection, now: u64, packet: [u8]) needs { rtc.crypto.Primitives } {
-    c.handle_records(now, packet)
+/// Handles one datagram, and gives what it proves about its sender. Input that is not valid is dropped.
+pub fn Connection.handle_packet(mut c: Connection, now: u64, packet: [u8]) -> rtc.wire.Arrival needs { rtc.crypto.Primitives } {
+    let arrival = c.handle_records(now, packet)
     // Records that came before the message that made them readable.
     if c.cipher is .Some(_) && !c.early.is_empty() {
         let early = std.mem.replace(mut c.early, [])
-        for record in early { c.handle_records(now, record) }
+        for record in early { let _ = c.handle_records(now, record) }
     }
+    arrival
 }
 
 priv fn read_header(d: [u8], at: u64) -> Option<Header> {
@@ -264,10 +265,11 @@ priv fn read_header(d: [u8], at: u64) -> Option<Header> {
     .Some(Header { content, version, epoch: (position >> 48).to_u16(), sequence: position & LAST_SEQUENCE, start, end: start + len })
 }
 
-priv fn Connection.handle_records(mut c: Connection, now: u64, packet: [u8]) needs { rtc.crypto.Primitives } {
+priv fn Connection.handle_records(mut c: Connection, now: u64, packet: [u8]) -> rtc.wire.Arrival needs { rtc.crypto.Primitives } {
+    let arrival = rtc.wire.Arrival.Unproven
     let at = 0u64
     while at < packet.len() && (c.state == State.Handshaking || c.state == State.Connected) {
-        let h = read_header(packet, at) ?? return
+        let h = read_header(packet, at) ?? break
         let from = at
         at = h.end
         if h.epoch == 0 {
@@ -285,10 +287,16 @@ priv fn Connection.handle_records(mut c: Connection, now: u64, packet: [u8]) nee
                 if c.early.len() < MAX_EARLY { c.early.push(packet[from..at].to_vec()) }
                 continue
             }
+            if !c.is_fresh(h.sequence) {
+                if arrival == rtc.wire.Arrival.Unproven { arrival = .Repeated }
+                continue
+            }
             let content = c.open(packet, h) ?? continue
+            arrival = .Fresh
             c.handle_protected(now, h.content, content)
         }
     }
+    arrival
 }
 
 priv fn Connection.handle_protected(mut c: Connection, now: u64, kind: u8, move content: Vec<u8>) needs { rtc.crypto.Primitives } {
@@ -312,10 +320,10 @@ priv fn Connection.handle_protected(mut c: Connection, now: u64, kind: u8, move 
     }
 }
 
-/// Decrypts a record. `.None` for a repeated or changed one.
+/// Decrypts a record whose number is new. `.None` for a changed one.
 priv fn Connection.open(mut c: Connection, packet: [u8], h: Header) -> Option<Vec<u8>> needs { rtc.crypto.Primitives } {
     let len = h.end - h.start
-    if len < EXPLICIT_NONCE + rtc.crypto.TAG_LEN || !c.is_fresh(h.sequence) { return .None }
+    if len < EXPLICIT_NONCE + rtc.crypto.TAG_LEN { return .None }
     let .Some(cipher) = c.cipher else { return .None }
     let nonce: Vec<u8> = cipher.open_salt.to_vec()
     nonce.push_bytes(packet[h.start..h.start + EXPLICIT_NONCE])

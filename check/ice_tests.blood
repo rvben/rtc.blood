@@ -14,6 +14,8 @@ priv struct World {
     jitter: u64
     /// Addresses that nothing reaches.
     dead: Vec<std.sys.SocketAddr>
+    /// What a router makes of `A1`. The other side sees this address, and only packets to it reach `a`.
+    outside: std.sys.SocketAddr
     cut: bool
     air: Vec<Flight>
     sent: u64
@@ -43,7 +45,7 @@ priv fn World.new(seed: u64, a_controls: bool, b_controls: bool) -> World needs 
     World {
         a: rtc.ice.Agent.new(a_controls, seed_of(seed, 1), 20_000)?
         b: rtc.ice.Agent.new(b_controls, seed_of(seed, 2), 20_000)?
-        now: 5 * SECOND, seed: seed % 0x7fff_ffff, loss: 0, delay: 10_000, jitter: 0, dead: [], cut: false, air: [], sent: 0
+        now: 5 * SECOND, seed: seed % 0x7fff_ffff, loss: 0, delay: 10_000, jitter: 0, dead: [], outside: address(A1), cut: false, air: [], sent: 0
         a_events: [], b_events: []
     }
 }
@@ -81,7 +83,32 @@ priv fn World.launch(mut w: World, to_b: bool, t: rtc.ice.Transmit) {
     let lost = w.chance(100) < w.loss
     if lost || w.cut || w.dead.contains(t.path.local) || w.dead.contains(t.path.remote) { return }
     let at = w.now + w.delay + (if w.jitter > 0 { w.chance(w.jitter) } else { 0u64 })
-    w.air.push(Flight { at, to_b, path: t.path, packet: t.packet.clone() })
+    let path = t.path
+    if to_b && path.local == address(A1) { path.local = w.outside }
+    w.air.push(Flight { at, to_b, path, packet: t.packet.clone() })
+}
+
+/// Hands over what arrives. An empty packet stands for a protected one.
+priv fn World.deliver(mut w: World, f: Flight, arrival: rtc.wire.Arrival) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let local = f.path.remote
+    if !f.to_b {
+        if local == w.outside { local = address(A1) } else if local == address(A1) { return }
+    }
+    let path = rtc.ice.Path { local, remote: f.path.local }
+    if f.packet.is_empty() {
+        if f.to_b { w.b.heard(w.now, path, arrival) } else { w.a.heard(w.now, path, arrival) }
+    } else {
+        let _ = if f.to_b { w.b.handle_packet(w.now, local, path.remote, f.packet)? } else { w.a.handle_packet(w.now, local, path.remote, f.packet)? }
+    }
+}
+
+/// Both sides send a protected packet every 50 ms for this many times.
+priv fn World.talk(mut w: World, times: u64) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    for _ in 0..times {
+        if w.a.path(w.now) is .Some(path) { w.launch(true, rtc.ice.Transmit { path, packet: [] }) }
+        if w.b.path(w.now) is .Some(path) { w.launch(false, rtc.ice.Transmit { path, packet: [] }) }
+        w.run(w.now + 50_000)?
+    }
 }
 
 /// Runs both agents until `end`. Fails when an agent asks to be called without making progress.
@@ -101,11 +128,7 @@ priv fn World.run(mut w: World, end: u64) needs { rtc.crypto.Primitives } fails 
         if arrival is .Some(i) {
             let f = w.air[i].clone()
             let _ = try w.air.remove(i)
-            if f.to_b {
-                let _ = w.b.handle_packet(w.now, f.path.remote, f.path.local, f.packet)?
-            } else {
-                let _ = w.a.handle_packet(w.now, f.path.remote, f.path.local, f.packet)?
-            }
+            w.deliver(f, .Fresh)?
         } else {
             w.a.handle_timeout(w.now)?
             w.b.handle_timeout(w.now)?
@@ -268,6 +291,123 @@ test "ICE: a copy of an answer from another address does not end a working path"
         w.run(w.now + SECOND)?
         assert w.agree()
         assert w.a_events.len() == 1 && w.b_events.len() == 1
+    }
+}
+
+/// Two agents that have used `A1` and `B1` for ten seconds.
+priv fn settled(seed: u64) -> World needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let w = World.new(seed, seed % 2 == 0, seed % 2 == 1)?
+    w.add_hosts()
+    w.introduce()
+    w.run(w.now + 10 * SECOND)?
+    w
+}
+
+/// Whether `b` sends to the address that `a` has outside, and `a` still to `B1`.
+priv fn World.is_followed(w: World) -> bool {
+    w.b.path(w.now) == .Some(rtc.ice.Path { local: address(B1), remote: w.outside }) &&
+        w.a.path(w.now) == .Some(rtc.ice.Path { local: address(A1), remote: address(B1) })
+}
+
+test "ICE: a machine whose address changes is followed within a second" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = settled(seed)?
+        w.jitter = 30_000
+        w.talk(20)?
+        assert w.is_followed()
+        w.outside = address("203.0.113.7:4000")
+        w.talk(8)?
+        assert !w.is_followed()
+        w.talk(12)?
+        assert w.is_followed()
+        // Back to where it was, which the other side still knows.
+        w.outside = address(A1)
+        w.talk(20)?
+        assert w.is_followed()
+        w.talk(1200)?
+        assert w.is_followed()
+        assert w.a_events.len() == 1 && w.b_events.len() == 3
+    }
+}
+
+test "ICE: a machine whose address changes while nothing is said is followed before consent ends" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = settled(seed)?
+        w.outside = address("203.0.113.7:4000")
+        w.run(w.now + 14 * SECOND)?
+        assert w.is_followed()
+        w.run(w.now + 60 * SECOND)?
+        assert w.is_followed()
+        assert w.a_events.len() == 1 && w.b_events.len() == 2
+    }
+}
+
+test "ICE: many changes of address leave room for the next" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = settled(3)?
+        for i in 0..150u64 {
+            w.outside = address("203.0.113.${1 + i % 200}:${4000 + i}")
+            w.talk(20)?
+            assert w.is_followed()
+        }
+        assert w.a_events.len() == 1 && w.b_events.len() == 151
+    }
+}
+
+test "ICE: who copies packets and overtakes them does not become the path" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = settled(seed)?
+        // Passes everything on in both directions, so that checks through it are answered.
+        let stranger = address("203.0.113.9:9")
+        for i in 0..3000u64 {
+            // Protected packets for three seconds, then only checks.
+            if i % 5 == 0 && i < 300 { w.launch(true, rtc.ice.Transmit { path: rtc.ice.Path { local: address(A1), remote: address(B1) }, packet: [] }) }
+            for f in w.air.clone() {
+                if f.to_b {
+                    let copy = f
+                    copy.path.local = stranger
+                    if f.packet.is_empty() { w.air.retain({ x => !x.packet.is_empty() }) }
+                    w.deliver(copy, .Fresh)?
+                    // The real one comes second.
+                    if copy.packet.is_empty() { w.b.heard(w.now, rtc.ice.Path { local: address(B1), remote: address(A1) }, .Repeated) }
+                } else if f.path.remote == stranger {
+                    let _ = w.a.handle_packet(w.now, address(A1), address(B1), f.packet)?
+                }
+            }
+            w.run(w.now + 10_000)?
+        }
+        assert w.is_followed()
+        assert w.b_events.len() == 1
+    }
+}
+
+test "ICE: an address that nobody answers at does not become the path" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = settled(4)?
+        let from = rtc.ice.Path { local: address(B1), remote: address("203.0.113.9:9") }
+        w.dead = [from.remote]
+        // Somebody holds back what `a` sends, and passes it on from another address.
+        for _ in 0..200u64 {
+            w.b.heard(w.now, from, .Fresh)
+            w.run(w.now + 50_000)?
+        }
+        assert w.is_followed()
+        assert w.b_events.len() == 1
+    }
+}
+
+test "ICE: copies from another address do not even lead to a check" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = settled(5)?
+        let stranger = address("203.0.113.9:9")
+        // The real one falls silent, so that only the copies tell of a path.
+        w.dead = [address(A1)]
+        for _ in 0..200u64 {
+            w.b.heard(w.now, rtc.ice.Path { local: address(B1), remote: stranger }, .Repeated)
+            while w.b.poll_transmit() is .Some(t) { assert t.path.remote != stranger }
+            w.run(w.now + 50_000)?
+        }
+        assert w.b_events.len() == 1
     }
 }
 

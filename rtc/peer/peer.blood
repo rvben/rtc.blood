@@ -360,10 +360,11 @@ fn Peer.arrived(mut p: Peer, now: u64, local: std.sys.SocketAddr, from: std.sys.
         p.stats.dropped += 1
         return
     }
+    let arrival = rtc.wire.Arrival.Unproven
     match kind {
         .Stun => { if !p.agent.handle_packet(now, local, from, packet)? { p.stats.dropped += 1 } }
         .Dtls => {
-            if p.started { for d in mut p.secure { d.handle_packet(now, packet) } }
+            if p.started { for d in mut p.secure { arrival = d.handle_packet(now, packet) } }
             else if p.greeting.len() < MAX_GREETING { p.greeting.push(packet.to_vec()) }
             else { p.stats.dropped += 1 }
         }
@@ -371,44 +372,44 @@ fn Peer.arrived(mut p: Peer, now: u64, local: std.sys.SocketAddr, from: std.sys.
             if p.media.is_empty() {
                 if p.early.len() < MAX_EARLY { p.early.push(packet.to_vec()) } else { p.stats.dropped += 1 }
             } else {
-                p.receive_media(now, kind == rtc.rtp.Protocol.Rtcp, packet.to_vec())
+                arrival = p.receive_media(now, kind == rtc.rtp.Protocol.Rtcp, packet.to_vec())
             }
         }
         .TurnChannel => p.stats.dropped += 1
     }
+    p.agent.heard(now, rtc.ice.Path { local, remote: from }, arrival)
     p.pump(now)?
 }
 
-priv fn Peer.receive_media(mut p: Peer, now: u64, rtcp: bool, move packet: Vec<u8>) needs { rtc.crypto.Primitives } {
+/// Handles one packet of media or about media, and gives what it proves about its sender.
+priv fn Peer.receive_media(mut p: Peer, now: u64, rtcp: bool, move packet: Vec<u8>) -> rtc.wire.Arrival needs { rtc.crypto.Primitives } {
     let bytes = packet
+    let opened = if rtcp { try p.media[0].inward.unprotect_rtcp(mut bytes) } else { try p.media[0].inward.unprotect(mut bytes) }
+    if opened is .Err(why) {
+        p.stats.dropped += 1
+        return if why == rtc.srtp.Error.Replayed { .Repeated } else { .Unproven }
+    }
     if rtcp {
-        if (try p.media[0].inward.unprotect_rtcp(mut bytes)) is .Err(_) {
-            p.stats.dropped += 1
-            return
-        }
         let .Ok(reports) = try rtc.rtp.parse_rtcp(bytes) else {
             p.stats.dropped += 1
-            return
+            return .Fresh
         }
         for x in reports {
             if x is .SenderReport { ssrc, info } { for r in mut p.receivers { r.sender_report(now, ssrc, info) } }
         }
         p.sender.receive_rtcp(now, reports)
-        return
-    }
-    if (try p.media[0].inward.unprotect(mut bytes)) is .Err(_) {
-        p.stats.dropped += 1
-        return
+        return .Fresh
     }
     let .Ok(parsed) = try rtc.rtp.parse(bytes, p.config.extensions) else {
         p.stats.dropped += 1
-        return
+        return .Fresh
     }
     if parsed.header.transport_sequence is .Some(n) {
         p.arrivals.add(now, n)
         p.heard = parsed.header.ssrc
     }
     for r in mut p.receivers { if r.wants(parsed.header.ssrc) { r.receive(now, bytes, parsed) } }
+    .Fresh
 }
 
 /// Moves everything that waits between the layers, until nothing is left to move.
@@ -447,7 +448,7 @@ priv fn Peer.path_news(mut p: Peer, now: u64, e: rtc.ice.Event) needs { rtc.cryp
             for d in mut p.secure {
                 if rtt is .Some(t) { d.set_rtt(t) }
                 d.start(now)
-                for packet in p.greeting { d.handle_packet(now, packet) }
+                for packet in p.greeting { let _ = d.handle_packet(now, packet) }
             }
             p.greeting.clear()
             p.started = true
@@ -480,7 +481,7 @@ priv fn Peer.secure_news(mut p: Peer, now: u64, e: rtc.dtls.Event) needs { rtc.c
             p.events.push_back(.Connected)
             let early = std.mem.take(mut p.early)
             if !p.media.is_empty() {
-                for packet in early { p.receive_media(now, rtc.rtp.classify(packet) == .Some(rtc.rtp.Protocol.Rtcp), packet.clone()) }
+                for packet in early { let _ = p.receive_media(now, rtc.rtp.classify(packet) == .Some(rtc.rtp.Protocol.Rtcp), packet.clone()) }
             }
         }
         .Closed => {

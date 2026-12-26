@@ -69,6 +69,19 @@ Signaling is yours, and so is its security: whoever can change the fingerprint i
 - TLS to a TURN server. You can carry the TURN messages over a TLS stream of your own.
 - Path MTU discovery. Datagrams are at most 1200 bytes.
 
+## When the network changes or goes away
+
+These rules are of our own design. None of them needs signaling.
+
+- **The other side gets another address**, because a router forgot a mapping or the machine took another line. That
+  address becomes the path when a protected packet with a new number came from it, a check to it was answered, and
+  nothing came over the old path for half a second (7.5 seconds when only checks come from the new one). This follows
+  the path validation and migration of RFC 9000 and section 6 of RFC 9146. Who only copies packets cannot take over the
+  path while the real ones still arrive.
+
+Two changes need a new connection: another address of this side itself, and an address behind a relay that has no
+permission there yet.
+
 ## Where it differs from RFC 8083
 
 The circuit breaker stops the video when it does harm or when nobody receives it. In these points it is not the letter

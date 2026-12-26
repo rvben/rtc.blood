@@ -97,7 +97,7 @@ priv fn Pipe.run(mut p: Pipe, end: u64) needs { rtc.crypto.Primitives } {
         let due = p.air.filter(|d| d.at <= now)
         p.air.retain(|d| d.at > now)
         for d in due {
-            if d.to_server { p.server.handle_packet(now, d.packet) } else { p.client.handle_packet(now, d.packet) }
+            if d.to_server { let _ = p.server.handle_packet(now, d.packet) } else { let _ = p.client.handle_packet(now, d.packet) }
         }
         p.client.handle_timeout(now)
         p.server.handle_timeout(now)
@@ -272,8 +272,8 @@ test "DTLS: a forged alert does not end a handshake" {
         let p = Pipe.new(1, BOTH, BOTH)?
         p.start()
         let forged = packet("15 fefd 0000000000000009 0002 0228")
-        p.client.handle_packet(p.now, forged)
-        p.server.handle_packet(p.now, forged)
+        let _ = p.client.handle_packet(p.now, forged)
+        let _ = p.server.handle_packet(p.now, forged)
         p.run(p.now + SECOND)
         assert p.client_events == [rtc.dtls.Event.Connected]
         assert p.server_events == [rtc.dtls.Event.Connected]
@@ -309,20 +309,20 @@ test "DTLS: drops repeated and changed records" {
         for bit in 0..first.len() * 8 {
             let bad = first.clone()
             bad[bit / 8] = bad[bit / 8] ^ (1u8 << (bit % 8).to_u8())
-            p.server.handle_packet(p.now, bad)
+            let _ = p.server.handle_packet(p.now, bad)
             assert p.server.poll_data() is .None
         }
         // Out of order within the window, each is delivered once.
-        for i in [1u64, 0, 40, 39, 2, 40, 0, 1] { p.server.handle_packet(p.now, records[i]) }
+        for i in [1u64, 0, 40, 39, 2, 40, 0, 1] { let _ = p.server.handle_packet(p.now, records[i]) }
         let got: Vec<u8> = []
         while p.server.poll_data() is .Some(d) { got.push_bytes(d) }
         assert got == [1u8, 0, 40, 39, 2]
         // Anything 64 or more behind the newest is too old to tell.
-        p.server.handle_packet(p.now, records[99])
+        let _ = p.server.handle_packet(p.now, records[99])
         assert p.server.poll_data() is .Some(_)
-        p.server.handle_packet(p.now, records[35])
+        let _ = p.server.handle_packet(p.now, records[35])
         assert p.server.poll_data() is .None
-        p.server.handle_packet(p.now, records[36])
+        let _ = p.server.handle_packet(p.now, records[36])
         assert p.server.poll_data() is .Some(_)
     }
 }

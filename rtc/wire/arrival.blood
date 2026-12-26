@@ -1,0 +1,13 @@
+/// What the layers tell each other about datagrams that came in.
+namespace rtc.wire
+
+/// What a datagram proves about the one who sent it.
+@derive(Copy, Eq, Show)
+pub enum Arrival {
+    /// Nothing: anyone can have made it.
+    Unproven
+    /// The number of its protected part was seen before. It can be a copy.
+    Repeated
+    /// The other side made it, and it came for the first time.
+    Fresh
+}

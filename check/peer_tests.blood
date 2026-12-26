@@ -1,7 +1,8 @@
 /// Two whole connections over a simulated network: every layer, real cryptography, no sockets.
 namespace check
 
-struct End { peer: rtc.peer.Peer, addr: std.sys.SocketAddr, fingerprint: [u8; 32], events: Vec<rtc.peer.Event> }
+/// `outside` is the address that the other side sees, which a router can change.
+struct End { peer: rtc.peer.Peer, addr: std.sys.SocketAddr, outside: std.sys.SocketAddr, fingerprint: [u8; 32], events: Vec<rtc.peer.Event> }
 
 struct Parcel { at: u64, to: u64, from: std.sys.SocketAddr, dest: std.sys.SocketAddr, packet: Vec<u8> }
 
@@ -30,7 +31,7 @@ fn Link.end(now: u64, seed: u64, who: u8) -> End needs { rtc.crypto.Primitives }
     let peer = rtc.peer.Peer.new(now, config, seed_of(seed, 10 + who))?
     let addr = address("192.0.2.${1 + who}:5000")
     peer.add_local(rtc.ice.Candidate.host(addr, 65535))
-    End { peer, addr, fingerprint, events: [] }
+    End { peer, addr, outside: addr, fingerprint, events: [] }
 }
 
 fn Link.new(seed: u64) -> Link needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
@@ -80,7 +81,7 @@ fn Link.collect(mut n: Link) {
             if start > n.now + 200_000 { continue }
             n.free[i] = start + (t.packet.len() + 28) * 8_000_000 / n.rate
             let at = n.free[i] + n.delay + (if n.jitter > 0 { n.dice(n.jitter) } else { 0u64 })
-            n.air.push(Parcel { at, to: 1 - i, from: t.path.local, dest: t.path.remote, packet: t.packet })
+            n.air.push(Parcel { at, to: 1 - i, from: n.ends[i].outside, dest: t.path.remote, packet: t.packet })
         }
     }
 }
@@ -101,7 +102,9 @@ fn Link.run(mut n: Link, time: u64) needs { rtc.crypto.Primitives } fails { rtc.
         let due = n.air.filter({ d => d.at <= now })
         n.air.retain({ d => d.at > now })
         for d in due {
-            if n.ends[d.to].addr == d.dest { n.ends[d.to].peer.handle_packet(now, d.dest, d.from, d.packet)? }
+            if n.ends[d.to].outside != d.dest { continue }
+            let local = n.ends[d.to].addr
+            n.ends[d.to].peer.handle_packet(now, local, d.from, d.packet)?
         }
         for i in 0..2u64 { if n.ends[i].peer.deadline() is .Some(t) && t <= now { n.ends[i].peer.handle_timeout(now)? } }
         n.collect()
@@ -263,6 +266,56 @@ test "connection: comes back after the path was gone" {
         n.film(60, 4000)?
         n.run(200_000)?
         assert n.frames().len() == 60
+    }
+}
+
+test "connection: the picture goes on after the address of a side changes" {
+    for who in 0..2u64 {
+        provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+            let n = Link.new(4)?
+            n.video()
+            n.connect()?
+            let id = n.ends[0].peer.open_channel(n.now, rtc.sctp.Settings { label: "input" })?
+            n.film(60, 4000)?
+            let moved = address("198.51.100.7:40000")
+            n.ends[who].outside = moved
+            // A viewer to whom nothing comes says something once a second. The other side answers there half a
+            // second after the last word from the old address, at the earliest. Then the lost frames are repaired.
+            n.film(100, 4000)?
+            assert n.ends[1 - who].peer.path(n.now) is .Some(path) && path.remote == moved
+            n.film(20, 4000)?
+            n.run(200_000)?
+            n.ends[1].events.clear()
+            n.film(60, 4000)?
+            n.ends[0].peer.send_message(n.now, id, .Binary, b"key down")?
+            n.run(200_000)?
+            assert n.frames().len() == 60
+            let heard = false
+            for e in n.ends[1].events { if e is .Data(.Message { data }) { heard = rtc.crypto.same(data, b"key down") } }
+            assert heard
+            for e in n.ends[0].events { assert !(e is .Media(.Stopped(_)) || e is .Failed(_)) }
+        }
+    }
+}
+
+test "connection: a copy without video goes on after the address of a side changes" {
+    for who in 0..2u64 {
+        provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+            let n = Link.new(5)?
+            n.rate = 10_000_000
+            n.connect()?
+            let id = n.ends[0].peer.open_channel(n.now, rtc.sctp.Settings { label: "files" })?
+            let part = [7u8; 200_000]
+            for _ in 0..10u32 { n.ends[0].peer.send_message(n.now, id, .Binary, part)? }
+            n.run(400_000)?
+            n.ends[who].outside = address("198.51.100.7:40000")
+            // Who sends says something at once. Who only confirms has nothing to say until its next check of the path.
+            let wait = if who == 0 { 4 * SECOND } else { 12 * SECOND }
+            n.run(wait)?
+            let got = 0u64
+            for e in n.ends[1].events { if e is .Data(.Message { data }) { got += data.len() } }
+            assert got == 2_000_000
+        }
     }
 }
 

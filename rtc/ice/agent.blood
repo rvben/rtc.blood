@@ -81,6 +81,17 @@ priv struct Request {
     cancelled: bool
 }
 
+/// Another address than the chosen one that packets of the other side come from, since the last sign of life
+/// on the chosen path.
+@derive(Copy)
+priv struct Elsewhere {
+    path: Path
+    since: u64
+    last: u64
+    /// Whether protected packets came from there, and not only checks.
+    data: bool
+}
+
 /// Everything that a restart replaces.
 priv struct Generation {
     local: Credentials
@@ -101,6 +112,9 @@ priv struct Generation {
     failed: bool
     /// While a relayed pair is chosen: when to try the direct pairs that failed again. 0 otherwise.
     retry_direct: u64
+    /// When the chosen path last showed life, or was chosen.
+    heard: u64
+    elsewhere: Option<Elsewhere>
 }
 
 pub struct Agent {
@@ -138,6 +152,12 @@ priv const NOMINATION_PATIENCE: u64 = 200_000
 priv const DIRECT_RETRY: u64 = 30_000_000
 /// Shortest time before giving up: one check that is never answered (RFC 8863 section 4).
 priv const FAILURE_PATIENCE: u64 = 39_500_000
+/// How long the chosen path has to be silent, while protected packets come from another address, before the
+/// other side has moved there. Longer than packets overtake each other.
+priv const MOVED: u64 = 500_000
+/// The same when only checks come from there. Anyone can repeat a check, and an idle path shows life only
+/// every 4 to 6 seconds.
+priv const MOVED_IDLE: u64 = 7_500_000
 
 /// `interval` is the time between two checks to propose. It counts in whole milliseconds.
 pub fn Agent.new(controlling: bool, seed: [u8; 32], interval: u64) -> Agent needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } requires interval >= 5000 && interval <= 1_000_000 {
@@ -156,6 +176,7 @@ priv fn generation(mut random: rtc.wire.Random, pacing: u16) -> Generation needs
     Generation {
         local: Credentials { ufrag, pwd, pacing }, remote: .None, interval: pacing.to_u64() * 1000, locals: [], remotes: [], pairs: [], requests: []
         next_check: 0, next_consent: 0, started: .None, first_success: .None, failed: false, retry_direct: 0
+        heard: 0, elsewhere: .None
     }
 }
 
@@ -309,6 +330,14 @@ pub fn Agent.handle_packet(mut a: Agent, now: u64, local: std.sys.SocketAddr, fr
     valid
 }
 
+/// Tells that a protected packet arrived over `path`. This is how the agent learns that the address of the
+/// other side has changed, for example because a router gave it another port or the machine another network.
+/// It then sends to the new address, once a check has shown that the other side answers there.
+pub fn Agent.heard(mut a: Agent, now: u64, path: Path, arrival: rtc.wire.Arrival) {
+    if arrival == rtc.wire.Arrival.Unproven { return }
+    if a.current.notice(now, path, arrival == rtc.wire.Arrival.Fresh, true, a.controlling) { a.settle(now) }
+}
+
 priv fn Agent.handle_request(mut a: Agent, now: u64, path: Path, m: rtc.stun.Message, packet: [u8]) -> bool needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
     let .Some(name) = m.find(packet, rtc.stun.USERNAME) else { return false }
     if !a.previous.is_empty() && a.previous[0].is_addressed(name) {
@@ -344,17 +373,16 @@ priv fn Agent.handle_request(mut a: Agent, now: u64, path: Path, m: rtc.stun.Mes
     let .Some(i) = known else { return true }
     let chosen = m.has(rtc.stun.USE_CANDIDATE) && !a.controlling
     if a.current.pairs[i].state == PairState.Succeeded {
-        if chosen { a.current.settle_on(i) }
-        return true
+        if chosen { a.current.settle_on(now, i) }
+    } else {
+        if chosen {
+            for k in 0..a.current.pairs.len() { a.current.pairs[k].nominate_on_success = k == i }
+        }
+        // Check the same pair ourselves at the next opportunity.
+        a.current.cancel(path)
+        a.current.check_soon(now, i)
     }
-    if chosen {
-        for k in 0..a.current.pairs.len() { a.current.pairs[k].nominate_on_success = k == i }
-    }
-    // Check the same pair ourselves at the next opportunity.
-    a.current.cancel(path)
-    a.current.pairs[i].state = PairState.Waiting
-    a.current.pairs[i].triggered = true
-    if a.current.next_check < now { a.current.next_check = now }
+    let _ = a.current.notice(now, path, true, false, a.controlling)
     true
 }
 
@@ -495,10 +523,64 @@ priv fn Generation.is_wanted(g: Generation, i: u64) -> bool {
     !g.is_nominated() || (g.on_relay() && !g.pairs[i].is_relayed())
 }
 
+/// Checks pair `i` at the next opportunity, before all others.
+priv fn Generation.check_soon(mut g: Generation, now: u64, i: u64) {
+    g.pairs[i].state = PairState.Waiting
+    g.pairs[i].triggered = true
+    if g.next_check < now { g.next_check = now }
+}
+
+/// Takes in a sign of life of the other side, and gives whether that changed the path. `fresh` is false for
+/// a packet that came before: that may be somebody's copy, but its original travelled over the path in use.
+/// `data` tells a protected packet from a check.
+///
+/// ICE itself has only the restart for a changed address (RFC 8445 section 12.1), which needs signalling.
+/// These are the conditions of RFC 9000 section 9.3 and RFC 9146 section 6: a packet that is protected and
+/// new, and an answer from the new address. The silence on the old path keeps out who only copies packets,
+/// however fast.
+priv fn Generation.notice(mut g: Generation, now: u64, path: Path, fresh: bool, data: bool, controlling: bool) -> bool {
+    let .Some(c) = g.chosen() else { return false }
+    let chosen = g.pairs[c]
+    if chosen.path() == path {
+        g.heard = now
+        g.elsewhere = .None
+        return false
+    }
+    if !fresh || path.local != chosen.path().local { return false }
+    let e = g.elsewhere.unwrap_or(Elsewhere { path, since: now, last: now, data })
+    if e.path != path {
+        // One address at a time.
+        if now < e.since + MOVED { return false }
+        e = Elsewhere { path, since: now, last: now, data }
+    }
+    e.last = now
+    e.data = e.data || data
+    g.elsewhere = .Some(e)
+    let .Some(i) = g.find_or_add(path, chosen.remote.priority, controlling) else { return false }
+    let asked = g.pairs[i].triggered || g.requests.any({ r => r.path == path && !r.consent && !r.cancelled })
+    let known = g.pairs[i].state == PairState.Succeeded && g.pairs[i].consent_until > now + CONSENT_LIFETIME - CONSENT_INTERVAL
+    if !asked && !known { g.check_soon(now, i) }
+    g.follow(now)
+}
+
+/// Sends to the other address from now on when the other side has moved there, and gives whether it has.
+priv fn Generation.follow(mut g: Generation, now: u64) -> bool {
+    let .Some(e) = g.elsewhere else { return false }
+    if e.last < g.heard + (if e.data { MOVED } else { MOVED_IDLE }) { return false }
+    let .Some(i) = g.find(e.path) else { return false }
+    if g.pairs[i].state != PairState.Succeeded || g.pairs[i].consent_until <= now { return false }
+    g.settle_on(now, i)
+    // Addresses that the other side has left would fill the list in time.
+    g.pairs.retain({ p => p.nominated || p.remote.kind != Kind.PeerReflexive })
+    true
+}
+
 /// Marks a pair as chosen and stops testing the others, except direct ones when the choice is relayed.
 /// The last choice counts: the other side makes another one only after it gave up the first, or to
 /// leave a relay.
-priv fn Generation.settle_on(mut g: Generation, i: u64) {
+priv fn Generation.settle_on(mut g: Generation, now: u64, i: u64) {
+    g.heard = now
+    g.elsewhere = .None
     for k in 0..g.pairs.len() {
         g.pairs[k].nominated = false
         g.pairs[k].nominate_on_success = false
@@ -530,10 +612,9 @@ priv fn Generation.best(g: Generation, now: u64) -> Option<u64> {
     working
 }
 
-priv fn Generation.is_nominated(g: Generation) -> bool {
-    for p in g.pairs { if p.nominated { return true } }
-    false
-}
+priv fn Generation.chosen(g: Generation) -> Option<u64> { g.pairs.find_index({ p => p.nominated }) }
+
+priv fn Generation.is_nominated(g: Generation) -> bool { g.chosen() is .Some(_) }
 
 /// Whether nothing is left to try and the other side has had time to reach us as well.
 priv fn Generation.is_hopeless(g: Generation, now: u64) -> bool {
@@ -756,13 +837,16 @@ priv fn Generation.accept(mut g: Generation, now: u64, path: Path, m: rtc.stun.M
         g.first_success = .Some(now)
         g.next_consent = now + CONSENT_INTERVAL
     }
-    if r.nominate || g.pairs[p].nominate_on_success {
-        g.settle_on(p)
+    if r.nominate || g.pairs[p].nominate_on_success { g.settle_on(now, p) }
+    if g.pairs[p].nominated {
+        g.heard = now
+        g.elsewhere = .None
     }
     let done = g.pairs[p]
     for k in 0..g.pairs.len() {
         if g.pairs[k].state == PairState.Frozen && g.pairs[k].local.foundation == done.local.foundation &&
             g.pairs[k].remote.foundation == done.remote.foundation { g.pairs[k].state = PairState.Waiting }
     }
+    let _ = g.follow(now)
     .Some(r)
 }
