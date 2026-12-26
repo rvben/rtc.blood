@@ -148,7 +148,7 @@ priv fn World.step(mut w: World) {
     while w.s.next_event() is .Some(e) {
         match e {
             .KeyframeNeeded(_) => { w.needs_key = true }
-            .Stopped(why) => { w.stopped = .Some(why) }
+            .Paused(why) | .Stopped(why) => { w.stopped = .Some(why) }
             .TargetBitrate(_) | .FrameSent { .. } => {}
         }
     }
@@ -311,6 +311,53 @@ test "stops when the other side is gone, and starts again" {
     assert s.next_event() == .Some(.KeyframeNeeded(0))
     assert s.send_frame(now, 0, now, encoded(frame, true, 500))
     assert s.poll(now).len() > 0
+}
+
+/// Sends a frame every 100 ms until `until`, with a report a second that names `highest` when there is one. Gives
+/// how the sending ended, and when.
+priv fn film_until_stop(mut s: Sender, from: u64, until: u64, highest: |u64| -> Option<u32>) -> Option<(Event, u64)> {
+    let now = from
+    while now < until {
+        let _ = s.send_frame(now, 0, now, encoded(now / 100_000, true, 500))
+        let _ = s.poll(now)
+        if now % 1_000_000 == 0 && highest(now) is .Some(n) {
+            s.receive_rtcp(now, [.ReceiverReport { ssrc: 0x3333, reports: [ReportBlock { ssrc: VIDEO, fraction_lost: 0, lost: 0, highest: n, jitter: 0, last_sender_report: 0, delay: 0 }] }])
+        }
+        while s.next_event() is .Some(e) { if e is .Paused(_) || e is .Stopped(_) { return .Some((e, now)) } }
+        now += 100_000
+    }
+    .None
+}
+
+test "a silence after good reports is a pause, as long as the silence took to show" {
+    let s = video_sender(0, NORMAL)
+    let end = film_until_stop(mut s, 0, 60_000_000, { now => if now <= 5_000_000 { .Some((now / 1000).to_u32()) } else { .None } })
+    // The first packet after the last report starts the clock.
+    assert end == .Some((.Paused(.NoReports), 20_100_000))
+    assert s.rest() == .Some(Rest { since: 20_100_000, until: 35_100_000 })
+    assert s.deadline() is .None && !s.send_frame(21_000_000, 0, 21_000_000, encoded(1, true, 500))
+    s.resume(36_000_000)
+    assert s.rest() is .None && s.send_frame(36_000_000, 0, 36_000_000, encoded(1, true, 500))
+}
+
+test "a pause because nothing arrives lasts as long as nothing arrived" {
+    let s = video_sender(0, NORMAL)
+    let end = film_until_stop(mut s, 0, 60_000_000, { now => .Some(std.num.min(now / 1000, 8000).to_u32()) })
+    assert end == .Some((.Paused(.NothingArrives), 13_000_000))
+    assert s.rest() == .Some(Rest { since: 13_000_000, until: 18_000_000 })
+}
+
+test "a pause is not repeated when nothing arrives after it" {
+    // What the receiver had before the pause proves nothing.
+    let s = video_sender(0, NORMAL)
+    let _ = film_until_stop(mut s, 0, 60_000_000, { now => .Some(std.num.min(now / 1000, 8000).to_u32()) })
+    s.resume(20_000_000)
+    let end = film_until_stop(mut s, 20_000_000, 60_000_000, { _ => .Some(8000u32) })
+    assert end is .Some((e, _)) && e == .Stopped(.NothingArrives) && s.rest() is .None
+    // Once something came through, the next trouble is a pause again.
+    s.resume(60_000_000)
+    let later = film_until_stop(mut s, 60_000_000, 120_000_000, { now => if now <= 63_000_000 { .Some((now / 1000).to_u32()) } else { .Some(63_000u32) } })
+    assert later is .Some((e, _)) && e == .Paused(.NothingArrives)
 }
 
 /// What a receiver says of one stream, with 5% lost.

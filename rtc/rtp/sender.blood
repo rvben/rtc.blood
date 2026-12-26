@@ -38,8 +38,20 @@ pub enum Event {
     /// All packets of a video frame went out: the first at `first`, the last at `last`. `timestamp`
     /// is the one in its packets, which the receiver reports with the frame.
     FrameSent { stream: u64, timestamp: u32, first: u64, last: u64 }
-    /// Sending has stopped. `resume` starts it again, for example on a new path.
+    /// Sending has stopped because nothing shows any more that packets arrive. `resume` may start it again when
+    /// something shows that they would, but not before the end of `rest`. `rtc.peer` does that by itself.
+    Paused(StopReason)
+    /// Sending has stopped, and would do harm or be of no use if it went on. `resume` starts it again, on another
+    /// path or because a person wants it.
     Stopped(StopReason)
+}
+
+/// A pause that ends by itself.
+@derive(Copy, Eq, Show)
+pub struct Rest {
+    pub since: u64
+    /// The earliest end.
+    pub until: u64
 }
 
 pub struct Outgoing {
@@ -158,6 +170,8 @@ pub struct Sender {
     /// The stream that last sent a whole video frame, and when.
     filmed: Option<(u64, u64)>
     stopped: bool
+    /// Set after `Paused`.
+    rest: Option<Rest>
 }
 
 pub fn Sender.new(now: u64, move config: SenderConfig) -> Sender {
@@ -166,7 +180,7 @@ pub fn Sender.new(now: u64, move config: SenderConfig) -> Sender {
     Sender {
         config, streams: [], estimator, audio: std.VecDeque.new(), repairs: std.VecDeque.new(), video: std.VecDeque.new()
         waiting: 0, credit: 1, refilled: now, next_group: now, clock: ReportClock.new(now, now), feedback: []
-        events: std.VecDeque.new(), announced: start, remote_estimate: .None, rtt: .None, probe: .None, filmed: .None, stopped: false
+        events: std.VecDeque.new(), announced: start, remote_estimate: .None, rtt: .None, probe: .None, filmed: .None, stopped: false, rest: .None
     }
 }
 
@@ -324,7 +338,7 @@ pub fn Sender.poll(mut s: Sender, now: u64) -> Vec<Outgoing> {
     let out: Vec<Outgoing> = []
     if !s.stopped {
         for i in 0..s.streams.len() {
-            if s.streams[i].breaker.tick(now) is .Some(why) { stop(mut s, now, why) }
+            if s.streams[i].breaker.tick(now) is .Some(why) { stop(mut s, now, i, why) }
         }
     }
     if s.stopped { return out }
@@ -660,7 +674,7 @@ priv fn heard(mut s: Sender, now: u64, b: ReportBlock) {
             }
             drop_waiting(mut s, now)
         }
-        .Stop(why) => stop(mut s, now, why)
+        .Stop(why) => stop(mut s, now, i, why)
     }
 }
 
@@ -692,16 +706,22 @@ priv fn drop_waiting(mut s: Sender, now: u64) {
     s.filmed = .None
 }
 
-priv fn stop(mut s: Sender, now: u64, why: StopReason) {
+/// Stops everything because of what the breaker of stream `i` found.
+priv fn stop(mut s: Sender, now: u64, i: u64, why: StopReason) {
     if s.stopped { return }
     s.stopped = true
+    s.rest = .None
+    if s.streams[i].breaker.rest(now, why) is .Some(time) { s.rest = .Some(Rest { since: now, until: now + time }) }
     s.audio.clear()
     drop_waiting(mut s, now)
     s.feedback.clear()
-    tell(mut s, .Stopped(why))
+    tell(mut s, if s.rest is .Some(_) { .Paused(why) } else { .Stopped(why) })
 }
 
-/// Starts sending again after a stop, with what is known of the path forgotten. The next video
+/// The pause that is going on.
+pub fn Sender.rest(s: Sender) -> Option<Rest> { s.rest }
+
+/// Starts sending again after a stop or in a pause, with what is known of the path forgotten. The next video
 /// frames have to be keyframes.
 pub fn Sender.resume(mut s: Sender, now: u64) {
     let next = s.estimator.next
@@ -710,12 +730,13 @@ pub fn Sender.resume(mut s: Sender, now: u64) {
     s.estimator.next = next
     s.estimator.open = next
     s.stopped = false
+    s.rest = .None
     s.credit = 1
     s.refilled = now
     s.next_group = now
     s.remote_estimate = .None
     for i in 0..s.streams.len() {
-        s.streams[i].breaker = Breaker.new()
+        s.streams[i].breaker = s.streams[i].breaker.again()
         s.streams[i].tail = .None
         if s.streams[i].config.codec != .Opus { tell(mut s, .KeyframeNeeded(i)) }
     }

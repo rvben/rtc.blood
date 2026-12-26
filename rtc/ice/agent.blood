@@ -200,6 +200,13 @@ pub fn Agent.path(a: Agent, now: u64) -> Option<Path> {
     .None
 }
 
+/// When the last check went out over the path in use that the other side answered.
+pub fn Agent.confirmed(a: Agent) -> Option<u64> {
+    let i = a.current.chosen()?
+    let until = a.current.pairs[i].consent_until
+    if until > CONSENT_LIFETIME { .Some(until - CONSENT_LIFETIME) } else { .None }
+}
+
 /// Round-trip time of the current path in microseconds, if a check measured it.
 pub fn Agent.rtt(a: Agent, now: u64) -> Option<u64> {
     let i = a.current.best(now)?

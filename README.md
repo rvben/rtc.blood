@@ -78,6 +78,10 @@ These rules are of our own design. None of them needs signaling.
   nothing came over the old path for half a second (7.5 seconds when only checks come from the new one). This follows
   the path validation and migration of RFC 9000 and section 6 of RFC 9146. Who only copies packets cannot take over the
   path while the real ones still arrive.
+- **The circuit breaker stops the video because nothing arrives or nobody reports.** That is a pause (`Paused`): the
+  video goes on by itself when the other side answers a check, and not before the pause lasted as long as the trouble
+  took to show, as section 4.5 of RFC 8083 asks. Congestion stops the video for good (`Stopped`), and so does a stream
+  of which nothing ever arrived. `Peer.is_paused` tells whether encoding makes sense.
 
 Two changes need a new connection: another address of this side itself, and an address behind a relay that has no
 permission there yet.

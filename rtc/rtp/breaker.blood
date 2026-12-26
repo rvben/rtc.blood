@@ -53,6 +53,8 @@ pub struct Breaker {
     /// when nothing comes, so silence counts only while something is sent.
     unheard: Option<u64>
     highest: Option<u32>
+    /// The last report that showed that something had arrived. `.None` when that never happened since the start.
+    progress: Option<u64>
     stalled: u32
     sent: Outlay
     reports: std.VecDeque<Heard>
@@ -71,7 +73,22 @@ pub struct Breaker {
 }
 
 pub fn Breaker.new() -> Breaker {
-    Breaker { since: .None, unheard: .None, highest: .None, stalled: 0, sent: Outlay { packets: 0, octets: 0, known: 0, losses: 0 }, reports: std.VecDeque.new(), heard: 0, eased: false, rounds: 0.0, trips: 0.0, over: false, limit: .None }
+    Breaker { since: .None, unheard: .None, highest: .None, progress: .None, stalled: 0, sent: Outlay { packets: 0, octets: 0, known: 0, losses: 0 }, reports: std.VecDeque.new(), heard: 0, eased: false, rounds: 0.0, trips: 0.0, over: false, limit: .None }
+}
+
+/// The breaker for the same stream when it starts again. Only what arrives from now on counts.
+pub fn Breaker.again(b: Breaker) -> Breaker { Breaker { highest: b.highest, sent: b.sent, ..Breaker.new() } }
+
+/// How long the stream has to rest at least after a stop at `now`, before it may start again by itself: as long as
+/// the trouble took to show (section 4.5). `.None` when it may not. Congestion would come back, and where nothing
+/// ever arrived, there is no reason to expect that it will.
+pub fn Breaker.rest(b: Breaker, now: u64, why: StopReason) -> Option<u64> {
+    let progress = b.progress?
+    match why {
+        .NoReports => .Some(REPORT_TIMEOUT)
+        .NothingArrives => .Some(now - std.num.min(progress, now))
+        .Congestion => .None
+    }
 }
 
 /// Tells that a packet went out.
@@ -105,7 +122,10 @@ pub fn Breaker.report(mut b: Breaker, now: u64, block: ReportBlock, rtt: u64, ou
     b.sent = out
     let moved = if b.highest is .Some(h) { block.highest != h } else { true }
     b.highest = .Some(block.highest)
-    if moved { b.stalled = 0 } else if sent > 0 { b.stalled += 1 }
+    if moved {
+        b.stalled = 0
+        b.progress = .Some(now)
+    } else if sent > 0 { b.stalled += 1 }
     if b.stalled >= STALLED { return .Stop(.NothingArrives) }
     if interval == 0 { return .Continue }
 

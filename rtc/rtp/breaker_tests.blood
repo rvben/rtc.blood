@@ -40,6 +40,20 @@ test "stops when five reports show that nothing arrives" {
     for i in 1..20u64 { assert idle.report(i * 1_000_000, block(7, 0), 50_000, out(100, 100_000)) == .Continue }
 }
 
+test "congestion, and a stream of which nothing ever arrived, do not start again by themselves" {
+    let b = Breaker.new()
+    b.sending(0)
+    assert b.rest(15_000_000, .NoReports) is .None
+    assert b.report(1_000_000, block(7, 0), 50_000, out(100, 100_000)) == .Continue
+    assert b.rest(9_000_000, .Congestion) is .None
+    assert b.rest(9_000_000, .NothingArrives) == .Some(8_000_000) && b.rest(16_000_000, .NoReports) == .Some(15_000_000)
+    let next = b.again()
+    next.sending(20_000_000)
+    assert next.rest(35_000_000, .NoReports) is .None
+    assert next.report(21_000_000, block(7, 0), 50_000, out(200, 200_000)) == .Continue && next.rest(22_000_000, .NothingArrives) is .None
+    assert next.report(22_000_000, block(8, 0), 50_000, out(300, 300_000)) == .Continue && next.rest(23_000_000, .NothingArrives) == .Some(1_000_000)
+}
+
 /// The reports at which the breaker slows and stops a stream that stays at `bitrate`.
 priv fn stops_at(bitrate: u64, fraction: u8, rtt: u64) -> Option<(u64, u64)> {
     let b = Breaker.new()

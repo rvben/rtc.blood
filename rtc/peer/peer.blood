@@ -232,6 +232,10 @@ pub fn Peer.receive_stream(mut p: Peer, config: rtc.rtp.ReceiverConfig) -> u64 {
     p.receivers.len() - 1
 }
 
+/// Whether media is held back because nothing shows that it would arrive. `send_frame` takes nothing then. This ends
+/// by itself, or with `.Failed`.
+pub fn Peer.is_paused(p: Peer) -> bool { p.path_lost || p.sender.rest() is .Some(_) }
+
 /// Sends one encoded frame. False when it was not taken: the next video frame then has to be a
 /// keyframe.
 pub fn Peer.send_frame(mut p: Peer, now: u64, stream: u64, captured: u64, frame: [u8]) -> bool needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
@@ -323,9 +327,17 @@ priv fn Peer.connection_deadline(p: Peer) -> Option<u64> {
     for d in p.data { t = sooner(t, d.deadline()) }
     if p.media.is_empty() { return t }
     t = sooner(sooner(t, p.sender.deadline()), p.arrivals.deadline())
+    if p.answered_pause() is .Some(until) { t = sooner(t, .Some(until)) }
     for r in p.receivers { t = sooner(t, r.deadline()) }
     if !p.receivers.is_empty() { t = sooner(t, .Some(p.reports.deadline())) }
     t
+}
+
+/// The earliest end of a pause of the media during which the other side answered a check.
+priv fn Peer.answered_pause(p: Peer) -> Option<u64> {
+    let rest = p.sender.rest()?
+    let at = p.agent.confirmed()?
+    if at >= rest.since { .Some(rest.until) } else { .None }
 }
 
 fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
@@ -452,7 +464,8 @@ priv fn Peer.path_news(mut p: Peer, now: u64, e: rtc.ice.Event) needs { rtc.cryp
             }
             p.greeting.clear()
             p.started = true
-            if p.path_lost && !p.media.is_empty() { p.sender.resume(now) }
+            // What stopped the media was on the other path.
+            if p.is_paused() && !p.media.is_empty() { p.sender.resume(now) }
             p.path_lost = false
             p.events.push_back(.PathChanged(path))
         }
@@ -519,6 +532,7 @@ priv fn Peer.send_media(mut p: Peer, now: u64) needs { rtc.crypto.Primitives } {
         return
     }
     if p.path_lost { return }
+    if p.answered_pause() is .Some(until) && now >= until { p.sender.resume(now) }
     if p.agent.rtt(now) is .Some(rtt) {
         p.sender.set_rtt(rtt)
         for r in mut p.receivers { r.set_rtt(rtt) }
