@@ -29,6 +29,8 @@ priv struct Pipe {
     still: u64
     /// The end of the last such time, and the packets that wait for it.
     waiting: (u64, u64)
+    /// Nothing gets through between these two times, in either direction.
+    outage: (u64, u64)
     /// How far the clock of the receiver is ahead.
     ahead: u64
     /// Whether trains go out when the estimator wants them, and how many did.
@@ -39,9 +41,11 @@ priv struct Pipe {
 priv fn Pipe.new(seed: u64, range: RateRange, capacity: u64) -> Pipe {
     Pipe {
         e: Estimator.new(range), log: ArrivalLog.new(), now: 1_000_000, free_at: 0, capacity, most: 1_000_000_000
-        flying: std.VecDeque.new(), returning: std.VecDeque.new(), dice: std.rand.seeded(seed), loss: 0.0, longest_queue: 0, room: 300_000, unheard: 0, messages: 0, detour: 0, still: 0, waiting: (0, 0), ahead: 0, trains: false, count: 0
+        flying: std.VecDeque.new(), returning: std.VecDeque.new(), dice: std.rand.seeded(seed), loss: 0.0, longest_queue: 0, room: 300_000, unheard: 0, messages: 0, detour: 0, still: 0, waiting: (0, 0), outage: (0, 0), ahead: 0, trains: false, count: 0
     }
 }
+
+priv fn Pipe.is_out(p: Pipe) -> bool { p.now >= p.outage.0 && p.now < p.outage.1 }
 
 /// One packet onto the link.
 priv fn Pipe.put(mut p: Pipe) {
@@ -49,7 +53,7 @@ priv fn Pipe.put(mut p: Pipe) {
     let start = std.num.max(p.free_at, p.now)
     let queue = start - p.now
     p.longest_queue = std.num.max(p.longest_queue, queue)
-    if queue < p.room && p.dice.unit() >= p.loss {
+    if queue < p.room && p.dice.unit() >= p.loss && !p.is_out() {
         p.free_at = start + 8_000_000_000 / p.capacity
         let at = p.free_at + 20_000 + p.detour
         if at % 524_000 < p.still {
@@ -71,7 +75,7 @@ priv fn Pipe.train(mut p: Pipe, rate: u64) {
     p.e.probe_starts(p.now)
     p.count += 1
     for _ in 0..8u64 {
-        for _ in 0..std.num.max(rate * 2000 / 8_000_000_000, 1u64) { p.put() }
+        for _ in 0..(rate * 2000 + 7_999_999_999) / 8_000_000_000 { p.put() }
         p.now += 2000
     }
     p.e.probe_sent(p.now)
@@ -89,7 +93,7 @@ priv fn Pipe.run(mut p: Pipe, time: u64) -> u64 {
             p.log.add(f.1 + p.ahead, f.0)
             let _ = p.flying.pop_front()
         }
-        while p.log.poll(p.now + p.ahead, 1, 2) is .Some(f) { p.returning.push_back((p.now + 20_000, f)) }
+        while p.log.poll(p.now + p.ahead, 1, 2) is .Some(f) { if !p.is_out() { p.returning.push_back((p.now + 20_000, f)) } }
         while p.returning.front() is .Some(f) {
             if f.0 > p.now { break }
             p.messages += 1
@@ -436,4 +440,32 @@ test "a packet that was overtaken is no loss once it arrives" {
     assert e.losses() == (4, 1)
     e.feedback(1_075_000, TransportFeedback { number: whole.number + 1, ..all_arrived(first + 1, 1) })
     assert e.losses() == (4, 0)
+}
+
+test "after an outage, a sender with little to send finds the rate again within two seconds" (seed: u64) {
+    let p = Pipe.new(seed, RANGE, 20_000_000)
+    p.trains = true
+    p.ahead = 7_000_000
+    // By now, trains have become rare.
+    let _ = p.run(30_000_000)
+    p.most = 3_000_000
+    p.outage = (p.now, p.now + 5_000_000)
+    let _ = p.run(5_000_000)
+    assert p.e.target() < 1_500_000
+    let _ = p.run(2_000_000)
+    assert p.e.target() > 14_000_000 && p.e.target() < 24_000_000
+}
+
+test "what gets lost in an outage is one loss, and not a sign of too much traffic" (seed: u64) {
+    // So few packets that one message tells of all of them.
+    let p = Pipe.new(seed, RateRange { min: 100_000, start: 1_000_000, max: 1_000_000 }, 100_000_000)
+    let _ = p.run(10_000_000)
+    let (known, losses) = p.e.losses()
+    assert losses == 0
+    p.outage = (p.now, p.now + 5_000_000)
+    let _ = p.run(8_000_000)
+    let (told, losses) = p.e.losses()
+    assert told > known + 200 && losses == 1 && p.e.loss() == 0.0
+    let _ = p.run(3_000_000)
+    assert p.e.target() == 1_000_000
 }

@@ -137,6 +137,8 @@ pub struct Estimator {
     /// The number that the next message has when none gets lost.
     awaited: Option<u8>
     halved_at: u64
+    /// The rate was halved because feedback stayed away, and none has come since.
+    silent: bool
 
     group: Option<Group>
     before: Option<Group>
@@ -210,7 +212,7 @@ pub fn Estimator.new(range: RateRange) -> Estimator {
     Estimator {
         range: RateRange { min, start, max }
         // Full sequence numbers, so that none lies before the start.
-        sent: [], next: 0x1_0000, open: 0x1_0000, feedback_at: .None, awaited: .None, halved_at: 0
+        sent: [], next: 0x1_0000, open: 0x1_0000, feedback_at: .None, awaited: .None, halved_at: 0, silent: false
         group: .None, before: .None, points: std.VecDeque.new(), accumulated: 0.0, smoothed: 0.0, trend: 0.0
         threshold: THRESHOLD, threshold_at: .None, over_since: .None
         base: .None, base_now: .None, base_at: 0, standing: .None, queue: 0, draining: .None
@@ -356,6 +358,7 @@ pub fn Estimator.feedback(mut e: Estimator, now: u64, f: TransportFeedback) {
     let follows = e.awaited == .Some(f.number)
     if !follows { e.newest = .None }
     e.awaited = .Some(if f.number == 255 { 0 } else { f.number + 1 })
+    if e.silent { end_silence(mut e, now, base, f) }
     let state = 0i64
     let lowest: Option<i64> = .None
     for a in f.arrivals {
@@ -398,6 +401,26 @@ pub fn Estimator.feedback(mut e: Estimator, now: u64, f: TransportFeedback) {
     by_loss(mut e, now)
     if e.probe_at is .None { e.probe_at = .Some(now) }
     judge_train(mut e, now)
+}
+
+/// After a silence, the path stood still until the first packet that arrived again. The halved rate says
+/// nothing about what it carries. So the rate doubles each second as at the start, up to what the link is
+/// known to carry, and a train goes at once, however rare they had become.
+priv fn end_silence(mut e: Estimator, now: u64, base: u64, f: TransportFeedback) {
+    for a in f.arrivals {
+        let sequence = base + distance(a.sequence, f.base)
+        let p = noted(e, sequence)
+        if p.sequence != sequence || p.fate == .Arrived { continue }
+        let from = noted(e, e.open).at.to_i64()
+        let end = arrival_time(mut e, a.time)
+        e.silent = false
+        e.stop = .Some(Stop { from, until: p.at.to_i64(), end, lossy: false })
+        e.starting = e.link is .None
+        e.train = .None
+        e.probe_wait = PROBE_WAIT
+        e.probe_at = .Some(now)
+        return
+    }
 }
 
 /// Sees from the arrival of a packet at `at` that the path stood still before that.
@@ -817,6 +840,7 @@ pub fn Estimator.tick(mut e: Estimator, now: u64) {
     let .Some(due) = e.deadline() else { return }
     if now < due { return }
     e.halved_at = now
+    e.silent = true
     e.starting = false
     e.by_delay = std.f64.max(e.target().to_f64() * 0.5, e.range.min.to_f64())
 }
