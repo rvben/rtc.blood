@@ -27,6 +27,7 @@ struct Outgoing {
     hurried: bool
     expires: Option<u64>
     limit: Option<u32>
+    number: u64
 }
 
 /// A message that waits.
@@ -37,6 +38,9 @@ struct Queued {
     limit: Option<u32>
     /// A message of the establishment protocol. It is ordered, reliable and invisible to the caller.
     dcep: bool
+    /// Its place among the messages that the caller sent through the channel, from 1. One of the
+    /// establishment protocol has the place of the next of those.
+    number: u64
 }
 
 /// The message that is being cut into chunks.
@@ -183,13 +187,14 @@ priv fn Association.add_pieces(mut a: Association, now: u64, mut body: Vec<u8>, 
         let expires = a.current[0].message.expires
         let count = a.current[0].message.limit
         let dcep = a.current[0].message.dcep
+        let number = a.current[0].message.number
         if last { a.current.clear() } else { a.current[0].at = at + take }
         if !dcep { a.unqueue(stream, take) }
         // The peer need not wait for more data before it answers when nothing follows (section 3.3.1).
         let idle = last && !a.has_queue()
         put_data(mut body, if idle { flags | IMMEDIATE } else { flags }, data, bytes)
         if a.timing is .None { a.timing = .Some(Timing { tsn: a.next_tsn, at: now }) }
-        a.sent.push(Outgoing { data, flags, bytes, message: c, state: .Flying, sends: 1, misses: 0, hurried: false, expires, limit: count })
+        a.sent.push(Outgoing { data, flags, bytes, message: c, state: .Flying, sends: 1, misses: 0, hurried: false, expires, limit: count, number })
         a.next_tsn = plus(a.next_tsn, 1)
         a.flight += take
         a.last_send = now
@@ -440,8 +445,9 @@ priv fn Association.abandon(mut a: Association, message: u64) {
     let c = Data { tsn: a.next_tsn, stream: a.current[0].stream, ssn: a.current[0].ssn, ppid: a.current[0].message.ppid }
     let flags = if a.current[0].unordered { UNORDERED } else { 0u8 }
     let left = a.current[0].message.bytes.len() - a.current[0].at
+    let number = a.current[0].message.number
     a.current.clear()
-    a.sent.push(Outgoing { data: c, flags, bytes: [], message, state: .Abandoned, sends: 1, misses: 0, hurried: false, expires: .None, limit: .None })
+    a.sent.push(Outgoing { data: c, flags, bytes: [], message, state: .Abandoned, sends: 1, misses: 0, hurried: false, expires: .None, limit: .None, number })
     a.next_tsn = plus(a.next_tsn, 1)
     a.unqueue(c.stream, left)
 }

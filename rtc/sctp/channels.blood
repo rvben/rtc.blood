@@ -35,6 +35,8 @@ struct Stream {
     acked: bool
     queue: std.VecDeque<Queued>
     queued: u64
+    /// How many messages the caller sent.
+    taken: u64
     low: u64
     /// When its turn was last.
     served: u64
@@ -91,7 +93,7 @@ fn Association.stream_at(mut a: Association, id: u16) -> u64 {
     if i < a.streams.len() && a.streams[i].id == id { return i }
     let _ = try a.streams.insert(i, Stream {
         id, phase: .Idle, settings: Settings {}, announced: false, acked: false
-        queue: std.VecDeque.new<Queued>(), queued: 0, low: 0, served: 0, ssn: 0, expected: 0, waiting: []
+        queue: std.VecDeque.new<Queued>(), queued: 0, taken: 0, low: 0, served: 0, ssn: 0, expected: 0, waiting: []
         reset_out: .None, reset_in: false
     })
     i
@@ -168,7 +170,7 @@ priv fn Association.check_open(a: Association, s: Settings) fails { Refused } {
 }
 
 priv fn Association.enqueue_dcep(mut a: Association, i: u64, bytes: Vec<u8>) {
-    a.streams[i].queue.push_back(Queued { ppid: PPID_DCEP, bytes: bytes.clone(), expires: .None, limit: .None, dcep: true })
+    a.streams[i].queue.push_back(Queued { ppid: PPID_DCEP, bytes: bytes.clone(), expires: .None, limit: .None, dcep: true, number: a.streams[i].taken + 1 })
 }
 
 /// The association came up: negotiated channels are usable, and ids that the peer does not allow are not.
@@ -205,7 +207,8 @@ pub fn Association.send(mut a: Association, now: u64, channel: u16, kind: Kind, 
     let limit: Option<u32> = match a.streams[i].settings.reliability { .Retransmits { count } => .Some(count), _ => .None }
     a.queued += bytes.len()
     a.streams[i].queued += bytes.len()
-    a.streams[i].queue.push_back(Queued { ppid, bytes, expires, limit, dcep: false })
+    a.streams[i].taken += 1
+    a.streams[i].queue.push_back(Queued { ppid, bytes, expires, limit, dcep: false, number: a.streams[i].taken })
     a.burst = BURST
 }
 
@@ -213,6 +216,18 @@ pub fn Association.send(mut a: Association, now: u64, channel: u16, kind: Kind, 
 pub fn Association.buffered(a: Association, channel: u16) -> u64 {
     let i = a.find_stream(channel) ?? return 0
     a.streams[i].queued
+}
+
+/// How many of the messages that `send` took for this channel are done, counted from the first up to the
+/// oldest that is not. The peer has confirmed them, or they were given up as the channel allows. When a
+/// connection fails, only what came after them may be lost. 0 for an unknown channel.
+pub fn Association.delivered(a: Association, channel: u16) -> u64 {
+    let i = a.find_stream(channel) ?? return 0
+    // The messages of a channel start in order, so the first that is found is the oldest.
+    if a.sent.find({ o => o.data.stream == channel && (o.state == .Flying || o.state == .Lost) }) is .Some(o) { return o.number - 1 }
+    if a.unfinished(channel) { return a.current[0].message.number - 1 }
+    if a.streams[i].queue.front() is .Some(m) { return m.number - 1 }
+    a.streams[i].taken
 }
 
 /// Sets when `Event.Low` comes: when `buffered` falls from above `bytes` to it or below. It is 0 at first.

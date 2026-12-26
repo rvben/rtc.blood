@@ -341,3 +341,78 @@ test "SCTP: a reset in the middle of a message leaves what other channels wait f
         assert a.is_sound()
     }
 }
+
+test "SCTP: the messages of a channel are done up to the oldest that the peer has not confirmed" {
+    provide { Weak } {
+        let now = 1_000_000u64
+        let a = Association.new(true, [1u8; 32], Config {})?
+        let b = Association.new(false, [2u8; 32], Config {})?
+        a.connect(now)
+        for _ in 0..4 {
+            for p in drain(mut a, now) { let _ = b.handle_packet(now, p)? }
+            for p in drain(mut b, now) { let _ = a.handle_packet(now, p)? }
+        }
+        let c = a.open(now, Settings {})?
+        let once = a.open(now, Settings { reliability: .Retransmits { count: 0 } })?
+        // The peer can do nothing with a message before it knows the channel.
+        a.send(now, c, .Binary, [0u8])?
+        assert a.delivered(c) == 0
+        for _ in 0..4 {
+            for p in drain(mut a, now) { let _ = b.handle_packet(now, p)? }
+            now += 300_000
+            b.handle_timeout(now)
+            for p in drain(mut b, now) { let _ = a.handle_packet(now, p)? }
+        }
+        assert a.delivered(c) == 1 && a.delivered(once) == 0 && a.delivered(999) == 0
+
+        // More than goes out at once: a part waits, a part is on its way, and in the end all of it is.
+        a.send(now, c, .Binary, pattern(60_000))?
+        a.send(now, c, .Binary, [1u8])?
+        let rounds = 0u64
+        let flying = false
+        let cut = false
+        while a.delivered(c) < 3 && rounds < 100 {
+            let packets = drain(mut a, now)
+            if a.buffered(c) == 0 { flying = true }
+            assert a.delivered(c) == 1
+            for p in packets { let _ = b.handle_packet(now, p)? }
+            now += 300_000
+            b.handle_timeout(now)
+            for p in drain(mut b, now) { let _ = a.handle_packet(now, p)? }
+            // The peer has all that went out, and that is only the start of the first of the two.
+            if a.flight == 0 && a.buffered(c) > 1 {
+                assert a.delivered(c) == 1
+                cut = true
+            }
+            rounds += 1
+        }
+        assert flying && cut && a.delivered(c) == 3 && a.flight == 0
+
+        // The first of these does not arrive, and the second does. That one is confirmed, but not done.
+        a.send(now, c, .Binary, [2u8])?
+        assert drain(mut a, now).len() == 1
+        a.send(now, c, .Binary, [3u8])?
+        for p in drain(mut a, now) { let _ = b.handle_packet(now, p)? }
+        for p in drain(mut b, now) { let _ = a.handle_packet(now, p)? }
+        assert a.sent.any({ o => o.state == .Acked }) && a.delivered(c) == 3
+
+        // One channel tries again, and the other one does not.
+        a.send(now, once, .Binary, [4u8])?
+        assert a.delivered(once) == 0
+        let _ = drain(mut a, now)
+        assert a.delivered(once) == 0
+        now = a.deadline() ?? 0
+        a.handle_timeout(now)
+        // It waits to go again.
+        assert a.delivered(c) == 3
+        let _ = drain(mut a, now)
+        assert a.delivered(c) == 3 && a.delivered(once) == 1
+        for _ in 0..4 {
+            now = a.deadline() ?? now
+            a.handle_timeout(now)
+            for p in drain(mut a, now) { let _ = b.handle_packet(now, p)? }
+            for p in drain(mut b, now) { let _ = a.handle_packet(now, p)? }
+        }
+        assert a.delivered(c) == 5
+    }
+}

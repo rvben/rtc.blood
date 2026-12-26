@@ -278,6 +278,10 @@ pub fn Peer.send_message(mut p: Peer, now: u64, channel: u16, kind: rtc.sctp.Kin
 /// The bytes of a channel that wait to go out for the first time.
 pub fn Peer.buffered(p: Peer, channel: u16) -> u64 { if p.data.is_empty() { 0 } else { p.data[0].buffered(channel) } }
 
+/// How many of the messages of a channel are done, counted from the first up to the oldest that is not: the
+/// other side has confirmed them, or they were given up as the channel allows.
+pub fn Peer.delivered(p: Peer, channel: u16) -> u64 { if p.data.is_empty() { 0 } else { p.data[0].delivered(channel) } }
+
 /// Sets when the event `Low` comes for a channel: when `buffered` falls to `bytes` or below it.
 pub fn Peer.set_low(mut p: Peer, channel: u16, bytes: u64) { if !p.data.is_empty() { p.data[0].set_low(channel, bytes) } }
 
