@@ -91,6 +91,10 @@ These rules are of our own design. None of them needs signaling.
 Two changes need a new connection: another address of this side itself, and an address behind a relay that has no
 permission there yet.
 
+A program that goes on over a new connection can end the old one with `Peer.leave`, which sends no goodbye, so that the
+other side does not take the session for over. `Peer.delivered` tells up to which message of a channel everything has
+arrived. What came after that may be lost.
+
 ## Where it differs from RFC 8083
 
 The circuit breaker stops the video when it does harm or when nobody receives it. In these points it is not the letter
