@@ -419,6 +419,11 @@ priv fn end_silence(mut e: Estimator, now: u64, base: u64, f: TransportFeedback)
         e.train = .None
         e.probe_wait = PROBE_WAIT
         e.probe_at = .Some(now)
+        // The rate at which packets arrive counts from here. Spread over the silence it would be far too low, and
+        // a queue right now would lower the target to that. What arrived before goes too: when only the feedback
+        // was late, it would count as if it all came in the first moments from here.
+        e.first_arrival = .None
+        e.buckets.clear()
         return
     }
 }

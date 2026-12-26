@@ -31,6 +31,8 @@ priv struct Pipe {
     waiting: (u64, u64)
     /// Nothing gets through between these two times, in either direction.
     outage: (u64, u64)
+    /// Feedback that would come before this time waits until then.
+    late: u64
     /// How far the clock of the receiver is ahead.
     ahead: u64
     /// Whether trains go out when the estimator wants them, and how many did.
@@ -41,7 +43,7 @@ priv struct Pipe {
 priv fn Pipe.new(seed: u64, range: RateRange, capacity: u64) -> Pipe {
     Pipe {
         e: Estimator.new(range), log: ArrivalLog.new(), now: 1_000_000, free_at: 0, capacity, most: 1_000_000_000
-        flying: std.VecDeque.new(), returning: std.VecDeque.new(), dice: std.rand.seeded(seed), loss: 0.0, longest_queue: 0, room: 300_000, unheard: 0, messages: 0, detour: 0, still: 0, waiting: (0, 0), outage: (0, 0), ahead: 0, trains: false, count: 0
+        flying: std.VecDeque.new(), returning: std.VecDeque.new(), dice: std.rand.seeded(seed), loss: 0.0, longest_queue: 0, room: 300_000, unheard: 0, messages: 0, detour: 0, still: 0, waiting: (0, 0), outage: (0, 0), late: 0, ahead: 0, trains: false, count: 0
     }
 }
 
@@ -99,7 +101,7 @@ priv fn Pipe.run(mut p: Pipe, time: u64) -> u64 {
             p.log.add(f.1 + p.ahead, f.0)
             let _ = p.flying.pop_front()
         }
-        while p.log.poll(p.now + p.ahead, 1, 2) is .Some(f) { if !p.is_out() { p.returning.push_back((p.now + 20_000, f)) } }
+        while p.log.poll(p.now + p.ahead, 1, 2) is .Some(f) { if !p.is_out() { p.returning.push_back((std.num.max(p.now + 20_000, p.late), f)) } }
         while p.returning.front() is .Some(f) {
             if f.0 > p.now { break }
             p.messages += 1
@@ -477,6 +479,33 @@ test "a sender that was held goes on with the rate that it had" (seed: u64) {
         let (told, after) = p.e.losses()
         assert told > known + 300 && after <= losses + 1
     }
+}
+
+test "what arrives after a silence is not spread over the silence" (seed: u64) {
+    let p = Pipe.new(seed, RANGE, 20_000_000)
+    let _ = p.run(20_000_000)
+    p.outage = (p.now, p.now + 5_000_000)
+    let _ = p.run(500_000)
+    p.hold(4_600_000)
+    // A queue grows right after it, when little has arrived yet.
+    let _ = p.run(60_000 + seed % 10 * 15_000)
+    p.capacity = 10_000_000
+    for _ in 0..80 {
+        let _ = p.run(10_000)
+        // The target itself is lower while the queue drains.
+        assert p.e.by_delay > 8_000_000.0
+    }
+}
+
+test "feedback that comes late does not make the link look faster than it is" (seed: u64) {
+    let p = Pipe.new(seed, RANGE, 20_000_000)
+    let _ = p.run(20_000_000)
+    // The packets go on arriving, so nothing separates those from before and after.
+    p.late = p.now + 1_200_000 + seed % 10 * 30_000
+    let _ = p.run(p.late - p.now)
+    let _ = p.run(3_500_000)
+    // It knows what the link carries, so the rate doubles until there.
+    assert p.e.link is .Some && p.e.target() > 16_000_000
 }
 
 test "a sender that was held at the start still finds a fast link quickly" {
