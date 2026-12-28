@@ -121,6 +121,16 @@ of the standard:
 bytes to every parser and state machine. `make outside` uses the library from another project,
 and `make installed` does so with the commands above and the published version.
 
+## Related Blood libraries
+
+- [rtsp.blood](https://github.com/rvben/rtsp.blood) Negotiate camera streams and parse RTSP, SDP and RTP packets.
+- [bitstream.blood](https://github.com/rvben/bitstream.blood) Read H.264 and H.265 picture headers for hardware decoding.
+- [h264.blood](https://github.com/rvben/h264.blood) Decode progressive H.264 video into YCbCr planes in pure Blood.
+- [onvif.blood](https://github.com/rvben/onvif.blood) Discover cameras, request stream URLs and control pan, tilt and zoom.
+- [mqtt.blood](https://github.com/rvben/mqtt.blood) Publish events and subscribe to commands over MQTT 3.1.1.
+- [vision.blood](https://github.com/rvben/vision.blood) Prepare images for detection, measure motion and track objects.
+- [onnx.blood](https://github.com/rvben/onnx.blood) Run float32 models with an installed copy of ONNX Runtime.
+
 ## License
 
 MIT, see [LICENSE](LICENSE). OpenSSL is not included and has its own license (Apache-2.0).
