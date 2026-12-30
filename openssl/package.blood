@@ -4,7 +4,7 @@
 /// only the common system directories for headers and libraries outside a package.
 Package {
     name: "rtc.openssl"
-    version: "0.1.1"
+    version: "0.1.2"
     src: "."
     caps: []
     deps: [Dep { name: "rtc" }]

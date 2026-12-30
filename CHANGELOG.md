@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.1.2](https://github.com/rvben/rtc.blood/compare/v0.1.1...v0.1.2) - 2026-12-30
+
+### Added
+
+- **peer**: count the messages of a channel that have arrived ([a4f79d5](https://github.com/rvben/rtc.blood/commit/a4f79d5d19c2826a748c655716812394cc5ca6c1))
+- **peer**: leave a connection without telling the other side ([a6124ac](https://github.com/rvben/rtc.blood/commit/a6124ac71cac7f69f512ab568697ca3b128a1b10))
+- **peer**: hold everything while the other side does not answer ([7a8cf36](https://github.com/rvben/rtc.blood/commit/7a8cf36c9e1c6dcf4e5f6181fa2a2f2f72584bb3))
+
+### Fixed
+
+- **rtp**: keep room for recovery while video is queued ([0d43fca](https://github.com/rvben/rtc.blood/commit/0d43fca9c03043bf70e832d9086b9a9f353c63e2))
+- **rtp**: find the rate again within seconds after a slow time ([5b96db6](https://github.com/rvben/rtc.blood/commit/5b96db61d5ca2e1621c12b58240a57c7adc4a33f))
+- **rtp**: do not measure the rate over the time without a network ([61d4bd8](https://github.com/rvben/rtc.blood/commit/61d4bd80502cc48fc3bebfa1cc10b24e4198fa10))
+- **ice**: keep the choice of the other side when an old check fails ([0e3eed7](https://github.com/rvben/rtc.blood/commit/0e3eed777aa1ec03454a94e965cfe07440251f2d))
+- **ice**: connect over a round trip of more than half a second ([bab2fc9](https://github.com/rvben/rtc.blood/commit/bab2fc95e60fb18dabec4a254aa7e1f3b2730318))
+- **rtp**: go on with the video after the network was away ([f65c994](https://github.com/rvben/rtc.blood/commit/f65c9945d3f00aaa39fa700de961c0c7e91c03bb))
+- **ice**: follow the other side to a new address ([8b26d74](https://github.com/rvben/rtc.blood/commit/8b26d74c7ac284c0754d4abe2959918dca9c8f72))
+- **rtp**: find the rate again within two seconds after an outage ([42f01cd](https://github.com/rvben/rtc.blood/commit/42f01cdcda05bbdbf835dce47946fbdf6745713b))
+
 ## [0.1.1](https://github.com/rvben/rtc.blood/compare/v0.1.0...v0.1.1) - 2026-12-25
 
 ### Fixed
