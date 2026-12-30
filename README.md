@@ -114,13 +114,33 @@ of the standard:
 | Chrome on macOS (`make chrome`) | Passes: 60 of 60 frames decoded with 30 seconds of silence halfway, all messages came back |
 | Firefox on macOS (`make firefox`) | Passes, the same |
 | The same two browsers, with their processes stopped for 5 seconds during a video | The video was held within 2 seconds. It and the messages went on when the browser did. Run by hand |
-| Safari (`make safari`) | Not run |
-| coturn 4.6 over UDP and TCP | Passed in the program that `rtc` comes from. Not part of this repository |
+| Safari 27.3.1 on macOS (`make safari`) | All messages returned and 60 of 60 frames decoded across a 30-second pause. The page reported 26 display callbacks |
+| coturn over UDP and TCP (`make coturn`) | Checks allocation, a channel echo and release on loopback |
 
 `make check` runs the tests. They pass on macOS (Apple silicon) and Linux (x86-64) with Blood 0.0.21 and 0.0.23.
+The suite includes a minute of simulated 5% packet loss with an address change halfway through. It checks
+video delivery and messages on the same data channel before and after the move.
+
+Run `make coturn` in a disposable Linux container with only loopback (`--network none`), Blood, a C compiler,
+OpenSSL development files, Make, timeout and coturn. It starts its own server on port 3478. The relay test
+uses the TURN client directly. Browser checks use a separate direct connection.
+
 `make seeds` repeats the tests with simulated networks on more seeds, and passed on 1,000. `make fuzz` gives hostile
 bytes to every parser and state machine. `make outside` uses the library from another project,
 and `make installed` does so with the commands above and the published version.
+
+## Try another compiler
+
+From the repository root, run the checks and [example](example/main.blood)
+with a specific Blood executable. Use an absolute path to the unpacked compiler.
+
+```sh
+make compat BLOOD=/path/to/blood
+```
+
+The target prints the compiler version, ignores workspace toolchain pins for this
+run and reruns the tests without cached verdicts.
+The checks require OpenSSL and a C compiler.
 
 ## Related Blood libraries
 

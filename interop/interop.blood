@@ -1,5 +1,6 @@
 /// Usage:
 ///   interop call <control address> <controlling|controlled> <client|server> <clip>
+///   interop relay <udp|tcp>
 ///   interop browser <page> <clip> [seconds]
 ///
 /// `call` connects with the str0m program, sends it the clip and some messages, and checks what comes
@@ -7,7 +8,7 @@
 /// frames the browser showed and when. Halfway it sends nothing for that many seconds.
 namespace interop
 
-priv const USAGE: str = "usage: interop call <control address> <controlling|controlled> <client|server> <clip>\n       interop browser <page> <clip> [seconds]\n"
+priv const USAGE: str = "usage: interop call <control address> <controlling|controlled> <client|server> <clip>\n       interop browser <page> <clip> [seconds]\n       interop relay <udp|tcp>\n"
 
 /// A run that is not done by now has failed.
 const LIMIT: u64 = 30_000_000
@@ -58,6 +59,7 @@ priv fn run(args: [str]) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.s
     if args.len() < 1 { fail Failed { why: USAGE.clone() } }
     try {
         match args[0] {
+            "relay" if args.len() == 2 && (args[1] == "udp" || args[1] == "tcp") => relay(args[1] == "tcp")?
             "call" if args.len() == 5 => call(args[1], args[2] == "controlling", args[3] == "client", args[4])?
             "browser" if args.len() == 3 || args.len() == 4 => {
                 let still = if args.len() == 4 { std.text.parse_u64(args[3])? } else { 0 }

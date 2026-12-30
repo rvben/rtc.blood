@@ -65,3 +65,16 @@ chrome firefox safari: interop-build
 # The licenses of what the str0m program uses.
 deny:
 	cd interop/str0m && cargo deny check licenses bans sources
+
+# Run in a Linux container with only loopback and coturn installed.
+.PHONY: coturn
+coturn: interop-build
+	sh scripts/coturn.sh
+
+# Exercise the selected compiler even when the workspace pins a different version.
+.PHONY: compat
+compat: export BLOOD_TOOLCHAIN := local
+compat: export BLOOD_NO_VERDICT_CACHE := 1
+compat:
+	$(BLOOD) --version
+	$(MAKE) -j1 check

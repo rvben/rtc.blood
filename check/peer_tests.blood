@@ -226,6 +226,43 @@ test "connection: media and data survive loss" (seed: u64) {
     }
 }
 
+test "connection: a data channel and video survive a minute of loss and a change of address" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let n = Link.new(17)?
+        n.video()
+        n.connect()?
+        let channel = n.ends[0].peer.open_channel(n.now, rtc.sctp.Settings { label: "input" })?
+        n.run(SECOND)?
+        n.loss = 5
+        n.jitter = 4000
+        let moved = address("198.51.100.8:41000")
+        for period in 0..6u64 {
+            if period == 3 { n.ends[1].outside = moved }
+            n.ends[1].events.clear()
+            let message = "period $period"
+            n.ends[0].peer.send_message(n.now, channel, .Text, std.bytes.of_str(message))?
+            n.film(600, 2400)?
+            let frames = n.frames()
+            assert frames.len() >= 300
+            assert frames[frames.len() - 1] >= 540
+            let heard = false
+            for e in n.ends[1].events {
+                if e is .Data(.Message { channel: id, data }) && id == channel && rtc.crypto.same(data, std.bytes.of_str(message)) {
+                    heard = true
+                }
+            }
+            assert heard
+            if period >= 3 { assert n.ends[0].peer.path(n.now) is .Some(path) && path.remote == moved }
+        }
+        n.loss = 0
+        n.run(SECOND)?
+        n.ends[1].events.clear()
+        n.film(60, 2400)?
+        n.run(SECOND)?
+        assert n.frames().len() == 60
+    }
+}
+
 test "connection: the rate follows a narrow path" {
     provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
         let n = Link.new(3)?

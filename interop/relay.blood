@@ -1,0 +1,91 @@
+/// One TURN allocation against a local coturn server. The test peer echoes one datagram.
+namespace interop
+
+priv fn wait_for_packet(fd: std.os.Fd) needs { std.sys.Poll } fails { Failed, std.sys.IoError } {
+    if !readable(fd, 3_000_000_000)? { fail Failed { why: "no packet from the relay" } }
+}
+
+priv fn transmit(fd: std.os.Fd, server: std.sys.SocketAddr, tcp: bool, packet: [u8]) needs { std.sys.Net } fails { Failed, std.sys.IoError } {
+    if !tcp {
+        if std.sys.Net.send_to(fd, server, packet)? != packet.len() { fail Failed { why: "short datagram" } }
+        return
+    }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(packet)
+    let at = 0u64
+    while at < bytes.len() {
+        let n = std.sys.Net.send_from(fd, bytes, at)?
+        if n == 0 { fail Failed { why: "the TURN stream closed" } }
+        at += n
+    }
+}
+
+priv fn next_reply(fd: std.os.Fd, server: std.sys.SocketAddr, tcp: bool, mut frames: rtc.turn.Frames) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { Failed, std.sys.IoError } {
+    let buffer = std.bytes.Bytes.new()
+    loop {
+        let next = frames.next() ?? fail Failed { why: "bad TURN frame" }
+        if next is .Some(packet) { return packet }
+        wait_for_packet(fd)?
+        buffer.clear()
+        if !tcp {
+            let from = std.sys.Net.recv_from(fd, mut buffer, 65536)?
+            if from.addr != server { fail Failed { why: "unexpected TURN sender" } }
+            return buffer.view_of().to_vec()
+        }
+        if std.sys.Net.recv_upto(fd, mut buffer, 65536)? == 0 { fail Failed { why: "the TURN stream ended" } }
+        frames.push(buffer.view_of())
+    }
+}
+
+/// Each request here needs a reply. The data packet travels through the echo peer before its reply.
+fn relay(tcp: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, rtc.crypto.Primitives } fails { Failed, std.sys.IoError, std.os.Errno, rtc.crypto.Error } {
+    let server = std.sys.SocketAddr.localhost(3478)
+    let fd = if tcp { std.sys.Net.connect(server, .None)? } else { std.sys.Net.socket(.V4, .Datagram)? }
+    defer std.sys.Net.close_quiet(move fd)
+    let echo = std.sys.Net.socket(.V4, .Datagram)?
+    defer std.sys.Net.close_quiet(move echo)
+    std.sys.Net.bind(echo, std.sys.SocketAddr.localhost(0))?
+    let peer = std.sys.SocketAddr.localhost(std.sys.Net.local_port(echo)?)
+    let frames = rtc.turn.Frames.new()
+    let client = rtc.turn.Client.new(micros(), rtc.turn.Credentials { username: "viewer", password: "example" }, tcp, random_seed()?)?
+    let payload = b"hello"
+    let echoed = false
+    for _ in 0..12u64 {
+        let packet = client.poll_transmit() ?? fail Failed { why: "missing TURN request" }
+        transmit(fd, server, tcp, packet)?
+        let channel = packet[0] == 0x40
+        if channel {
+            wait_for_packet(echo)?
+            let bytes = std.bytes.Bytes.new()
+            let source = std.sys.Net.recv_from(echo, mut bytes, 1024)?
+            if client.relayed() != .Some(source.addr) || !rtc.crypto.same(bytes.view_of(), payload) {
+                fail Failed { why: "wrong relayed packet or sender" }
+            }
+            let _ = std.sys.Net.send_to(echo, source.addr, bytes.view_of())?
+        }
+        let reply = next_reply(fd, server, tcp, mut frames)?
+        let got = client.receive(micros(), reply)?
+        if channel {
+            if !(got is .Some(msg) && msg.peer == peer && rtc.crypto.same(msg.data, payload)) {
+                fail Failed { why: "wrong echo or peer address" }
+            }
+            echoed = true
+            client.close(micros())?
+        }
+        if client.poll_event() is .Some(event) {
+            match event {
+                .Allocated { .. } => client.bind(micros(), peer)?
+                .Failed(_) => fail Failed { why: "TURN allocation failed" }
+                .Released => {
+                    if !echoed { fail Failed { why: "released before echo" } }
+                    say("coturn allocation, channel echo and release passed")?
+                    return
+                }
+            }
+        }
+        if !channel && (try rtc.stun.decode(reply)) is .Ok(m) && m.method == rtc.stun.CHANNEL_BIND && m.class == .Success {
+            if !client.send(micros(), peer, payload)? { fail Failed { why: "could not send to the peer" } }
+        }
+    }
+    fail Failed { why: "incomplete TURN exchange" }
+}
