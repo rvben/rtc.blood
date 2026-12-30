@@ -52,7 +52,8 @@ peer.handle_packet(now, local, from, datagram)?
 peer.handle_timeout(now)?
 ```
 
-- [`example/main.blood`](example/main.blood) is complete: two peers in one program exchange a message (`make example`).
+- [`example/main.blood`](example/main.blood) exchanges a message between two peers and calls `Peer.leave` after the echo.
+  Run `make example` in the workspace or `make installed` to check the published packages above.
 - [`interop/udp.blood`](interop/udp.blood) is the same loop with UDP sockets and a clock.
 - [`interop/browser.blood`](interop/browser.blood) sends video to a browser with `Peer.offer` and `Peer.accept`.
 
@@ -91,9 +92,9 @@ These rules are of our own design. None of them needs signaling.
 Two changes need a new connection: another address of this side itself, and an address behind a relay that has no
 permission there yet.
 
-A program that goes on over a new connection can end the old one with `Peer.leave`, which sends no goodbye, so that the
-other side does not take the session for over. `Peer.delivered` tells up to which message of a channel everything has
-arrived. What came after that may be lost.
+A program that continues over a new connection can end the old one with `Peer.leave` without sending a goodbye.
+On a reliable channel, `Peer.delivered` counts consecutive messages acknowledged from the start of the channel.
+On a partially reliable channel it also counts messages the sender gave up on.
 
 ## Where it differs from RFC 8083
 

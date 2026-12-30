@@ -54,7 +54,13 @@ fn talk() -> str needs { std.sys.Random, rtc.crypto.Primitives } fails { std.os.
             match e {
                 .Data(.Connected) => { let _ = a.peer.open_channel(now, rtc.sctp.Settings { label: "chat" })? }
                 .Data(.Opened { channel }) => a.peer.send_message(now, channel, .Text, std.bytes.of_str("hello"))?
-                .Data(.Message { channel: _, kind: _, data }) => return "after ${now / 1000} ms came back: ${std.bytes.to_str(data)?}"
+                .Data(.Message { channel: _, kind: _, data }) => {
+                    if !std.bytes.eq(data, b"hello") { fail std.Malformed { at: 0 } }
+                    // Finish locally without sending a goodbye to the other peer.
+                    a.peer.leave(now)?
+                    if a.peer.is_connected() || a.peer.poll_transmit().is_some() { fail std.Malformed { at: 0 } }
+                    return "after ${now / 1000} ms came back: ${std.bytes.to_str(data)?}"
+                }
                 _ => ()
             }
         }
