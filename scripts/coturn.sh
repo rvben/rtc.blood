@@ -37,3 +37,6 @@ for transport in udp tcp; do
     echo "TURN over $transport"
     timeout 15 .build/interop relay "$transport"
 done
+if [ "${1:-}" = chromium ]; then
+    ./scripts/browser.sh .build/interop interop/clip.h264 chromium "${2:-0}"
+fi

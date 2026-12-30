@@ -116,25 +116,27 @@ fn with_browser(page: str, path: str, still: u64) needs { std.sys.Stdio, std.sys
     peer.close(micros())?
     endpoint.flush(mut peer)
     let .Some(text) = report else { return }
-    judge(text, times, clock)?
+    for line in text.split("\n") {
+        if line != "report" && !line.is_empty() && !line.starts_with("frame ") { say("  ${line}")? }
+    }
+    say(judge(text, times, clock)?)?
 }
 
 /// Checks what the page says that it showed.
-priv fn judge(report: str, times: [u64], clock: Clock) needs { std.sys.Stdio } fails { Failed, std.sys.IoError, std.Malformed, std.Overflow } {
+priv fn judge(report: str, times: [u64], clock: Clock) -> str fails { Failed, std.Malformed, std.Overflow } {
     let delays: Vec<u64> = []
     let shown = 0u64
+    let early = false
     let last = 0u64
     for line in report.split("\n") {
-        if !line.starts_with("frame ") {
-            if line != "report" && !line.is_empty() { say("  ${line}")? }
-            continue
-        }
+        if !line.starts_with("frame ") { continue }
         let rest = line[6..line.len()]
         let gap = std.text.find(rest, " ") ?? fail std.Malformed { at: 0 }
         let number = std.text.parse_u64(rest[0..gap]) ?? fail Failed { why: "a shown picture has no readable number" }
         if number >= times.len() { fail Failed { why: "the page showed frame ${number}, which was not sent" } }
         // A browser may show one frame twice, but never an older one.
         if number < last { fail Failed { why: "frame ${number} was shown after ${last}" } }
+        if number < times.len() / 2 { early = true }
         last = number
         shown += 1
         let at = clock.convert(std.text.parse_u64(rest[gap + 1..rest.len()])?) ?? fail Failed { why: "the page did not tell its time" }
@@ -143,7 +145,9 @@ priv fn judge(report: str, times: [u64], clock: Clock) needs { std.sys.Stdio } f
     let decoded = std.text.parse_u64(value(report, "decoded")?)?
     if decoded != times.len() { fail Failed { why: "the browser decoded ${decoded} of ${times.len()} frames" } }
     if delays.is_empty() { fail Failed { why: "no frame was shown" } }
+    if !early || last < times.len() / 2 { fail Failed { why: "no playback across the middle of the clip" } }
+    if value(report, "paused")? != "false" { fail Failed { why: "the video was paused" } }
     delays.sort()
-    say("all messages came back, ${decoded} frames were decoded and ${shown} seen by the page")?
-    say("from sending to showing took ${delays[delays.len() / 2]} us (median), ${delays[delays.len() * 99 / 100]} us (99%)")?
+    let counts = "all messages came back, ${decoded} frames were decoded and the page reported ${shown} display callbacks"
+    "${counts}\nfrom sending to showing took ${delays[delays.len() / 2]} us (median), ${delays[delays.len() * 99 / 100]} us (99%)"
 }

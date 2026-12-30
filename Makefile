@@ -67,9 +67,12 @@ deny:
 	cd interop/str0m && cargo deny check licenses bans sources
 
 # Run in a Linux container with only loopback and coturn installed.
-.PHONY: coturn
+.PHONY: coturn chromium-turn
 coturn: interop-build
 	sh scripts/coturn.sh
+
+chromium-turn: interop-build
+	sh scripts/coturn.sh chromium $(STILL)
 
 # Exercise the selected compiler even when the workspace pins a different version.
 .PHONY: compat

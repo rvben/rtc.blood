@@ -1,0 +1,21 @@
+namespace interop
+
+priv fn playback(report: str) -> bool {
+    let clock = Clock { sent: 0, best: .Some(1), ours: 0, theirs: 0 }
+    let times = [1000u64; 60]
+    try {
+        let _ = judge(report, times, clock)?
+        true
+    } catch {
+        Failed { .. } => false
+        std.Malformed { .. } => false
+        std.Overflow => false
+    }
+}
+
+test "decoding every frame while displaying one frozen picture fails the browser check" {
+    assert !playback("report\ndecoded 60\npaused false\nframe 1 2000\nframe 1 3000\nframe 1 4000")
+    assert !playback("report\ndecoded 60\npaused false\nframe 40 2000\nframe 50 3000")
+    assert !playback("report\ndecoded 60\npaused true\nframe 1 2000\nframe 59 3000")
+    assert playback("report\ndecoded 60\npaused false\nframe 1 2000\nframe 1 3000\nframe 59 4000")
+}

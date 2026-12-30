@@ -114,8 +114,9 @@ of the standard:
 | Chrome on macOS (`make chrome`) | Passes: 60 of 60 frames decoded with 30 seconds of silence halfway, all messages came back |
 | Firefox on macOS (`make firefox`) | Passes, the same |
 | The same two browsers, with their processes stopped for 5 seconds during a video | The video was held within 2 seconds. It and the messages went on when the browser did. Run by hand |
-| Safari 27.3.1 on macOS (`make safari`) | All messages returned and 60 of 60 frames decoded across a 30-second pause. The page reported 26 display callbacks |
+| Safari 27.3.1 on macOS (`make safari`) | All messages returned and 60 of 60 frames decoded across a 30-second pause. The page read frame numbers from both halves in 29 display callbacks |
 | coturn over UDP and TCP (`make coturn`) | Checks allocation, a channel echo and release on loopback |
+| Chromium 156 on Linux arm64 via coturn (`make chromium-turn`) | The browser selected a UDP relay, decoded 60 frames and returned all messages |
 
 `make check` runs the tests. They pass on macOS (Apple silicon) and Linux (x86-64) with Blood 0.0.21 and 0.0.23.
 The suite includes a minute of simulated 5% packet loss with an address change halfway through. It checks
@@ -123,7 +124,26 @@ video delivery and messages on the same data channel before and after the move.
 
 Run `make coturn` in a disposable Linux container with only loopback (`--network none`), Blood, a C compiler,
 OpenSSL development files, Make, timeout and coturn. It starts its own server on port 3478. The relay test
-uses the TURN client directly. Browser checks use a separate direct connection.
+uses the TURN client directly. For a browser on the other end of the relay, run `make chromium-turn`
+in that container with `chromium-headless-shell` installed. Chromium needs a working browser sandbox
+when launched directly. The browser only gathers relay candidates. The test also checks the selected
+local candidate in the browser statistics. Both endpoints run on one machine.
+
+The Linux run above used Docker's default root user, which Chromium refuses with its sandbox enabled.
+Only inside a disposable container with no external network, no secrets and no writable host mounts,
+we used this launcher for the local test page. Leave the browser sandbox enabled on the host.
+
+```sh
+launcher=$(mktemp)
+printf '%s\n' '#!/bin/sh' 'exec chromium-headless-shell --no-sandbox --disable-dev-shm-usage "$@"' > "$launcher"
+chmod +x "$launcher"
+CHROMIUM="$launcher" make chromium-turn
+```
+
+For `make safari`, click **Start playback** in the tab that opens and keep it visible. The direct browser
+tests and `make chromium-turn` pause sending for 30 seconds halfway through the clip by default.
+Decoding all frames can leave a paused video showing one picture. The test checks for playback and
+reads the frame numbers on both sides of the pause. A display callback can cover several frames.
 
 `make seeds` repeats the tests with simulated networks on more seeds, and passed on 1,000. `make fuzz` gives hostile
 bytes to every parser and state machine. `make outside` uses the library from another project,

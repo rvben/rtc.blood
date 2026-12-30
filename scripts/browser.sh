@@ -1,6 +1,6 @@
 #!/bin/sh
-# Usage: browser.sh <interop> <clip> <chrome|firefox|safari> [seconds]
-# Connects our stack with a browser. Chrome and Firefox run without a window and with a profile of
+# Usage: browser.sh <interop> <clip> <chrome|firefox|safari|chromium> [seconds]
+# Connects our stack with a browser. Chrome, Chromium and Firefox run without a window and with a profile of
 # their own. Safari can do neither: this opens a page in the Safari of whoever runs it. Halfway nothing
 # is sent for that many seconds.
 set -eu
@@ -39,6 +39,7 @@ while ! grep -q '^open ' "$work/log"; do
 	sleep 0.1
 done
 url=$(sed -n 's/^open //p' "$work/log")
+if [ "$browser" = chromium ]; then url="$url#turn"; fi
 mkdir "$work/profile"
 case $browser in
 chrome)
@@ -48,6 +49,12 @@ chrome)
 	"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless=new --no-first-run \
 		--no-default-browser-check --autoplay-policy=no-user-gesture-required --disable-accelerated-video-decode \
 		"--user-data-dir=$work/profile" "$url" >/dev/null 2>&1 &
+	browser_pid=$!
+	;;
+chromium)
+	"${CHROMIUM:-chromium-headless-shell}" --allow-loopback-in-peer-connection --no-first-run --no-default-browser-check \
+		--autoplay-policy=no-user-gesture-required --disable-accelerated-video-decode \
+		"--user-data-dir=$work/profile" "$url" >"$work/chromium.log" 2>&1 &
 	browser_pid=$!
 	;;
 firefox)
@@ -62,9 +69,9 @@ firefox)
 	/Applications/Firefox.app/Contents/MacOS/firefox -headless -no-remote -profile "$work/profile" "$url" >/dev/null 2>&1 &
 	browser_pid=$!
 	;;
-safari) open -a Safari "$url" ;;
+safari) open -a Safari "$url#start" ;;
 *)
-	echo "the browser must be chrome, firefox or safari" >&2
+	echo "the browser must be chrome, firefox, safari or chromium" >&2
 	exit 1
 	;;
 esac
@@ -73,4 +80,9 @@ status=0
 wait "$interop_pid" || status=$?
 interop_pid=
 cat "$work/log"
+if [ "$browser" = chromium ] && ! grep -q '^  local_candidate relay$' "$work/log"; then
+	tail -5 "$work/chromium.log" >&2
+	echo "Chromium did not report a selected relay candidate" >&2
+	exit 1
+fi
 exit "$status"

@@ -7,6 +7,7 @@
   video { width: 640px; max-width: 100%; background: #000; }
 </style>
 <video id="video" autoplay muted playsinline></video>
+<button id="start" hidden>Start playback</button>
 <p id="status">Connecting</p>
 <script type="module">
 // The clip has the number of each frame in its top left corner: 16 cells, light for a 1, with
@@ -36,7 +37,9 @@ function marker() {
 const micros = (ms) => Math.max(0, Math.round(ms * 1000));
 
 const frames = [];
+let presented;
 function onFrame(now, metadata) {
+  presented = metadata.presentedFrames;
   frames.push(`${marker()} ${micros(metadata.expectedDisplayTime)}`);
   video.requestVideoFrameCallback(onFrame);
 }
@@ -45,8 +48,15 @@ async function report(connection) {
   const all = [...(await connection.getStats()).values()];
   const media = all.find((s) => s.type === "inbound-rtp" && s.kind === "video") ?? {};
   const codec = all.find((s) => s.id === media.codecId) ?? {};
+  const selected = all.find((s) => s.type === "transport" && s.selectedCandidatePairId);
+  const pair = selected ? all.find((s) => s.id === selected.selectedCandidatePairId)
+    : all.find((s) => s.type === "candidate-pair" && s.nominated && s.state === "succeeded");
+  const local = pair && all.find((s) => s.id === pair.localCandidateId);
   // These two times are in seconds. What a browser does not report is left out, not shown as zero.
   const facts = {
+    paused: video.paused,
+    presented,
+    local_candidate: local?.candidateType,
     agent: navigator.userAgent,
     codec: codec.mimeType && `${codec.mimeType} ${codec.sdpFmtpLine ?? ""}`,
     size: media.frameWidth && `${media.frameWidth}x${media.frameHeight}`,
@@ -66,7 +76,10 @@ async function report(connection) {
   return ["report", ...lines, ...frames.map((f) => `frame ${f}`), ""].join("\n");
 }
 
-const connection = new RTCPeerConnection();
+const connection = new RTCPeerConnection(location.hash === "#turn" ? {
+  iceTransportPolicy: "relay",
+  iceServers: [{ urls: "turn:127.0.0.1:3478?transport=udp", username: "viewer", credential: "example" }],
+} : {});
 connection.ontrack = ({ track, receiver }) => {
   if (track.kind !== "video") return;
   video.srcObject = new MediaStream([track]);
@@ -94,6 +107,19 @@ try {
     await new Promise((resolve) => {
       connection.onicegatheringstatechange = () => connection.iceGatheringState === "complete" && resolve();
       setTimeout(resolve, 2000);
+    });
+  }
+  if (location.hash === "#start") {
+    const start = document.getElementById("start");
+    status.textContent = "Click Start playback to begin the test.";
+    start.hidden = false;
+    await new Promise((resolve) => {
+      start.onclick = () => {
+        start.hidden = true;
+        // Playback needs a gesture, but media cannot arrive until we send the answer.
+        video.play().catch((error) => { status.textContent = String(error); });
+        resolve();
+      };
     });
   }
   await answer(connection.localDescription.sdp);
