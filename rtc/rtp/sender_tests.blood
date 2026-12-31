@@ -66,11 +66,15 @@ priv struct World {
     frame: u64
     encoded_frame: u64
     needs_key: bool
+    /// The most that the encoder makes of the picture, in bits per second.
+    wants: u64
     captured: Vec<u64>
     /// Frames that came out, with the time from capture.
     shown: Vec<(u64, u64)>
     last_group: u64
     rounds: u64
+    /// Packets of media that the sender gave.
+    sent: u64
     stopped: Option<StopReason>
 }
 
@@ -79,7 +83,7 @@ priv fn World.new(seed: u64, rate: RateRange, capacity: u64) -> World {
     World {
         s: video_sender(now, rate), r: video_receiver(), log: ArrivalLog.new(), clock: ReportClock.new(now, seed)
         dice: std.rand.seeded(seed), now, capacity, loss: 0.0, reorder: 0.0, delay: 15_000, free_at: 0, there: [], back: []
-        next_frame: now, until: 1_000_000_000_000, frame: 0, encoded_frame: 0, needs_key: true, captured: [], shown: [], last_group: 0, rounds: 0
+        next_frame: now, until: 1_000_000_000_000, frame: 0, encoded_frame: 0, needs_key: true, wants: 1_000_000_000, captured: [], shown: [], last_group: 0, rounds: 0, sent: 0
         stopped: .None
     }
 }
@@ -122,7 +126,7 @@ priv fn World.step(mut w: World) {
         w.next_frame += 16_667
         // An encoder that skips a frame when the sender is behind.
         if w.s.queue_time() < 40_000 {
-            let size = std.num.max(w.s.target() * 9 / 10 / 8 / 60, 60u64)
+            let size = std.num.max(std.num.min(w.s.target(), w.wants) * 9 / 10 / 8 / 60, 60u64)
             let frame = encoded(w.frame, w.needs_key, if w.needs_key { size * 4 } else { size })
             if w.s.send_frame(now, 0, now, frame) {
                 w.captured.push(now)
@@ -132,8 +136,12 @@ priv fn World.step(mut w: World) {
         }
     }
     let group = false
+    let late = is_late(w.s)
     for o in w.s.poll(now) {
-        if !o.rtcp { group = true }
+        if !o.rtcp {
+            group = true
+            w.sent += 1
+        }
         let start = std.num.max(w.free_at, now)
         if start - now > 200_000 { continue }
         w.free_at = start + (o.bytes.len() + 44) * 8_000_000 / w.capacity + 1
@@ -142,7 +150,7 @@ priv fn World.step(mut w: World) {
         w.there.push(Flight { at: w.free_at + w.delay + extra, rtcp: o.rtcp, bytes: o.bytes.clone() })
     }
     if group {
-        assert now >= w.last_group + 2000
+        assert late || now >= w.last_group + 2000
         w.last_group = now
     }
     while w.s.next_event() is .Some(e) {
@@ -173,7 +181,11 @@ priv fn assert_unparsed() -> Packet {
     Packet { header: Header.new(0, 0, 0, 0), payload: Span { start: 0, end: 0 } }
 }
 
-/// Runs for `time`, from one deadline to the next. A deadline that has passed after `step` spins.
+/// Whether a train is behind, so that the next call has to come at once.
+priv fn is_late(s: Sender) -> bool { s.probe is .Some(p) && p.late }
+
+/// Runs for `time`, from one deadline to the next. A deadline that has passed after `step` spins,
+/// except that a train may catch up.
 priv fn World.run(mut w: World, time: u64) {
     let end = w.now + time
     while w.now < end {
@@ -187,8 +199,8 @@ priv fn World.run(mut w: World, time: u64) {
         if w.r.deadline() is .Some(at) { next = std.num.min(next, at) }
         if w.log.deadline() is .Some(at) { next = std.num.min(next, at) }
         next = std.num.min(next, w.clock.deadline())
-        assert next > w.now
-        w.now = next
+        assert next > w.now || is_late(w.s)
+        w.now = std.num.max(next, w.now + 1)
     }
 }
 
@@ -660,6 +672,8 @@ test "arbitrary RTCP never traps the sender" (seed: u64, mut t: std.Tape) {
         let read = try parse_rtcp(bytes)
         if read is .Ok(p) { s.receive_rtcp(now, p) }
         let _ = s.poll(now + 1000)
+        // A train catches up in a few calls, also when no time passes.
+        for _ in 0..10 { if is_late(s) { let _ = s.poll(now + 1000) } }
         assert s.target() >= 10_000 && s.target() <= NORMAL.max
         if s.deadline() is .Some(at) { assert at > now + 1000 }
     }
@@ -869,4 +883,71 @@ test "no trains without repeats that can fill them, nor without video" {
     let before = (idle.s.stats(0) ?? fail Error.Malformed).probes
     idle.run(40_000_000)
     assert (idle.s.stats(0) ?? fail Error.Malformed).probes == before
+}
+
+/// What trains cost a program. `packets` and `call` are the most packets in one train and in one call
+/// of `poll` during a train. `slowest` is the slowest frame, and `target` the rate at the end.
+priv struct Load { trains: u64, packets: u64, call: u64, slowest: u64, target: u64 }
+
+/// Ten seconds of video of 10 Mbit/s that may use 100, on a link that carries more. Each packet costs
+/// the program `cost` microseconds, and it wakes up `late` microseconds after the time it waits for.
+priv fn load_of(cost: u64, late: u64) -> Load {
+    let w = World.new(1, RateRange { min: 300_000, start: 5_000_000, max: 100_000_000 }, 1_000_000_000)
+    w.wants = 10_000_000
+    let l = Load { trains: 0, packets: 0, call: 0, slowest: 0, target: 0 }
+    let packets = 0u64
+    let end = w.now + 10_000_000
+    while w.now < end {
+        let was = w.s.probe is .Some(_)
+        let before = w.sent
+        w.step()
+        let sent = w.sent - before
+        w.now += sent * cost + 50
+        let due = std.num.min(w.s.deadline() ?? w.next_frame, w.next_frame)
+        for f in w.there { due = std.num.min(due, f.at) }
+        for f in w.back { due = std.num.min(due, f.at) }
+        if due > w.now { w.now = due + late }
+        let is = w.s.probe is .Some(_)
+        if !was && !is { continue }
+        packets += sent
+        l.call = std.num.max(l.call, sent)
+        if is { continue }
+        l.trains += 1
+        l.packets = std.num.max(l.packets, packets)
+        packets = 0
+    }
+    l.slowest = slowest(w, 30)
+    l.target = w.s.target()
+    l
+}
+
+test "a train does not keep a program busy that is slow to send" {
+    for cost in [50u64, 130, 400] {
+        for late in [0u64, 4000] {
+            let l = load_of(cost, late)
+            assert l.trains > 0 && l.packets < 400 && l.call < 30 && l.slowest < 30_000
+        }
+    }
+}
+
+test "a train goes at its full speed when the program wakes up late" {
+    for late in [0u64, 1000, 4000, 9000] { assert load_of(1, late).target > 85_000_000 }
+}
+
+test "a large picture during a late train does not all go at once" {
+    for gap in [2000u64, 4000, 12_000] {
+        let w = World.new(1, RateRange { min: 300_000, start: 5_000_000, max: 100_000_000 }, 1_000_000_000)
+        while w.s.probe is .None {
+            w.step()
+            w.now += 100
+        }
+        let late = w.now + 20_000
+        let _ = w.s.poll(late)
+        assert is_late(w.s)
+        let most = pace(w.s) * MAX_CATCH_UP / 8_000_000
+        assert w.s.send_frame(late + gap, 0, late + gap, encoded(w.frame, true, 400_000))
+        let bytes = 0u64
+        for o in w.s.poll(late + gap) { bytes += o.bytes.len() }
+        assert bytes > 0 && bytes <= most + 1500
+    }
 }

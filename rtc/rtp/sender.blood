@@ -86,7 +86,8 @@ pub const MAX_STREAMS: u64 = 16
 priv const GROUP: u64 = 2000
 /// How much of the time in between a late call may catch up on.
 priv const MAX_CATCH_UP: u64 = 10_000
-/// A train takes this long, and this many groups.
+/// A train takes this long, and this many groups. It also ends when the program has been behind for
+/// this long, because then the program is what limits it.
 priv const PROBE_TIME: u64 = 15_000
 priv const PROBE_GROUPS: u32 = 7
 /// No train goes out when the last frame is longer ago than this.
@@ -115,7 +116,17 @@ priv struct Queued { stream: u64, sequence: u64, repair: bool, size: u64 }
 /// A train of packets that is going out, to see what the path carries. Media goes first. Packets
 /// from before go again when that runs out.
 @derive(Copy)
-priv struct Probe { rate: u64, since: u64, groups: u32, stream: u64, back: u64 }
+priv struct Probe {
+    rate: u64
+    since: u64
+    groups: u32
+    /// Whether the last call could not send all that is due, and for how long that was so in total.
+    late: bool
+    behind: u64
+    stream: u64
+    /// How far back the next packet to repeat is.
+    back: u64
+}
 
 /// The last packet of a frame, after which nothing more was sent. A loss there leaves no gap that
 /// the receiver could see.
@@ -405,10 +416,21 @@ priv fn start_afresh(mut s: Sender, now: u64) {
 /// Sends the next group of video, when it is time.
 priv fn release(mut s: Sender, now: u64, mut out: Vec<Outgoing>) {
     if now < s.next_group { return }
-    s.credit += earned(s, now)
+    // What a train did not use yet does not add up over several late calls.
+    s.credit = std.num.min(s.credit + earned(s, now), (pace(s) * MAX_CATCH_UP / 8_000_000).to_i64())
+    let before = std.num.min(s.refilled, now)
     s.refilled = now
+    // After a late call, a train catches up in portions of one group. Between two of them the program
+    // does its other work, and a new picture goes first.
+    let room = if s.probe is .Some(p) { (p.rate * GROUP / 8_000_000).to_i64() } else { 0 }
+    let more = false
     while s.credit > 0 {
-        let q = s.repairs.pop_front() ?? s.video.pop_front() ?? filling(mut s) ?? break
+        let q = s.repairs.pop_front() ?? s.video.pop_front() ?? {
+            more = room <= 0
+            if more { break }
+            filling(mut s) ?? break
+        }
+        room -= q.size.to_i64()
         s.waiting -= std.num.min(q.size, s.waiting)
         s.credit -= q.size.to_i64()
         emit(mut s, now, q, mut out)
@@ -416,13 +438,19 @@ priv fn release(mut s: Sender, now: u64, mut out: Vec<Outgoing>) {
     let debt = if s.credit > 0 { 0 } else { (1 - s.credit).to_u64() }
     s.next_group = now + std.num.max(GROUP, debt * 8_000_000 / pace(s) + 1)
     let .Some(p) = s.probe else { return }
-    if now >= p.since + PROBE_TIME && p.groups + 1 >= PROBE_GROUPS {
+    let behind = p.behind + if p.late { now - before } else { 0 }
+    if more && behind < PROBE_TIME {
+        s.probe = .Some(Probe { late: true, behind, ..p })
+        s.next_group = now
+        return
+    }
+    if more || now >= p.since + PROBE_TIME && p.groups + 1 >= PROBE_GROUPS {
         s.probe = .None
         s.estimator.probe_sent(now)
         // The credit of the train is not for what comes after it.
         s.credit = std.num.min(s.credit, 0)
     } else {
-        s.probe = .Some(Probe { groups: p.groups + 1, ..p })
+        s.probe = .Some(Probe { groups: p.groups + 1, late: false, behind, ..p })
     }
 }
 
@@ -435,7 +463,7 @@ priv fn begin_probe(mut s: Sender, now: u64) {
         return
     }
     let .Some(rate) = s.estimator.probe_rate(now) else { return }
-    s.probe = .Some(Probe { rate, since: now, groups: 0, stream, back: 0 })
+    s.probe = .Some(Probe { rate, since: now, groups: 0, late: false, behind: 0, stream, back: 0 })
     s.estimator.probe_starts(now)
     s.credit = (rate * GROUP / 8_000_000).to_i64()
     s.refilled = now
