@@ -243,14 +243,23 @@ pub fn Connection.handle_timeout(mut c: Connection, now: u64) needs { rtc.crypto
 }
 
 /// Handles one datagram, and gives what it proves about its sender. Input that is not valid is dropped.
+///
+/// The messages of a handshake are not protected, so one false message can end it. Give this only datagrams from
+/// where the other side is known to be, and others to `handle_stray`.
 pub fn Connection.handle_packet(mut c: Connection, now: u64, packet: [u8]) -> rtc.wire.Arrival needs { rtc.crypto.Primitives } {
-    let arrival = c.handle_records(now, packet)
+    let arrival = c.handle_records(now, packet, true)
     // Records that came before the message that made them readable.
     if c.cipher is .Some(_) && !c.early.is_empty() {
         let early = std.mem.replace(mut c.early, [])
-        for record in early { let _ = c.handle_records(now, record) }
+        for record in early { let _ = c.handle_records(now, record, true) }
     }
     arrival
+}
+
+/// Like `handle_packet`, for a datagram that anyone can have sent. Only what the keys prove counts.
+pub fn Connection.handle_stray(mut c: Connection, now: u64, packet: [u8]) -> rtc.wire.Arrival needs { rtc.crypto.Primitives } {
+    if c.cipher is .None { return .Unproven }
+    c.handle_records(now, packet, false)
 }
 
 priv fn read_header(d: [u8], at: u64) -> Option<Header> {
@@ -265,7 +274,7 @@ priv fn read_header(d: [u8], at: u64) -> Option<Header> {
     .Some(Header { content, version, epoch: (position >> 48).to_u16(), sequence: position & LAST_SEQUENCE, start, end: start + len })
 }
 
-priv fn Connection.handle_records(mut c: Connection, now: u64, packet: [u8]) -> rtc.wire.Arrival needs { rtc.crypto.Primitives } {
+priv fn Connection.handle_records(mut c: Connection, now: u64, packet: [u8], known: bool) -> rtc.wire.Arrival needs { rtc.crypto.Primitives } {
     let arrival = rtc.wire.Arrival.Unproven
     let at = 0u64
     while at < packet.len() && (c.state == State.Handshaking || c.state == State.Connected) {
@@ -273,6 +282,7 @@ priv fn Connection.handle_records(mut c: Connection, now: u64, packet: [u8]) -> 
         let from = at
         at = h.end
         if h.epoch == 0 {
+            if !known { continue }
             let content = packet[h.start..h.end]
             if h.content == HANDSHAKE {
                 c.handle_handshake(now, false, content)
@@ -427,7 +437,8 @@ priv fn Connection.take_complete(mut c: Connection) -> Option<Incoming> {
 
 priv fn Connection.handle_message(mut c: Connection, now: u64, m: Incoming) needs { rtc.crypto.Primitives } fails { Fault } {
     if m.protected != (m.kind == FINISHED) { fail Fault { alert: UNEXPECTED_MESSAGE } }
-    if m.kind == HELLO_VERIFY_REQUEST && c.expect == SERVER_HELLO && c.cookie.is_empty() {
+    // Only the first hello gets one. A cookie may be empty, so it does not tell which hello this answers.
+    if m.kind == HELLO_VERIFY_REQUEST && c.expect == SERVER_HELLO && c.next_send == 1 {
         c.cookie = parse_verify_request(m.body) ?? fail Fault { alert: DECODE_ERROR }
         // The first two messages do not count (RFC 6347 section 4.2.1).
         c.transcript.clear()

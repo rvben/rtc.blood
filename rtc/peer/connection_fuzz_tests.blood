@@ -328,7 +328,7 @@ priv fn Net.forge(mut n: Net, original: [u8], mut t: std.Tape) -> Option<Vec<u8>
     .Some(p)
 }
 
-/// Whether anyone could end a handshake with this: a part of DTLS that nothing protects yet.
+/// Whether the other side could end a handshake with this: a part of DTLS that nothing protects yet.
 priv fn is_plain_handshake(packet: [u8]) -> bool {
     rtc.rtp.classify(packet) == .Some(rtc.rtp.Protocol.Dtls) && (packet.len() < 5 || packet[3] != 0 || packet[4] != 1)
 }
@@ -339,20 +339,34 @@ priv fn Net.deliver(mut n: Net, to: u64, from: std.sys.SocketAddr, packet: [u8])
     n.collect()
 }
 
+/// Whether what comes from `from` can end a handshake that has to go well.
+priv fn Net.is_open(n: Net, gentle: bool, to: u64, from: std.sys.SocketAddr) -> bool {
+    gentle && !n.is_connected() && from == n.sides[1 - to].addr
+}
+
 /// How long until the next act. The whole handshake takes about 25 ms here, so half of them are short.
 priv fn moment(mut t: std.Tape) -> u64 { if t.bool() { t.pick(5000) } else { t.pick(60_000) } }
 
+/// One handshake message in a record of its own, without protection.
+priv fn plain_message(kind: u8, sequence: u16, body: [u8]) -> Vec<u8> requires body.len() <= 200 {
+    let len = body.len().to_u8()
+    let out: Vec<u8> = [22u8, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, len + 12, kind, 0, 0, len]
+    out.push_u16_be(sequence)
+    out.push_bytes([0u8, 0, 0, 0, 0, len])
+    out.push_bytes(body)
+    out
+}
+
 /// One act of somebody on the network who has no keys. `gentle` leaves out what can break any
-/// handshake of DTLS 1.2: a change to a message that is not protected.
+/// handshake of DTLS 1.2: a change to a message that is not protected, from the address of the other side.
 priv fn Net.disturb(mut n: Net, mut t: std.Tape, gentle: bool) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
     let to = t.pick(2)
     let from = if t.pick(4) == 0 { at(50 + t.pick(8).to_u8(), 6000 + t.pick(4).to_u16()) } else { n.sides[1 - to].addr }
-    let shield = gentle && !n.is_connected()
-    match t.pick(7) {
+    match t.pick(8) {
         0 => {
             let bytes = t.bytes(100)
             if t.bool() && bytes.len() > 0 { bytes[0] = [0u8, 1, 20, 22, 23, 64, 128, 144][t.pick(8)] }
-            if !shield || !is_plain_handshake(bytes) { n.deliver(to, from, bytes)? }
+            if !n.is_open(gentle, to, from) || !is_plain_handshake(bytes) { n.deliver(to, from, bytes)? }
         }
         1 | 2 => {
             // A copy, changed or not.
@@ -363,7 +377,7 @@ priv fn Net.disturb(mut n: Net, mut t: std.Tape, gentle: bool) needs { rtc.crypt
             let source = if t.pick(4) == 0 { from } else { f.from }
             if t.pick(3) > 0 {
                 damage(mut bytes, mut t, 0)
-                if shield && (is_plain_handshake(bytes) || is_plain_handshake(f.packet)) { return }
+                if n.is_open(gentle, target, source) && (is_plain_handshake(bytes) || is_plain_handshake(f.packet)) { return }
             }
             n.deliver(target, source, bytes)?
         }
@@ -385,6 +399,11 @@ priv fn Net.disturb(mut n: Net, mut t: std.Tape, gentle: bool) needs { rtc.crypt
             let record: Vec<u8> = [content, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, t.pick(256).to_u8(), 0, body.len().to_u8()]
             record.push_bytes(body)
             n.deliver(to, from, record)?
+        }
+        6 => {
+            // A message of a handshake that fits in, for all that a stranger can know.
+            let kind = [1u8, 2, 3, 11, 12, 13, 14, 15, 16, 20][t.pick(10)]
+            if !n.is_open(gentle, to, from) { n.deliver(to, from, plain_message(kind, t.pick(8).to_u16(), t.bytes(60)))? }
         }
         _ => {
             // Loss.
@@ -525,6 +544,54 @@ test "connection: a forged alert at any moment of the handshake does not end it"
                 assert n.is_connected()
             }
         }
+    }
+}
+
+test "connection: a stranger's part of a handshake does not end it" {
+    provide { OpenBook } {
+        for wait in 0..16u64 {
+            for to in 0..2u64 {
+                for sequence in 0..4u16 {
+                    let n = Net.new(1, GCM)?
+                    // Also before a side knows of the other one.
+                    if wait == 0 { n.deliver(to, at(99, 4444), plain_message(14, sequence, []))? }
+                    n.introduce()?
+                    n.run(wait * 2500)?
+                    n.deliver(to, at(99, 4444), plain_message(14, sequence, []))?
+                    n.run(1_000_000)?
+                    assert n.is_connected()
+                }
+            }
+        }
+    }
+}
+
+test "connection: a stranger cannot make a side repeat its hello" {
+    provide { OpenBook } {
+        let n = Net.new(1, GCM)?
+        n.introduce()?
+        // Until the client has said hello, which does not arrive.
+        while !n.sides[0].peer.started {
+            n.run(1000)?
+            n.air.retain({ f => rtc.rtp.classify(f.packet) != .Some(rtc.rtp.Protocol.Dtls) })
+        }
+        let sent = n.sides[0].peer.secure[0].next_send
+        for sequence in 0..100u16 { n.deliver(0, at(99, 4444), plain_message(3, sequence, [0xfeu8, 0xff, 0]))? }
+        assert n.sides[0].peer.secure[0].next_send == sent
+        n.run(1_000_000)?
+        assert n.is_connected()
+    }
+}
+
+test "connection: what strangers send before there are keys takes no room" {
+    provide { OpenBook } {
+        let n = Net.new(1, GCM)?
+        for i in 0..300u64 {
+            n.deliver(1, at(99, 4444), plain_message(1, 0, []))?
+            n.deliver(1, at(99, 4444), [128u8, 96, 0, (i % 256).to_u8(), 0, 0, 0, 0, 0, 0, 3, 232, 1, 2, 3, 4])?
+        }
+        assert n.sides[1].peer.greeting.is_empty() && n.sides[1].peer.early.is_empty()
+        assert n.sides[1].peer.stats.dropped == 600
     }
 }
 

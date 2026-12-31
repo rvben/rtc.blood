@@ -64,6 +64,8 @@ priv struct Pair {
     nominate_on_success: bool
     /// A check is due out of turn, because the other side checked this pair.
     triggered: bool
+    /// The other side is at the far end: a check or an answer of its own came from there.
+    proven: bool
     /// Consent ends here, 30 seconds after the last answer. 0 before the first.
     consent_until: u64
     rtt: Option<u64>
@@ -376,6 +378,14 @@ pub fn Agent.handle_packet(mut a: Agent, now: u64, local: std.sys.SocketAddr, fr
     valid
 }
 
+/// Whether the other side has shown, with a check or an answer that only it can make, that it is at the far end of
+/// `path`. It does so before it sends anything else there.
+pub fn Agent.is_proven(a: Agent, path: Path) -> bool {
+    a.current.is_proven(path) || a.previous.any({ g => g.is_proven(path) })
+}
+
+priv fn Generation.is_proven(g: Generation, path: Path) -> bool { g.pairs.any({ p => p.proven && p.path() == path }) }
+
 /// Tells that a protected packet arrived over `path`. This is how the agent learns that the address of the
 /// other side has changed, for example because a router gave it another port or the machine another network.
 /// It then sends to the new address, once a check has shown that the other side answers there.
@@ -432,6 +442,7 @@ priv fn Agent.handle_request(mut a: Agent, now: u64, path: Path, m: rtc.stun.Mes
     if a.current.failed { return true }
     let known = a.current.find_or_add(path, priority, a.controlling)
     let .Some(i) = known else { return true }
+    a.current.pairs[i].proven = true
     let chosen = m.has(rtc.stun.USE_CANDIDATE) && !a.controlling
     if a.current.pairs[i].state == PairState.Succeeded {
         if chosen { a.current.settle_on(now, i) }
@@ -525,7 +536,7 @@ priv fn Generation.find(g: Generation, path: Path) -> Option<u64> {
 priv fn Generation.add_pair(mut g: Generation, local: Candidate, remote: Candidate, controlling: bool, seen: bool) {
     if !compatible(local.base, remote.addr) { return }
     let pair = Pair {
-        local, remote, state: PairState.Frozen, nominated: false, nominate_on_success: false, triggered: false
+        local, remote, state: PairState.Frozen, nominated: false, nominate_on_success: false, triggered: false, proven: false
         consent_until: 0, rtt: .None
     }
     if g.find(pair.path()) is .Some(_) { return }
@@ -978,6 +989,7 @@ priv fn Generation.accept(mut g: Generation, now: u64, path: Path, m: rtc.stun.M
     }
     g.pairs[p].state = PairState.Succeeded
     g.pairs[p].triggered = false
+    g.pairs[p].proven = true
     // Consent counts from when the request was sent: the answer says nothing about later. After the
     // last copy of a request, that can be more than the whole lifetime after the first.
     g.pairs[p].consent_until = std.num.max(g.pairs[p].consent_until, r.last_sent + CONSENT_LIFETIME)

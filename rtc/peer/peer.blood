@@ -131,7 +131,7 @@ pub struct Peer {
 
 /// The most early media packets to keep. A keyframe of a full screen has about this many.
 priv const MAX_EARLY: u64 = 256
-/// The most datagrams of a handshake to keep. Anyone can send these; the client repeats what is lost.
+/// The most datagrams of a handshake to keep. The client repeats what is lost.
 priv const MAX_GREETING: u64 = 4
 
 /// `seed` must come from the operating system and serve this connection only.
@@ -396,16 +396,19 @@ fn Peer.arrived(mut p: Peer, now: u64, local: std.sys.SocketAddr, from: std.sys.
         return
     }
     let arrival = rtc.wire.Arrival.Unproven
+    // Before there are keys, only the address tells the other side from a stranger.
+    let known = p.agent.is_proven(rtc.ice.Path { local, remote: from })
     match kind {
         .Stun => { if !p.agent.handle_packet(now, local, from, packet)? { p.stats.dropped += 1 } }
         .Dtls => {
-            if p.started { for d in mut p.secure { arrival = d.handle_packet(now, packet) } }
-            else if p.greeting.len() < MAX_GREETING { p.greeting.push(packet.to_vec()) }
+            if p.started {
+                for d in mut p.secure { arrival = if known { d.handle_packet(now, packet) } else { d.handle_stray(now, packet) } }
+            } else if known && p.greeting.len() < MAX_GREETING { p.greeting.push(packet.to_vec()) }
             else { p.stats.dropped += 1 }
         }
         .Rtp | .Rtcp => {
             if p.media.is_empty() {
-                if p.early.len() < MAX_EARLY { p.early.push(packet.to_vec()) } else { p.stats.dropped += 1 }
+                if known && p.early.len() < MAX_EARLY { p.early.push(packet.to_vec()) } else { p.stats.dropped += 1 }
             } else {
                 arrival = p.receive_media(now, kind == rtc.rtp.Protocol.Rtcp, packet.to_vec())
             }

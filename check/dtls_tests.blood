@@ -280,6 +280,35 @@ test "DTLS: a forged alert does not end a handshake" {
     }
 }
 
+/// A server's request to say hello again with this cookie.
+priv fn verify_request(sequence: u8, cookie: [u8]) -> Vec<u8> requires cookie.len() <= 32 {
+    let n = cookie.len().to_u8()
+    let out: Vec<u8> = [22u8, 0xfe, 0xff, 0, 0, 0, 0, 0, 0, 0, sequence, 0, 15 + n, 3, 0, 0, 3 + n, 0, sequence, 0, 0, 0, 0, 0, 3 + n, 0xfe, 0xff, n]
+    out.push_bytes(cookie)
+    out
+}
+
+test "DTLS: only the first hello is said again, also with an empty cookie" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let cookies: Vec<Vec<u8>> = [[], b"cookie".to_vec()]
+        for cookie in cookies {
+            let p = Pipe.new(1, BOTH, BOTH)?
+            p.start()
+            while p.client.poll_transmit() is .Some(_) {}
+            let _ = p.client.handle_packet(p.now, verify_request(0, cookie))
+            let hellos = 0u64
+            while p.client.poll_transmit() is .Some(_) { hellos += 1 }
+            assert hellos == 1 && p.client.poll_event() is .None
+            let _ = p.client.handle_packet(p.now, verify_request(1, cookie))
+            // Only the alert that ends it.
+            let left: Vec<Vec<u8>> = []
+            while p.client.poll_transmit() is .Some(d) { left.push(d) }
+            assert left.len() == 1 && left[0][0] == 21
+            assert p.client.poll_event() == .Some(rtc.dtls.Event.Failed(.Violation(10)))
+        }
+    }
+}
+
 test "DTLS: gives up after 30 seconds without an answer" {
     provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
         let p = Pipe.new(1, BOTH, BOTH)?
