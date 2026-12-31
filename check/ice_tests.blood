@@ -205,6 +205,55 @@ test "ICE: a side that proposes no time between checks means 50 milliseconds" {
     assert rtc.ice.Credentials { ufrag: "abcd", pwd: "0123456789012345678901" }.pacing == 50
 }
 
+/// Two machines that each have this many addresses and one on a relay, and reach each other only between these.
+priv fn relayed_only(addresses: u64) -> World needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let w = World.new(3, true, false)?
+    for n in 0..addresses {
+        let (x, y) = (address("192.0.2.${n + 1}:1000"), address("192.0.2.${n + 101}:2000"))
+        w.dead.push(x)
+        w.dead.push(y)
+        let _ = w.a.add_local(rtc.ice.Candidate.host(x, (200 - n).to_u16()))
+        let _ = w.b.add_local(rtc.ice.Candidate.host(y, (200 - n).to_u16()))
+    }
+    let _ = w.a.add_local(rtc.ice.Candidate.relayed(address("203.0.113.1:3000"), 1))
+    let _ = w.b.add_local(rtc.ice.Candidate.relayed(address("203.0.113.2:3000"), 1))
+    w
+}
+
+test "ICE: many addresses on both sides leave room for the relays" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        for addresses in [2u64, 9, 10, 20] {
+            let w = relayed_only(addresses)?
+            w.introduce()
+            w.run(w.now + 10 * SECOND)?
+            assert w.agree() && w.a.is_relayed(w.now) && w.b.is_relayed(w.now)
+        }
+    }
+}
+
+test "ICE: many addresses on both sides leave room for one that a router made" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        for others in [1u64, 8, 9, 20] {
+            // `a` is behind a router, and nobody has told `b` what that makes of its address.
+            let w = World.new(4, true, false)?
+            w.outside = address("203.0.113.9:4000")
+            let _ = w.a.add_local(rtc.ice.Candidate.host(address(A1), 200))
+            let _ = w.b.add_local(rtc.ice.Candidate.host(address(B1), 200))
+            for n in 10..10 + others {
+                let (x, y) = (address("192.0.2.${n}:1000"), address("192.0.2.${n + 100}:2000"))
+                w.dead.push(x)
+                w.dead.push(y)
+                let _ = w.a.add_local(rtc.ice.Candidate.host(x, n.to_u16()))
+                let _ = w.b.add_local(rtc.ice.Candidate.host(y, n.to_u16()))
+            }
+            w.introduce()
+            w.run(w.now + 10 * SECOND)?
+            assert w.a.path(w.now) == .Some(rtc.ice.Path { local: address(A1), remote: address(B1) })
+            assert w.b.path(w.now) == .Some(rtc.ice.Path { local: address(B1), remote: w.outside })
+        }
+    }
+}
+
 test "ICE: a dead best path gives way to one that works" {
     provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
         let w = World.new(2, false, true)?

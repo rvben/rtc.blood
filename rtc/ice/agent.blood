@@ -161,7 +161,10 @@ pub const DEFAULT_PACING: u16 = 50
 /// this much. All connections of a machine together may not check more often than every 5 ms.
 pub const INTERVAL: u64 = 10_000
 
-priv const MAX_PAIRS: u64 = 100
+/// The most pairs without a relay, with a relay on one side, and with one on both. Together they are the 100 of
+/// RFC 8445 section 6.1.2.5. That RFC leaves out the pairs with the lowest priority, which are those with a
+/// relay: between two machines with many addresses, the only pairs that work would be gone.
+priv const MAX_PAIRS: [u64; 3] = [70, 20, 10]
 priv const MAX_CANDIDATES: u64 = 50
 priv const MIN_RTO: u64 = 500_000
 /// Copies of a request, and how many initial timeouts to wait after the last (RFC 8489 section 6.2.1).
@@ -278,7 +281,7 @@ pub fn Agent.add_local(mut a: Agent, c: Candidate) -> bool {
     // A reflexive candidate sends from its base, whose own pairs already cover it.
     if c.kind == Kind.ServerReflexive || c.kind == Kind.PeerReflexive { return true }
     let remotes = a.current.remotes.clone()
-    for r in remotes { a.current.add_pair(c, r, a.controlling) }
+    for r in remotes { a.current.add_pair(c, r, a.controlling, false) }
     true
 }
 
@@ -301,7 +304,7 @@ pub fn Agent.add_remote(mut a: Agent, c: Candidate) {
     let locals = a.current.locals.clone()
     for l in locals {
         if l.kind == Kind.ServerReflexive || l.kind == Kind.PeerReflexive { continue }
-        a.current.add_pair(l, c, a.controlling)
+        a.current.add_pair(l, c, a.controlling, false)
     }
 }
 
@@ -518,23 +521,39 @@ priv fn Generation.find(g: Generation, path: Path) -> Option<u64> {
     .None
 }
 
-priv fn Generation.add_pair(mut g: Generation, local: Candidate, remote: Candidate, controlling: bool) {
+/// Adds a pair, unless there is no room for it. `seen` says that a packet of the other side came over it.
+priv fn Generation.add_pair(mut g: Generation, local: Candidate, remote: Candidate, controlling: bool, seen: bool) {
     if !compatible(local.base, remote.addr) { return }
     let pair = Pair {
         local, remote, state: PairState.Frozen, nominated: false, nominate_on_success: false, triggered: false
         consent_until: 0, rtt: .None
     }
     if g.find(pair.path()) is .Some(_) { return }
-    if g.pairs.len() >= MAX_PAIRS {
-        // The pairs are sorted, so the last is the worst. Replace it only by a better one that
-        // does not throw away work.
-        let last = g.pairs[g.pairs.len() - 1]
-        let idle = last.state == PairState.Frozen || last.state == PairState.Failed
-        if !idle || last.priority(controlling) >= pair.priority(controlling) { return }
-        g.pairs.truncate(g.pairs.len() - 1)
+    let class = pair.relays()
+    if g.pairs.filter({ p => p.relays() == class }).len() >= MAX_PAIRS[class] {
+        let .Some(i) = g.spare(pair, controlling, seen) else { return }
+        g.cancel(g.pairs[i].path())
+        let _ = g.pairs.remove(i) catch { std.NotFound { .. } => return }
     }
     g.pairs.push(pair)
     g.sort(controlling)
+}
+
+/// The pair that makes room for `pair`: the worst one that is not being checked, when it is worse. A pair that the
+/// other side can use is worth more than any that nobody has heard from, also when those are being checked.
+priv fn Generation.spare(g: Generation, pair: Pair, controlling: bool, seen: bool) -> Option<u64> {
+    let class = pair.relays()
+    let checked: Option<u64> = .None
+    // The pairs are sorted, so the last is the worst.
+    for n in 0..g.pairs.len() {
+        let i = g.pairs.len() - 1 - n
+        let p = g.pairs[i]
+        if p.relays() != class { continue }
+        let idle = p.state == PairState.Frozen || p.state == PairState.Failed
+        if idle && (seen || p.priority(controlling) < pair.priority(controlling)) { return .Some(i) }
+        if checked is .None && p.state == PairState.InProgress && !p.triggered && !p.nominated && !p.nominate_on_success { checked = .Some(i) }
+    }
+    if seen { checked } else { .None }
 }
 
 priv fn Generation.sort(mut g: Generation, controlling: bool) {
@@ -552,7 +571,7 @@ priv fn Generation.find_or_add(mut g: Generation, path: Path, priority: u32, con
         kind: Kind.PeerReflexive, addr: path.remote, base: path.remote, priority
         foundation: foundation_of(Kind.PeerReflexive, path.remote)
     }
-    g.add_pair(ours, remote, controlling)
+    g.add_pair(ours, remote, controlling, true)
     g.find(path)
 }
 
@@ -574,7 +593,10 @@ priv fn Generation.on_relay(g: Generation) -> bool {
     false
 }
 
-priv fn Pair.is_relayed(p: Pair) -> bool { p.local.kind == Kind.Relayed || p.remote.kind == Kind.Relayed }
+/// How many relays the pair goes through.
+priv fn Pair.relays(p: Pair) -> u64 { (if p.local.kind == Kind.Relayed { 1u64 } else { 0u64 }) + (if p.remote.kind == Kind.Relayed { 1u64 } else { 0u64 }) }
+
+priv fn Pair.is_relayed(p: Pair) -> bool { p.relays() > 0 }
 
 /// Whether an ordinary check of pair `i` can still change anything: nothing is chosen yet, or it can
 /// replace a relayed pair by a direct one.
