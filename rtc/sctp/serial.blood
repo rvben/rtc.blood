@@ -20,7 +20,5 @@ fn plus16(a: u16, n: u16) -> u16 { a + n }
 @overflow(wrap)
 fn ahead16(a: u16, b: u16) -> u16 { b - a }
 
-fn is_after16(a: u16, b: u16) -> bool {
-    let d = ahead16(b, a)
-    d != 0 && d < 0x8000
-}
+/// The low 16 bits, which a sequence number that is counted on without wrapping has on the wire.
+fn low16(x: u64) -> u16 { (x & 0xffff).to_u16() }

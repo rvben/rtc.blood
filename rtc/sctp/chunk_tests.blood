@@ -10,7 +10,7 @@ priv fn packet(kind: u8, flags: u8, value: [u8]) -> Vec<u8> {
 test "SCTP: serial numbers wrap" {
     assert plus(0xffff_ffff, 1) == 0 && ahead(0xffff_ffff, 1) == 2
     assert is_after(0, 0xffff_ffff) && !is_after(0xffff_ffff, 0) && !is_after(7, 7)
-    assert plus16(0xffff, 1) == 0 && is_after16(3, 0xfffe) && !is_after16(0xfffe, 3)
+    assert plus16(0xffff, 1) == 0 && ahead16(0xfffe, 3) == 5 && low16(0x1_0003) == 3
 }
 
 test "SCTP: a packet has the layout of RFC 9260 section 3" {

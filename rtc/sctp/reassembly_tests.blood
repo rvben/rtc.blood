@@ -1,0 +1,101 @@
+/// Messages in any number of pieces that arrive in any order, and what a packet may cost.
+namespace rtc.sctp
+
+/// A message as the peer cut it. Its TSNs follow each other from `tsn`.
+priv struct Cut { stream: u16, ordered: bool, ssn: u16, tsn: u32, parts: Vec<Vec<u8>>, given_up: bool }
+
+priv fn packet_for(a: Association) -> Vec<u8> { start(a.config.port, a.config.port, a.my_tag) }
+
+/// An association with two channels that the peer has confirmed.
+priv fn with_channels() -> Association needs { rtc.crypto.Primitives } fails { rtc.crypto.Error, Refused } {
+    let a = Association.new(true, [1u8; 32], Config {})?
+    let b = Association.new(false, [2u8; 32], Config {})?
+    a.connect(1_000)
+    for _ in 0..2 { let _ = a.open(1_000, Settings {})? }
+    for _ in 0..6 {
+        while a.poll_transmit(1_000) is .Some(p) { let _ = b.handle_packet(1_000, p)? }
+        while b.poll_transmit(1_000) is .Some(p) { let _ = a.handle_packet(1_000, p)? }
+    }
+    while a.poll_event() is .Some(_) {}
+    assert a.is_up() && a.streams.len() == 2 && a.used == 0
+    a
+}
+
+test "SCTP: pieces in any order give whole messages, in order, without those that were given up" (seed: u64, mut t: std.Tape) {
+    provide { Weak } {
+        let a = with_channels()?
+        let first = plus(a.cum, 1)
+        let next = first
+        let numbers = [low16(a.streams[0].expected), low16(a.streams[1].expected)]
+        let cuts: Vec<Cut> = []
+        // The pieces to send: the message and the part.
+        let left: Vec<(u64, u64)> = []
+        for m in 0..1 + t.pick(12) {
+            let which = t.pick(2)
+            let ordered = t.pick(3) > 0
+            let given_up = t.pick(4) == 0
+            let count = 1 + t.pick(7)
+            let parts = [[m.to_u8(), i.to_u8(), 9].to_vec() for i in 0..count]
+            // At least one piece of a message that is given up never arrives.
+            let lost = t.pick(count)
+            for i in 0..count { if !given_up || i != lost && t.bool() { left.push((m, i)) } }
+            cuts.push(Cut { stream: a.streams[which].id, ordered, ssn: if ordered { numbers[which] } else { 0u16 }, tsn: next, parts, given_up })
+            if ordered { numbers[which] = plus16(numbers[which], 1) }
+            next = plus(next, count.to_u32())
+        }
+        let arrived: Vec<u32> = []
+        let got: Vec<(u16, Vec<u8>)> = []
+        let done = false
+        while !done {
+            // The last packet only says what was given up.
+            done = left.is_empty()
+            let p = packet_for(a)
+            for _ in 0..std.num.min(1 + t.pick(5), left.len()) {
+                let at = t.pick(left.len())
+                let (m, i) = left[at]
+                // Some arrive twice.
+                if t.pick(6) > 0 { let _ = try left.remove(at) }
+                let flags = (if i == 0 { FIRST } else { 0u8 }) | (if i + 1 == cuts[m].parts.len() { LAST } else { 0u8 }) | (if cuts[m].ordered { 0u8 } else { UNORDERED })
+                let tsn = plus(cuts[m].tsn, i.to_u32())
+                put_data(mut p, flags, Data { tsn, stream: cuts[m].stream, ssn: cuts[m].ssn, ppid: 53 }, cuts[m].parts[i])
+                arrived.push(tsn)
+            }
+            if done || t.pick(4) == 0 {
+                // What the peer can pass: everything up to a piece that is neither here nor given up.
+                let f = Forward { tsn: plus(first, 0xffff_ffff), skipped: [] }
+                for c in cuts {
+                    let whole = true
+                    for i in 0..c.parts.len() { if !c.given_up && !arrived.contains(plus(c.tsn, i.to_u32())) { whole = false } }
+                    if !whole { break }
+                    f.tsn = plus(c.tsn, c.parts.len().to_u32() - 1)
+                    if c.given_up && c.ordered { f.skipped.push(Skipped { stream: c.stream, ssn: c.ssn }) }
+                }
+                put_chunk(mut p, FORWARD_TSN, 0, encode_forward(f))
+            }
+            seal(mut p)
+            assert a.handle_packet(1_000, p)?
+            while a.poll_event() is .Some(e) { if e is .Message { channel, kind: _, data } { got.push((channel, data.clone())) } }
+            while a.poll_transmit(1_000) is .Some(_) {}
+            assert a.is_sound()
+        }
+        assert a.cum == plus(next, 0xffff_ffff) && a.ranges.is_empty() && a.held.is_empty()
+        assert a.used == 0 && a.pieces == 0
+        // Everything that was not given up came out once.
+        let wanted = 0u64
+        for c in cuts {
+            if c.given_up { continue }
+            wanted += 1
+            let whole: Vec<u8> = []
+            for part in c.parts { whole.push_bytes(part) }
+            let id = c.stream
+            assert got.count({ g => g.0 == id && g.1 == whole }) == 1
+        }
+        assert got.len() == wanted
+        // The ordered ones of a channel came out in the order of sending.
+        for id in [a.streams[0].id, a.streams[1].id] {
+            let order: Vec<u8> = []
+            for g in got { if g.0 == id && cuts[g.1[0].to_u64()].ordered { order.push(g.1[0]) } }
+            for i in 1..std.num.max(order.len(), 1) { assert order[i - 1] < order[i] }
+        }
+    }
+}

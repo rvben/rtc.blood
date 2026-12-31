@@ -45,7 +45,7 @@ priv fn pattern(len: u64) -> Vec<u8> {
 }
 
 /// What must hold after every call, once the events are taken out.
-priv fn Association.is_sound(a: Association) -> bool {
+fn Association.is_sound(a: Association) -> bool {
     let flight = 0u64
     let lost = 0u64
     for o in a.sent {
@@ -53,21 +53,33 @@ priv fn Association.is_sound(a: Association) -> bool {
         if o.state == .Lost { lost += 1 }
     }
     let used = 0u64
-    for h in a.held { used += h.bytes.len() }
-    let pieces = a.held.len()
+    let pieces = 0u64
+    let runs = a.held.len() <= 2 * a.ranges.len() + 1
+    let before: Option<u32> = .None
+    for r in a.held {
+        used += r.size
+        pieces += r.parts.len()
+        // A run lacks its start or its end, and what it lacks has not arrived.
+        let headless = r.flags & FIRST == 0
+        let endless = r.flags & LAST == 0
+        if !headless && !endless || headless && a.has_tsn(plus(r.data.tsn, 0xffff_ffff)) || endless && a.has_tsn(plus(r.to, 1)) { runs = false }
+        if ahead(r.data.tsn, r.to).to_u64() + 1 != r.parts.len() { runs = false }
+        if before is .Some(b) { if !is_after(r.data.tsn, b) { runs = false } }
+        before = .Some(r.to)
+    }
     let queued = 0u64
     let last: Option<u16> = .None
     let sorted = true
     for s in a.streams {
         queued += s.queued
         pieces += s.waiting.len()
-        for w in s.waiting { used += w.bytes.len() }
+        s.waiting.for_each({ _, w => used += w.bytes.len() })
         if last is .Some(l) { if l >= s.id { sorted = false } }
         last = .Some(s.id)
     }
     let timed = a.flight == 0 && a.lost == 0 || a.retransmit is .Some(_)
     let counted = a.ended || ahead(a.acked, a.next_tsn).to_u64() == a.sent.len() + 1 || !a.is_up()
-    flight == a.flight && lost == a.lost && used == a.used && pieces == a.pieces && queued == a.queued && sorted && timed && counted
+    flight == a.flight && lost == a.lost && used == a.used && pieces == a.pieces && queued == a.queued && sorted && runs && timed && counted
 }
 
 priv fn drain(mut a: Association, now: u64) -> Vec<Vec<u8>> {

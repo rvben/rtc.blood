@@ -1,0 +1,268 @@
+/// What one call may cost. A step is counted by the compiler, so the limits do not depend on the machine.
+namespace rtc.sctp
+
+/// The time of all calls. Nothing here waits.
+priv const NOW: u64 = 1_000
+
+/// Takes a packet with data. It costs at most this much whatever the peer sent before.
+@budget(max_steps: 3_000_000)
+priv fn receive(mut a: Association, p: Vec<u8>) needs { rtc.crypto.Primitives } { let _ = try a.handle_packet(NOW, p) }
+
+// These look at each chunk on the way, but only a few times.
+
+@budget(max_steps: 6_000_000)
+priv fn acknowledge(mut a: Association, p: Vec<u8>) needs { rtc.crypto.Primitives } { let _ = try a.handle_packet(NOW, p) }
+
+@budget(max_steps: 12_000_000)
+priv fn wait(mut a: Association, now: u64) needs { rtc.crypto.Primitives } { a.handle_timeout(now) }
+
+@budget(max_steps: 12_000_000)
+priv fn transmit(mut a: Association, now: u64) -> Option<Vec<u8>> needs { rtc.crypto.Primitives } { a.poll_transmit(now) }
+
+/// Takes out all that waits to be sent or read.
+priv fn empty(mut a: Association) needs { rtc.crypto.Primitives } {
+    while a.poll_transmit(NOW) is .Some(_) {}
+    while a.poll_event() is .Some(_) {}
+}
+
+priv fn connected() -> Association needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let a = Association.new(true, [1u8; 32], Config {})?
+    let b = Association.new(false, [2u8; 32], Config {})?
+    a.connect(NOW)
+    for _ in 0..6 {
+        while a.poll_transmit(NOW) is .Some(p) { let _ = b.handle_packet(NOW, p)? }
+        while b.poll_transmit(NOW) is .Some(p) { let _ = a.handle_packet(NOW, p)? }
+    }
+    assert a.is_up()
+    a
+}
+
+/// As many chunks as fit in a packet.
+priv const FULL: u64 = 57
+
+/// Gives packets full of small pieces to `a`. `make` tells the flags and the data of the piece with a number.
+priv fn feed(mut a: Association, packets: u64, make: |u64| -> (u8, Data)) needs { rtc.crypto.Primitives } {
+    for n in 0..packets {
+        let p = start(a.config.port, a.config.port, a.my_tag)
+        for i in 0..FULL {
+            let (flags, data) = make(n * FULL + i)
+            put_data(mut p, flags, data, [7u8])
+        }
+        seal(mut p)
+        receive(mut a, p)
+        empty(mut a)
+    }
+}
+
+/// The TSN that comes `n` after the first that `a` expects.
+priv fn at(first: u32, n: u64) -> u32 { plus(first, n.to_u32()) }
+
+test "SCTP: a message in many pieces costs little for each piece" {
+    provide { Weak } {
+        // In order, and after a hole.
+        for skipped in 0..2u64 {
+            let a = connected()?
+            let first = plus(a.cum, 1)
+            feed(mut a, 280, { n => (if n == 0 && skipped == 0 { FIRST } else { 0u8 }, Data { tsn: at(first, n + skipped), stream: 0, ssn: 0, ppid: 53 }) })
+            assert a.is_up() && a.pieces == 280 * FULL
+        }
+    }
+}
+
+test "SCTP: pieces that belong to nothing cost little next to many that wait" {
+    provide { Weak } {
+        let a = connected()?
+        let first = plus(a.cum, 1)
+        // 250 messages without an end, with a hole before each.
+        feed(mut a, 250, { n => (if n % FULL == 0 { FIRST } else { 0u8 }, Data { tsn: at(first, n + n / FULL + 1), stream: 0, ssn: (n / FULL).to_u16(), ppid: 53 }) })
+        assert a.is_up() && a.ranges.len() == 250 && a.pieces == 250 * FULL
+        // Pieces from the middle of messages, each on another stream than its neighbours.
+        let next = 251 * (FULL + 1)
+        feed(mut a, 20, { n => (0u8, Data { tsn: at(first, next + n), stream: (1 + n % 2).to_u16(), ssn: 0, ppid: 53 }) })
+        assert a.is_up() && a.pieces <= 250 * FULL + 1
+    }
+}
+
+test "SCTP: ordered messages that wait for others cost little" {
+    provide { Weak } {
+        let a = connected()?
+        let first = plus(a.cum, 1)
+        // The last one first.
+        let all = 280 * FULL
+        feed(mut a, 280, { n => (FIRST | LAST, Data { tsn: at(first, n), stream: 0, ssn: (all - n).to_u16(), ppid: 53 }) })
+        assert a.is_up() && a.pieces == all
+        let b = connected()?
+        first = plus(b.cum, 1)
+        // Every second one first, then the others.
+        feed(mut b, 280, { n => (FIRST | LAST, Data { tsn: at(first, n), stream: 0, ssn: (2 * n + 1).to_u16(), ppid: 53 }) })
+        assert b.pieces == all
+        feed(mut b, 280, { n => (FIRST | LAST, Data { tsn: at(first, all + n), stream: 0, ssn: (2 * n).to_u16(), ppid: 53 }) })
+        assert b.is_up() && b.pieces == 0
+    }
+}
+
+test "SCTP: data on too many streams without a channel ends the association" {
+    provide { Weak } {
+        let a = connected()?
+        let first = plus(a.cum, 1)
+        // Up to the limit nothing happens.
+        feed(mut a, MAX_STRAYS / FULL, { n => (FIRST | LAST, Data { tsn: at(first, n), stream: (60_000 - n).to_u16(), ssn: 0, ppid: 53 }) })
+        let sent = MAX_STRAYS / FULL * FULL
+        assert a.is_up() && a.streams.len() == sent
+        for n in sent..MAX_STRAYS + 1 {
+            assert a.is_up()
+            let p = start(a.config.port, a.config.port, a.my_tag)
+            put_data(mut p, FIRST | LAST, Data { tsn: at(first, n), stream: (60_000 - n).to_u16(), ssn: 0, ppid: 53 }, [7u8])
+            seal(mut p)
+            receive(mut a, p)
+        }
+        assert !a.is_up() && a.ended
+        let why: Option<Reason> = .None
+        while a.poll_event() is .Some(e) { if e is .Ended { reason } { why = .Some(reason) } }
+        assert why is .Some(.Violation)
+    }
+}
+
+test "SCTP: a packet full of acknowledgements costs little while much is on the way" {
+    provide { Weak } {
+        let a = connected()?
+        let c = a.open(NOW, Settings {})?
+        // As after a long time without loss.
+        a.cwnd = 1_048_576
+        a.peer_window = 1_048_576
+        for _ in 0..16_000 { a.send(NOW, c, .Binary, [7u8])? }
+        for _ in 0..400 {
+            a.burst = 4
+            empty(mut a)
+        }
+        assert a.sent.len() == 16_001
+        let p = start(a.config.port, a.config.port, a.my_tag)
+        for i in 0..55u32 { put_chunk(mut p, SACK, 0, encode_sack(Sack { tsn: a.acked, window: 1_000_000, gaps: [Gap { from: 15_000 + i, to: 15_000 + i }], duplicates: [] })) }
+        seal(mut p)
+        acknowledge(mut a, p)
+        assert a.is_up()
+    }
+}
+
+test "SCTP: giving up many messages at once costs little" {
+    provide { Weak } {
+        let a = connected()?
+        let c = a.open(NOW, Settings { ordered: false, reliability: .Retransmits { count: 0 } })?
+        let d = a.open(NOW, Settings { ordered: false, reliability: .Lifetime { ms: 3000 } })?
+        for which in [c, d] {
+            a.cwnd = 1_048_576
+            a.peer_window = 1_048_576
+            for _ in 0..8_000 { a.send(NOW, which, .Binary, [7u8])? }
+            for _ in 0..400 {
+                a.burst = 4
+                empty(mut a)
+            }
+        }
+        assert a.sent.len() == 16_002
+        let now = a.deadline() ?? 0
+        wait(mut a, now)
+        // The first kind at the timeout, the other once its time is over.
+        let _ = transmit(mut a, now + 5_000_000)
+        assert a.is_up() && a.sent.len() == 16_002
+    }
+}
+
+// These come in the largest packets that DTLS takes.
+
+test "SCTP: a packet full of shutdowns costs little while much is on the way" {
+    provide { Weak } {
+        let a = connected()?
+        let c = a.open(NOW, Settings {})?
+        a.cwnd = 1_048_576
+        a.peer_window = 1_048_576
+        for _ in 0..16_000 { a.send(NOW, c, .Binary, [7u8])? }
+        for _ in 0..400 {
+            a.burst = 4
+            empty(mut a)
+        }
+        assert a.sent.len() == 16_001
+        let p = start(a.config.port, a.config.port, a.my_tag)
+        for i in 0..2_000u32 {
+            let value: Vec<u8> = []
+            value.push_u32_be(plus(a.acked, i + 1))
+            put_chunk(mut p, SHUTDOWN, 0, value)
+        }
+        seal(mut p)
+        acknowledge(mut a, p)
+        assert a.state == .ShutdownReceived && a.sent.len() == 14_001
+    }
+}
+
+test "SCTP: a packet full of resets costs little with many streams" {
+    provide { Weak } {
+        let a = connected()?
+        let first = plus(a.cum, 1)
+        for n in 0..1_024u32 {
+            let p = start(a.config.port, a.config.port, a.my_tag)
+            put_data(mut p, FIRST | LAST, Data { tsn: plus(first, n), stream: (1 + 2 * n).to_u16(), ssn: 0, ppid: 50 }, encode_open(Settings {}))
+            seal(mut p)
+            receive(mut a, p)
+            empty(mut a)
+        }
+        assert a.streams.len() == 1_024
+        let request = a.peer_request
+        let p = start(a.config.port, a.config.port, a.my_tag)
+        for i in 0..800u32 { put_chunk(mut p, RE_CONFIG, 0, encode_outgoing_reset(plus(request, i), 0, a.cum, [])) }
+        seal(mut p)
+        acknowledge(mut a, p)
+        // The first one counts. The others came before its answer.
+        assert a.is_up() && a.peer_request == plus(request, 1) && a.streams.all({ s => s.phase == .Closing })
+    }
+}
+
+test "SCTP: data costs little while a reset of many streams waits" {
+    provide { Weak } {
+        let a = connected()?
+        let p = start(a.config.port, a.config.port, a.my_tag)
+        let value: Vec<u8> = []
+        value.push_u32_be(a.peer_request)
+        value.push_u32_be(0)
+        value.push_u32_be(plus(a.cum, 1))
+        // The highest first.
+        for n in 0..8_000u16 { value.push_u16_be(8_000 - n) }
+        let parameter: Vec<u8> = []
+        put_parameter(mut parameter, 13, value)
+        put_chunk(mut p, RE_CONFIG, 0, parameter)
+        seal(mut p)
+        acknowledge(mut a, p)
+        assert a.deferred.len() == 1
+        let q = start(a.config.port, a.config.port, a.my_tag)
+        for i in 0..800u32 { put_data(mut q, FIRST | LAST | UNORDERED, Data { tsn: plus(a.cum, 2 + i), stream: if i % 4 == 0 { 0 } else { 8_000 }, ssn: 0, ppid: 53 }, [7u8]) }
+        seal(mut q)
+        acknowledge(mut a, q)
+        // Stream 8000 waits for its reset, stream 0 does not.
+        assert a.is_up() && a.ranges.len() == 200
+    }
+}
+
+test "SCTP: a stream gives its memory back once little or nothing waits on it" {
+    provide { Weak } {
+        let a = connected()?
+        // Whether the messages are delivered or dropped with a reset, and whether one far ahead goes on waiting.
+        for (dropped, left) in [(false, false), (true, false), (false, true)] {
+            let needed: Vec<u64> = []
+            for _ in 0..3 {
+                let first = plus(a.cum, 1)
+                let next = low16(if a.find_stream(0) is .Some(i) { a.streams[i].expected } else { 0 })
+                let before = std.perf.heap_bytes()
+                feed(mut a, 280, { n => (FIRST | LAST, Data { tsn: at(first, n), stream: 0, ssn: next + (n + 1).to_u16(), ppid: 53 }) })
+                needed.push(std.perf.heap_bytes() - before)
+                assert a.pieces == 280 * FULL
+                let p = start(a.config.port, a.config.port, a.my_tag)
+                if left { put_data(mut p, FIRST | LAST, Data { tsn: plus(a.cum, 2), stream: 0, ssn: next + 20_000, ppid: 53 }, [7u8]) }
+                if dropped { put_chunk(mut p, RE_CONFIG, 0, encode_outgoing_reset(a.peer_request, 0, a.cum, [0])) } else { put_data(mut p, FIRST | LAST, Data { tsn: plus(a.cum, 1), stream: 0, ssn: next, ppid: 53 }, [7u8]) }
+                seal(mut p)
+                let _ = a.handle_packet(NOW, p)?
+                empty(mut a)
+                assert a.is_up() && a.pieces == if left { 1 } else { 0 }
+            }
+            // A map that kept its memory would need none for the later rounds.
+            assert needed[2] * 10 >= needed[0] * 9
+        }
+    }
+}

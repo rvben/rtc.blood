@@ -44,7 +44,8 @@ pub enum Reason {
     Cancelled
     /// The peer does not answer.
     TimedOut
-    /// The peer broke the protocol, or sent a message larger than `max_message`.
+    /// The peer broke the protocol, sent a message larger than `max_message`, or sent data on too many
+    /// streams without opening a channel.
     Violation
 }
 
@@ -147,7 +148,8 @@ pub struct Association {
     cum: u32
     ranges: Vec<Range>
     duplicates: Vec<u32>
-    held: Vec<Held>
+    /// Sorted by TSN.
+    held: Vec<Run>
     /// Bytes and pieces in `held`, in `waiting` of the streams and in `events`.
     used: u64
     pieces: u64
@@ -170,6 +172,8 @@ pub struct Association {
     /// The peer said "in progress", so that silence is not an error.
     reset_quiet: bool
     deferred: Vec<Deferred>
+    /// The packet that is being handled already asked for a reset.
+    reset_seen: bool
 }
 
 const HOUR: u64 = 3_600_000_000
@@ -205,7 +209,7 @@ pub fn Association.new(client: bool, seed: [u8; 32], move config: Config) -> Ass
         errors: 0, last_send: 0, probe: .None, probe_now: false, advance: 0, forward_now: false, forward_at: 0
         current: [], message_id: 0, turn: 0, queued: 0
         cum: 0, ranges: [], duplicates: [], held: [], used: 0, pieces: 0, advertised: 0, ack_due: .None, ack_now: false, unacked: 0, data_seen: false
-        streams: [], my_request: 0, peer_request: 0, peer_result: 0, request: [], reset_timer: .None, reset_wait: 0, reset_quiet: false, deferred: []
+        streams: [], my_request: 0, peer_request: 0, peer_result: 0, request: [], reset_timer: .None, reset_wait: 0, reset_quiet: false, deferred: [], reset_seen: false
     }
 }
 
@@ -347,7 +351,7 @@ fn Association.end(mut a: Association, reason: Reason) {
     a.closing = .None
     a.guard = .None
     a.clear_transfer()
-    for id in a.streams.map({ s => s.id }) { a.forget(id) }
+    a.forget_all()
     a.events.push_back(.Ended { reason })
 }
 
@@ -370,8 +374,11 @@ priv fn Association.clear_transfer(mut a: Association) {
     a.ranges.clear()
     a.duplicates.clear()
     let bytes = 0u64
-    for h in a.held { bytes += h.bytes.len() }
-    let pieces = a.held.len()
+    let pieces = 0u64
+    for r in a.held {
+        bytes += r.size
+        pieces += r.parts.len()
+    }
     a.held.clear()
     a.release(bytes, pieces)
     a.ack_due = .None
@@ -569,7 +576,7 @@ priv fn Association.handle_cookie(mut a: Association, now: u64, tag: u32, value:
         a.clear_transfer()
         a.closing = .None
         a.guard = .None
-        for id in a.streams.map({ s => s.id }) { a.forget(id) }
+        a.forget_all()
         a.adopt(c)
         a.events.push_back(.Restarted)
         a.establish(now)
@@ -619,6 +626,7 @@ pub fn Association.handle_packet(mut a: Association, now: u64, packet: [u8]) -> 
     let .Ok(p) = try decode(packet) else { return false }
     if p.source != a.config.port || p.destination != a.config.port { return false }
     a.burst = BURST
+    a.reset_seen = false
     let first = p.chunks[0]
     if first.kind == INIT {
         if p.tag != 0 || p.chunks.len() != 1 { return false }
@@ -653,10 +661,18 @@ pub fn Association.handle_packet(mut a: Association, now: u64, packet: [u8]) -> 
         return false
     }
     if p.tag != a.my_tag { return false }
+    // Each acknowledgement covers all that the earlier ones do and looks at everything on the way, so the
+    // last one of a packet speaks for all. A SHUTDOWN is one too.
+    let (sack, shutdown) = (0u64, 0u64)
+    for i in begin..p.chunks.len() {
+        if p.chunks[i].kind == SACK { sack = i }
+        if p.chunks[i].kind == SHUTDOWN { shutdown = i }
+    }
     let data = false
     for i in begin..p.chunks.len() {
         if a.ended { return true }
         let c = p.chunks[i]
+        if (c.kind == SACK && i != sack) || (c.kind == SHUTDOWN && i != shutdown) { continue }
         if c.kind == DATA || c.kind == FORWARD_TSN { data = true }
         if !a.handle_chunk(now, c, packet[c.from..c.to]) { break }
     }

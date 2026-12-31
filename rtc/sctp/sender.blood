@@ -109,12 +109,13 @@ priv fn Association.starts_timer(mut a: Association, now: u64) {
 /// Adds chunks to send again, oldest first.
 priv fn Association.add_lost(mut a: Association, now: u64, mut body: Vec<u8>, room: u64) {
     if a.lost == 0 || a.flight >= a.cwnd && a.flight > 0 && !a.rescue { return }
+    let gave_up = false
     let i = 0u64
     while i < a.sent.len() && a.lost > 0 {
         if a.sent[i].state == .Lost {
             if a.peer_forward && is_due(a.sent[i].expires, now) {
                 a.abandon(a.sent[i].message)
-                a.update_forward(now)
+                gave_up = true
                 continue
             }
             let len = a.sent[i].bytes.len()
@@ -132,6 +133,7 @@ priv fn Association.add_lost(mut a: Association, now: u64, mut body: Vec<u8>, ro
         }
         i += 1
     }
+    if gave_up { a.update_forward(now) }
     if !body.is_empty() { a.rescue = false }
 }
 
@@ -431,8 +433,16 @@ priv fn Association.lose(mut a: Association, i: u64, now: u64) {
 
 /// Gives up on a message: on every fragment that has a TSN and on the rest that has none.
 priv fn Association.abandon(mut a: Association, message: u64) {
-    for i in 0..a.sent.len() {
-        if a.sent[i].message != message || a.sent[i].state == .Abandoned { continue }
+    // The numbers of the messages in `sent` only go up.
+    let low = 0u64
+    let high = a.sent.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if a.sent[middle].message < message { low = middle + 1 } else { high = middle }
+    }
+    for i in low..a.sent.len() {
+        if a.sent[i].message != message { break }
+        if a.sent[i].state == .Abandoned { continue }
         if a.sent[i].state == .Flying { a.flight -= a.sent[i].bytes.len() }
         if a.sent[i].state == .Lost { a.lost -= 1 }
         a.sent[i].state = .Abandoned

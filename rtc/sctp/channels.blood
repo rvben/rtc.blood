@@ -42,9 +42,12 @@ struct Stream {
     served: u64
     /// The next sequence number to send.
     ssn: u16
-    /// The next sequence number to deliver, and complete messages beyond it.
-    expected: u16
-    waiting: Vec<Whole>
+    /// The place of the next message to deliver, counted from 0. Its low 16 bits are the sequence number.
+    expected: u64
+    /// Complete messages beyond it, by place.
+    waiting: std.BTreeMap<u64, Whole>
+    /// The most that `waiting` ever held. It keeps the memory for that many.
+    waited: u64
     reset_out: Reset
     /// The peer has reset its stream.
     reset_in: bool
@@ -53,7 +56,7 @@ struct Stream {
 /// The own reset request that has no final answer.
 struct ResetRequest { number: u32, streams: Vec<u16>, value: Vec<u8> }
 
-/// A reset by the peer that waits for data sent before it.
+/// A reset by the peer that waits for data sent before it. The streams are sorted.
 struct Deferred { tsn: u32, streams: Vec<u16> }
 
 @derive(Copy, Eq, Show)
@@ -93,7 +96,7 @@ fn Association.stream_at(mut a: Association, id: u16) -> u64 {
     if i < a.streams.len() && a.streams[i].id == id { return i }
     let _ = try a.streams.insert(i, Stream {
         id, phase: .Idle, settings: Settings {}, announced: false, acked: false
-        queue: std.VecDeque.new<Queued>(), queued: 0, taken: 0, low: 0, served: 0, ssn: 0, expected: 0, waiting: []
+        queue: std.VecDeque.new<Queued>(), queued: 0, taken: 0, low: 0, served: 0, ssn: 0, expected: 0, waiting: std.BTreeMap.new<u64, Whole>(), waited: 0
         reset_out: .None, reset_in: false
     })
     i
@@ -102,12 +105,22 @@ fn Association.stream_at(mut a: Association, id: u16) -> u64 {
 /// Removes a stream with everything that waits on it, and reports the end of its channel.
 fn Association.forget(mut a: Association, id: u16) {
     let i = a.find_stream(id) ?? return
+    a.leave(i)
+    let _ = try a.streams.remove(i)
+}
+
+fn Association.forget_all(mut a: Association) {
+    for i in 0..a.streams.len() { a.leave(i) }
+    a.streams.clear()
+}
+
+/// Drops what a stream holds, before the stream itself goes.
+priv fn Association.leave(mut a: Association, i: u64) {
     a.drop_queue(i)
     // The rest of a message that was given up with the association.
     a.queued -= std.num.min(a.streams[i].queued, a.queued)
     a.drop_waiting(i)
-    if a.streams[i].announced { a.events.push_back(.Closed { channel: id }) }
-    let _ = try a.streams.remove(i)
+    if a.streams[i].announced { a.events.push_back(.Closed { channel: a.streams[i].id }) }
 }
 
 /// Drops the messages of a stream that have not started. One that has is still sent to its end, and
@@ -123,9 +136,13 @@ priv fn Association.drop_queue(mut a: Association, i: u64) {
 
 priv fn Association.drop_waiting(mut a: Association, i: u64) {
     let bytes = 0u64
-    for w in a.streams[i].waiting { bytes += w.bytes.len() }
-    let pieces = a.streams[i].waiting.len()
-    a.streams[i].waiting.clear()
+    let pieces = 0u64
+    let all = std.mem.replace(mut a.streams[i].waiting, std.BTreeMap.new())
+    a.streams[i].waited = 0
+    while all.pop_first() is .Some((_, w)) {
+        bytes += w.bytes.len()
+        pieces += 1
+    }
     a.release(bytes, pieces)
 }
 
@@ -413,8 +430,15 @@ priv fn Association.handle_unsupported(mut a: Association, request: u32) {
 /// RFC 6525 section 5.2.2. The peer resets its streams once everything before `tsn` is here.
 priv fn Association.handle_reset(mut a: Association, request: u32, tsn: u32, streams: Vec<u16>) {
     if !a.is_next_request(request) { return }
+    // There must not be more than one request in flight (section 5.1.1), and one can go through all streams.
+    if a.reset_seen { return }
+    a.reset_seen = true
     if is_after(tsn, a.cum) {
-        if a.deferred.is_empty() { a.deferred.push(Deferred { tsn, streams: streams.clone() }) }
+        if a.deferred.is_empty() {
+            let sorted = streams.clone()
+            sorted.sort()
+            a.deferred.push(Deferred { tsn, streams: sorted })
+        }
         a.answer_reset(request, RESET_IN_PROGRESS)
         return
     }
