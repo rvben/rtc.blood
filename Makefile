@@ -11,7 +11,14 @@ export CARGO_TARGET_DIR := $(CURDIR)/.build/rust
 
 .PHONY: check lint pure test fuzz seeds example outside installed interop-build str0m chrome firefox safari deny
 
+check: export BLOOD_NO_VERDICT_CACHE := 1
 check: pure lint test example
+
+.PHONY: test-cached
+test-cached: export BLOOD_DB = $(TEST_DB)
+test-cached:
+	@case "$$BLOOD_DB" in /*) ;; *) echo "set TEST_DB to an absolute path for this checkout" >&2; exit 2;; esac
+	$(MAKE) test
 
 # The library itself has no I/O, clock, randomness or native code.
 pure:

@@ -159,6 +159,10 @@ reads the frame numbers on both sides of the pause. A display callback can cover
 bytes to every parser and state machine. `make outside` uses the library from another project,
 and `make installed` does so with the commands above and the published version.
 
+For quick reruns, use `make test-cached TEST_DB="$HOME/.cache/blood$PWD/tests"`.
+Keep this database private to one trusted checkout at a stable path.
+Blood can reuse passing results for unchanged tests. `make check` runs the full suite.
+
 ## Try another compiler
 
 From the repository root, run the checks and [example](example/main.blood)
