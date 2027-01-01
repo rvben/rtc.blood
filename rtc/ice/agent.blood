@@ -750,8 +750,10 @@ priv fn Generation.cancel(mut g: Generation, path: Path) {
     for i in 0..g.requests.len() { if g.requests[i].path == path && !g.requests[i].consent && !g.requests[i].nominate { g.requests[i].cancel() } }
 }
 
-/// The working pair to send on: a nominated one first, then the best by priority.
+/// The working pair to send on: a nominated one first, then the best by priority. None after the nominated one lost
+/// consent: nobody asks for consent on the others, and the other side may be on any of them.
 priv fn Generation.best(g: Generation, now: u64) -> Option<u64> {
+    if g.failed { return .None }
     let working: Option<u64> = .None
     for i in 0..g.pairs.len() {
         let p = g.pairs[i]

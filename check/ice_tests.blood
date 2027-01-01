@@ -119,14 +119,27 @@ priv fn World.talk(mut w: World, times: u64) needs { rtc.crypto.Primitives } fai
 
 /// Hands `a` a check of the other side, from this address to `A1`, that chooses the pair.
 priv fn World.choose(mut w: World, from: str) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
-    let ours = w.a.local_credentials()
-    let m = rtc.stun.Writer.new(rtc.stun.Class.Request, rtc.stun.BINDING, [7u8; 12])
-    m.bytes(rtc.stun.USERNAME, std.bytes.of_str("${ours.ufrag}:${w.b.local_credentials().ufrag}"))
-    m.u32(rtc.stun.PRIORITY, 1)
+    let m = begin_check(w.a.local_credentials(), w.b.local_credentials())
     m.u64(rtc.stun.ICE_CONTROLLING, 0xffff_ffff_ffff_ffff)
     m.flag(rtc.stun.USE_CANDIDATE)
-    m.authenticate(std.bytes.of_str(ours.pwd))?
+    m.authenticate(std.bytes.of_str(w.a.local_credentials().pwd))?
     assert w.a.handle_packet(w.now, address(A1), address(from), m.finish())?
+}
+
+/// Hands `b` a check of the other side, which does not control, over the pair of these addresses.
+priv fn World.check(mut w: World, to: str, from: str) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let m = begin_check(w.b.local_credentials(), w.a.local_credentials())
+    m.u64(rtc.stun.ICE_CONTROLLED, 0)
+    m.authenticate(std.bytes.of_str(w.b.local_credentials().pwd))?
+    assert w.b.handle_packet(w.now, address(to), address(from), m.finish())?
+}
+
+/// The start of a check that `from` sends to `to`.
+priv fn begin_check(to: rtc.ice.Credentials, from: rtc.ice.Credentials) -> rtc.stun.Writer {
+    let m = rtc.stun.Writer.new(rtc.stun.Class.Request, rtc.stun.BINDING, [7u8; 12])
+    m.bytes(rtc.stun.USERNAME, std.bytes.of_str("${to.ufrag}:${from.ufrag}"))
+    m.u32(rtc.stun.PRIORITY, 1)
+    m
 }
 
 /// Runs both agents until `end`. Fails when an agent asks to be called without making progress.
@@ -527,6 +540,21 @@ test "ICE: consent keeps an idle path open and ends 30 seconds after a cut" {
         w.run(w.now + 60 * SECOND)?
         assert w.sent == silent
         assert w.a_events.len() == 2
+    }
+}
+
+test "ICE: consent that ends on the chosen path is lost, also when another path works" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = World.new(5, true, false)?
+        w.add_hosts()
+        w.introduce()
+        w.run(w.now + 20 * SECOND)?
+        assert w.b.path(w.now) == .Some(rtc.ice.Path { local: address(B1), remote: address(A1) })
+        w.dead = [address(A1), address(B1)]
+        // `b` checks this pair itself, and so has consent on it for longer than on the chosen one.
+        w.check(B2, A2)?
+        w.run(w.now + 32 * SECOND)?
+        assert w.b.path(w.now) is .None && w.b_events.len() > 0 && w.b_events[w.b_events.len() - 1] == rtc.ice.Event.ConsentLost
     }
 }
 
