@@ -121,7 +121,7 @@ priv struct Generation {
     remotes: Vec<Candidate>
     pairs: Vec<Pair>
     requests: Vec<Request>
-    /// When the next ordinary or triggered check may go out.
+    /// When the next check may go out, whether ordinary, triggered or a choice.
     next_check: u64
     next_consent: u64
     /// When both sides' credentials were known.
@@ -862,23 +862,25 @@ priv fn Generation.choice(g: Generation) -> Option<Choice> {
     for r in g.requests { if r.nominate && !r.cancelled { return .None } }
     if chosen {
         for i in 0..g.pairs.len() {
-            if g.pairs[i].state == PairState.Succeeded && !g.pairs[i].is_relayed() { return .Some(Choice { pair: i, due: 0 }) }
+            if g.pairs[i].state == PairState.Succeeded && !g.pairs[i].is_relayed() { return .Some(Choice { pair: i, due: g.next_check }) }
         }
         return .None
     }
     let since = g.first_success?
-    let due = 0u64
+    let due = g.next_check
     for i in 0..g.pairs.len() {
         let state = g.pairs[i].state
         if state == PairState.Succeeded { return .Some(Choice { pair: i, due }) }
-        if state != PairState.Failed { due = since + NOMINATION_PATIENCE }
+        if state != PairState.Failed { due = std.num.max(g.next_check, since + NOMINATION_PATIENCE) }
     }
     .None
 }
 
 priv fn Generation.nominate(mut g: Generation, ctx: Context, mut random: rtc.wire.Random, mut out: std.VecDeque<Transmit>) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
     if g.choice() is .Some(c) {
-        if c.due <= ctx.now { g.ask(ctx, g.pairs[c.pair].path(), true, false, mut random, mut out)? }
+        if c.due > ctx.now { return }
+        g.next_check = ctx.now + ctx.interval
+        g.ask(ctx, g.pairs[c.pair].path(), true, false, mut random, mut out)?
     }
 }
 

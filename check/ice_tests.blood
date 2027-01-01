@@ -12,6 +12,8 @@ priv struct World {
     loss: u64
     delay: u64
     jitter: u64
+    /// Addresses to and from which packets take 2 ms longer, or twice that when an address is in here twice.
+    far: Vec<std.sys.SocketAddr>
     /// Addresses that nothing reaches.
     dead: Vec<std.sys.SocketAddr>
     /// What a router makes of `A1`. The other side sees this address, and only packets to it reach `a`.
@@ -49,7 +51,7 @@ priv fn World.new(seed: u64, a_controls: bool, b_controls: bool) -> World needs 
     World {
         a: rtc.ice.Agent.new(a_controls, seed_of(seed, 1), 20_000)?
         b: rtc.ice.Agent.new(b_controls, seed_of(seed, 2), 20_000)?
-        now: 5 * SECOND, seed: seed % 0x7fff_ffff, loss: 0, delay: 10_000, jitter: 0, dead: [], outside: address(A1), cut: false, mute: false, air: [], sent: 0, checks: []
+        now: 5 * SECOND, seed: seed % 0x7fff_ffff, loss: 0, delay: 10_000, jitter: 0, far: [], dead: [], outside: address(A1), cut: false, mute: false, air: [], sent: 0, checks: []
         a_events: [], b_events: []
     }
 }
@@ -88,7 +90,9 @@ priv fn World.launch(mut w: World, to_b: bool, t: rtc.ice.Transmit) {
     if to_b && t.packet.len() > 1 && t.packet[0] == 0 && t.packet[1] == 1 { w.checks.push(w.now) }
     let lost = w.chance(100) < w.loss
     if lost || w.cut || (w.mute && to_b) || w.dead.contains(t.path.local) || w.dead.contains(t.path.remote) { return }
-    let at = w.now + w.delay + (if w.jitter > 0 { w.chance(w.jitter) } else { 0u64 })
+    let detour = 0u64
+    for x in w.far { if x == t.path.local || x == t.path.remote { detour += 2000 } }
+    let at = w.now + w.delay + detour + (if w.jitter > 0 { w.chance(w.jitter) } else { 0u64 })
     let path = t.path
     if to_b && path.local == address(A1) { path.local = w.outside }
     w.air.push(Flight { at, to_b, path, packet: t.packet.clone() })
@@ -263,6 +267,24 @@ test "ICE: many addresses on both sides leave room for one that a router made" {
             w.run(w.now + 10 * SECOND)?
             assert w.a.path(w.now) == .Some(rtc.ice.Path { local: address(A1), remote: address(B1) })
             assert w.b.path(w.now) == .Some(rtc.ice.Path { local: address(B1), remote: w.outside })
+        }
+    }
+}
+
+test "ICE: a check that chooses the path keeps to the pace of the others" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        // The best path answers soon, or so late that another one is chosen, which waited for it.
+        for (interval, late) in [(20_000u64, 0u64), (150_000, 110)] {
+            let w = World.new(7, true, false)?
+            w.a = rtc.ice.Agent.new(true, seed_of(7, 1), interval)?
+            w.far = [address(B1) for _ in 0..late]
+            w.add_hosts()
+            w.introduce()
+            w.run(w.now + 490_000)?
+            let chosen = if late == 0 { B1 } else { B2 }
+            assert w.agree() && w.a.path(w.now) == .Some(rtc.ice.Path { local: address(A1), remote: address(chosen) })
+            assert w.checks.len() > 2
+            for i in 1..w.checks.len() { assert w.checks[i] >= w.checks[i - 1] + interval }
         }
     }
 }
@@ -644,24 +666,23 @@ test "ICE: packets of the other side do not end the silence, because ours may st
 
 test "ICE: whoever is heard in time is not silent" {
     provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
-        let w = World.new(9, true, false)?
-        w.add_hosts()
-        w.introduce()
-        w.run(w.now + 100_000)?
-        w.mute = true
-        w.a.expects(w.now)
-        w.run(w.now + 1_500_000)?
-        w.say()?
-        w.run(w.now + 2 * SECOND)?
-        assert w.a_events.len() == 1
-        // From the next packet on it counts again.
-        w.a.expects(w.now)
-        w.run(w.now + 1_100_000)?
-        // A check of the other side is as good.
-        w.b.expects(w.now)
-        w.b.handle_timeout(w.now)?
-        w.run(w.now + 3 * SECOND)?
-        assert w.a_events.len() == 1
+        for seed in 0..20u64 {
+            let w = World.new(seed, true, false)?
+            w.add_hosts()
+            w.introduce()
+            w.run(w.now + 100_000)?
+            w.mute = true
+            w.a.expects(w.now)
+            w.run(w.now + 1_500_000)?
+            w.say()?
+            w.run(w.now + 2 * SECOND)?
+            assert w.a_events.len() == 1
+            // From the next packet on it counts again. A check of the other side, which waits as well, is as good.
+            w.a.expects(w.now)
+            w.b.expects(w.now)
+            w.run(w.now + 2_500_000)?
+            assert w.a_events.len() == 1
+        }
     }
 }
 
