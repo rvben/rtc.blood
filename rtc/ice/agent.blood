@@ -69,6 +69,16 @@ priv struct Pair {
     /// Consent ends here, 30 seconds after the last answer. 0 before the first.
     consent_until: u64
     rtt: Option<u64>
+    /// The shortest of its round trips.
+    quickest: Option<u64>
+    /// How many trials it has had, see `try_out`. Those as the chosen pair do not count.
+    trials: u64
+    /// How many of them were answered.
+    answered: u64
+    /// It has no trial before this.
+    next_trial: u64
+    /// Whether we picked it. That happens once: the other side may not go along, or may have left it.
+    picked: bool
 }
 
 /// A request that waits for its answer.
@@ -101,6 +111,7 @@ priv fn Request.cancel(mut r: Request) {
 @derive(Copy)
 priv struct Elsewhere {
     path: Path
+    /// The first data from there, or the first check as long as there is no data.
     since: u64
     last: u64
     /// Whether protected packets came from there, and not only checks.
@@ -121,7 +132,7 @@ priv struct Generation {
     remotes: Vec<Candidate>
     pairs: Vec<Pair>
     requests: Vec<Request>
-    /// When the next check may go out, whether ordinary, triggered or a choice.
+    /// When the next check may go out, whether ordinary, triggered, a trial or a choice.
     next_check: u64
     next_consent: u64
     /// When both sides' credentials were known.
@@ -177,6 +188,10 @@ priv const CONSENT_LIFETIME: u64 = 30_000_000
 priv const CONSENT_INTERVAL: u64 = 5_000_000
 /// How long the controlling side waits for a better pair after the first one works.
 priv const NOMINATION_PATIENCE: u64 = 200_000
+/// How many trials a better pair gets that works only after another one is chosen, and the time between two of them:
+/// losses often come in bursts, and trials close together could all miss one.
+priv const TRIALS: u64 = 5
+priv const TRIAL_PAUSE: u64 = 100_000
 /// How often the direct pairs are tried again while packets go through a relay.
 priv const DIRECT_RETRY: u64 = 30_000_000
 /// Shortest time before giving up: one check that is never answered (RFC 8863 section 4).
@@ -187,6 +202,8 @@ priv const MOVED: u64 = 500_000
 /// The same when only checks come from there. Anyone can repeat a check, and an idle path shows life only
 /// every 4 to 6 seconds.
 priv const MOVED_IDLE: u64 = 7_500_000
+/// Taken for a round trip whose time is unknown, because the only answer came after a second copy of its request.
+priv const LONG_TRIP: u64 = 2 * MIN_RTO
 /// How long an answer may take before a check asks for one, and how long the answer to that check may take before
 /// the path counts as silent: this many round trips, within these limits. Receivers of media answer several times
 /// each second.
@@ -392,7 +409,7 @@ priv fn Generation.is_proven(g: Generation, path: Path) -> bool { g.pairs.any({ 
 pub fn Agent.heard(mut a: Agent, now: u64, path: Path, arrival: rtc.wire.Arrival) {
     if arrival == rtc.wire.Arrival.Unproven { return }
     let moved = a.current.notice(now, path, arrival == rtc.wire.Arrival.Fresh, true, a.controlling)
-    for g in mut a.previous { let _ = g.sees(now, path) }
+    for g in mut a.previous { let _ = g.sees(now, path, true, a.controlling) }
     if moved { a.settle(now) }
 }
 
@@ -415,7 +432,7 @@ priv fn Agent.handle_request(mut a: Agent, now: u64, path: Path, m: rtc.stun.Mes
         if (try m.check_integrity(packet, std.bytes.of_str(old))) is .Err(_) { return false }
         // Traffic still uses this generation: keep confirming, but start nothing new.
         a.answer(path, m, old, .None)?
-        let _ = a.previous[0].sees(now, path)
+        let _ = a.previous[0].sees(now, path, false, a.controlling)
         return true
     }
     if !a.current.is_addressed(name) { return false }
@@ -444,8 +461,8 @@ priv fn Agent.handle_request(mut a: Agent, now: u64, path: Path, m: rtc.stun.Mes
     let .Some(i) = known else { return true }
     a.current.pairs[i].proven = true
     let chosen = m.has(rtc.stun.USE_CANDIDATE) && !a.controlling
-    if a.current.pairs[i].state == PairState.Succeeded {
-        if chosen { a.current.settle_on(now, i) }
+    if a.current.pairs[i].is_usable(now) {
+        if chosen { a.current.settle_on(now, i, a.controlling) }
     } else {
         if chosen {
             for k in 0..a.current.pairs.len() { a.current.pairs[k].nominate_on_success = k == i }
@@ -485,10 +502,10 @@ priv fn Agent.switch_role(mut a: Agent, controlling: bool) {
 
 priv fn Agent.handle_answer(mut a: Agent, now: u64, path: Path, m: rtc.stun.Message, packet: [u8]) -> bool needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
     let conflict = m.class == rtc.stun.Class.Failure && m.error_code(packet) == .Some(487)
-    let outcome = a.current.accept(now, path, m, packet, mut a.random)?
+    let outcome = a.current.accept(now, path, m, packet, a.controlling, mut a.random)?
     if outcome is .None {
         if a.previous.is_empty() { return false }
-        return a.previous[0].accept(now, path, m, packet, mut a.random)? is .Some(_)
+        return a.previous[0].accept(now, path, m, packet, a.controlling, mut a.random)? is .Some(_)
     }
     if conflict {
         if outcome is .Some(request) {
@@ -537,7 +554,7 @@ priv fn Generation.add_pair(mut g: Generation, local: Candidate, remote: Candida
     if !compatible(local.base, remote.addr) { return }
     let pair = Pair {
         local, remote, state: PairState.Frozen, nominated: false, nominate_on_success: false, triggered: false, proven: false
-        consent_until: 0, rtt: .None
+        consent_until: 0, rtt: .None, quickest: .None, trials: 0, answered: 0, next_trial: 0, picked: false
     }
     if g.find(pair.path()) is .Some(_) { return }
     let class = pair.relays()
@@ -609,11 +626,34 @@ priv fn Pair.relays(p: Pair) -> u64 { (if p.local.kind == Kind.Relayed { 1u64 } 
 
 priv fn Pair.is_relayed(p: Pair) -> bool { p.relays() > 0 }
 
-/// Whether an ordinary check of pair `i` can still change anything: nothing is chosen yet, or it can
-/// replace a relayed pair by a direct one.
-priv fn Generation.is_wanted(g: Generation, i: u64) -> bool {
-    !g.is_nominated() || (g.on_relay() && !g.pairs[i].is_relayed())
+/// Whether packets may go over this pair: it works, and the other side still consents.
+priv fn Pair.is_usable(p: Pair, now: u64) -> bool { p.state == PairState.Succeeded && p.consent_until > now }
+
+/// Whether the other side answered over this pair within the time between two checks for consent.
+priv fn Pair.is_fresh(p: Pair, now: u64) -> bool { p.is_usable(now + CONSENT_LIFETIME - CONSENT_INTERVAL) }
+
+/// Whether this pair can replace the chosen one: both are direct and it ranks higher, or only it is direct.
+priv fn Pair.outranks(p: Pair, chosen: Pair, controlling: bool) -> bool {
+    !p.is_relayed() && (chosen.is_relayed() || p.priority(controlling) > chosen.priority(controlling))
 }
+
+/// Whether this pair is clearly quicker than the other.
+priv fn Pair.is_quicker(p: Pair, than: Pair) -> bool {
+    let (.Some(ours), .Some(theirs)) = (p.quickest, than.quickest) else { return false }
+    ours * 4 < theirs * 3
+}
+
+/// Whether an ordinary check of the pair can still change anything: nothing is chosen yet, or it can replace what is.
+priv fn Pair.is_wanted(p: Pair, chosen: Option<Pair>, controlling: bool) -> bool {
+    let .Some(c) = chosen else { return true }
+    p.outranks(c, controlling)
+}
+
+/// Whether the controlling side can pick this pair in place of the chosen one.
+priv fn Pair.is_rival(p: Pair, chosen: Pair) -> bool { p.state == PairState.Succeeded && !p.picked && p.outranks(chosen, true) }
+
+/// Whether this pair still has to show if it is quicker than the chosen one.
+priv fn Pair.is_on_trial(p: Pair, chosen: Pair) -> bool { p.trials < TRIALS && p.is_rival(chosen) }
 
 /// Checks pair `i` at the next opportunity, before all others.
 priv fn Generation.check_soon(mut g: Generation, now: u64, i: u64) {
@@ -631,31 +671,40 @@ priv fn Generation.check_soon(mut g: Generation, now: u64, i: u64) {
 /// new, and an answer from the new address. The silence on the old path keeps out who only copies packets,
 /// however fast.
 priv fn Generation.notice(mut g: Generation, now: u64, path: Path, fresh: bool, data: bool, controlling: bool) -> bool {
-    if g.sees(now, path) { return false }
+    if g.sees(now, path, data, controlling) { return false }
     let .Some(c) = g.chosen() else { return false }
     let chosen = g.pairs[c]
-    if !fresh || path.local != chosen.path().local { return false }
+    if !fresh { return false }
+    // Who chooses decides which of our own addresses to use. The other side goes along, but only to one that is known
+    // to work.
+    if path.local != chosen.path().local && (controlling || !g.pairs.any({ p => p.path() == path && p.is_usable(now) })) { return false }
     let e = g.elsewhere.unwrap_or(Elsewhere { path, since: now, last: now, data })
     if e.path != path {
         // One address at a time.
         if now < e.since + MOVED { return false }
         e = Elsewhere { path, since: now, last: now, data }
     }
+    // From the first data on, the other side has its time to come back. A check says nothing about that.
+    if data && !e.data { e.since = now }
     e.last = now
     e.data = e.data || data
     g.elsewhere = .Some(e)
     let .Some(i) = g.find_or_add(path, chosen.remote.priority, controlling) else { return false }
     let asked = g.pairs[i].triggered || g.requests.any({ r => r.path == path && !r.consent && !r.cancelled })
-    let known = g.pairs[i].state == PairState.Succeeded && g.pairs[i].consent_until > now + CONSENT_LIFETIME - CONSENT_INTERVAL
-    if !asked && !known { g.check_soon(now, i) }
-    g.follow(now)
+    // The other side takes each check on its own path for a sign that we are there. A path that works is therefore only
+    // asked again when its answer is needed, and that is at once when data comes from there.
+    let needed = data || !g.pairs[i].is_usable(now) || g.has_moved(controlling)
+    if needed && !asked && !g.pairs[i].is_fresh(now) { g.check_soon(now, i) }
+    g.follow(now, controlling)
 }
 
 /// Something of the other side arrived over `path`. Whether that is the chosen path.
-priv fn Generation.sees(mut g: Generation, now: u64, path: Path) -> bool {
+priv fn Generation.sees(mut g: Generation, now: u64, path: Path, data: bool, controlling: bool) -> bool {
     let .Some(c) = g.chosen() else { return false }
     if g.pairs[c].path() != path { return false }
-    g.hears(now)
+    // The side that chooses also checks paths that it does not use. It is where its data comes from.
+    let uses_another = !data && !controlling && g.elsewhere is .Some(e) && e.data && now < e.last + MOVED
+    if !uses_another { g.hears(now) }
     true
 }
 
@@ -664,15 +713,23 @@ priv fn Generation.sees(mut g: Generation, now: u64, path: Path) -> bool {
 priv fn Generation.hears(mut g: Generation, now: u64) {
     g.heard = now
     g.elsewhere = .None
-    if g.silent { return }
+    if !g.silent { g.calms() }
+}
+
+/// Nothing is left that the other side has to answer.
+priv fn Generation.calms(mut g: Generation) {
     g.asked = .None
     g.doubt = .None
 }
 
 /// The other side answered a check on the chosen path, which therefore works both ways.
-priv fn Generation.works(mut g: Generation, now: u64) {
+///
+/// To the side that does not choose, that is no sign that the other one is still there: an agent answers on every path.
+/// It goes by what the other side sends of its own accord, so that the two do not stay on different paths after a
+/// choice that got lost or came late.
+priv fn Generation.works(mut g: Generation, now: u64, controlling: bool) {
     g.silent = false
-    g.hears(now)
+    if controlling { g.hears(now) } else { g.calms() }
 }
 
 /// Asks for a sign of life when something went out that got no answer, and goes on asking until one comes.
@@ -713,33 +770,47 @@ priv fn Pair.patience(p: Pair) -> u64 {
     std.num.clamp(rtt * ANSWER_TRIPS, MIN_PATIENCE, MAX_PATIENCE)
 }
 
-/// Sends to the other address from now on when the other side has moved there, and gives whether it has.
-priv fn Generation.follow(mut g: Generation, now: u64) -> bool {
+/// Whether the other side has been somewhere else for long enough, without a sign of life on the chosen path.
+priv fn Generation.has_moved(g: Generation, controlling: bool) -> bool {
     let .Some(e) = g.elsewhere else { return false }
-    if e.last < g.heard + (if e.data { MOVED } else { MOVED_IDLE }) { return false }
+    if !e.data { return e.last >= g.heard + MOVED_IDLE }
+    // What went out before a choice was known still arrives for a round trip after it.
+    let trip = g.in_use().and_then({ move p => p.rtt }).unwrap_or(LONG_TRIP)
+    let patience = std.num.max(MOVED, trip * 2)
+    if !controlling { return e.last >= g.heard + patience }
+    // When the two sides send to each other on different paths, the one that chooses stays. So it waits until the other
+    // one has had its time, which may have measured a longer trip, and until what that sends then has arrived.
+    e.last >= std.num.max(g.heard, e.since) + patience * 3 / 2 + trip
+}
+
+/// Sends to the other address from now on when the other side has moved there, and gives whether it has.
+priv fn Generation.follow(mut g: Generation, now: u64, controlling: bool) -> bool {
+    if !g.has_moved(controlling) { return false }
+    let .Some(e) = g.elsewhere else { return false }
     let .Some(i) = g.find(e.path) else { return false }
-    if g.pairs[i].state != PairState.Succeeded || g.pairs[i].consent_until <= now { return false }
-    g.settle_on(now, i)
+    if !g.pairs[i].is_usable(now) { return false }
+    g.settle_on(now, i, controlling)
     // Addresses that the other side has left would fill the list in time.
     g.pairs.retain({ p => p.nominated || p.remote.kind != Kind.PeerReflexive })
     true
 }
 
-/// Marks a pair as chosen and stops testing the others, except direct ones when the choice is relayed.
-/// The last choice counts: the other side makes another one only after it gave up the first, or to
-/// leave a relay.
-priv fn Generation.settle_on(mut g: Generation, now: u64, i: u64) {
+/// Marks a pair as chosen and stops testing the others, except those that can still replace it.
+/// The last choice counts: the other side makes another one only after it gave up the first, or for a better one.
+priv fn Generation.settle_on(mut g: Generation, now: u64, i: u64, controlling: bool) {
     // A choice that comes again says nothing about our way out, which can be silent.
-    if !g.pairs[i].nominated { g.works(now) }
+    if !g.pairs[i].nominated {
+        g.silent = false
+        g.hears(now)
+    }
     for k in 0..g.pairs.len() {
         g.pairs[k].nominated = false
         g.pairs[k].nominate_on_success = false
     }
     g.pairs[i].nominated = true
-    let relayed = g.pairs[i].is_relayed()
     for k in 0..g.requests.len() {
         if g.requests[k].consent { continue }
-        if relayed && g.find(g.requests[k].path) is .Some(j) && !g.pairs[j].is_relayed() && !g.requests[k].nominate { continue }
+        if !g.requests[k].nominate && g.find(g.requests[k].path) is .Some(j) && g.pairs[j].outranks(g.pairs[i], controlling) { continue }
         g.requests[k].cancel()
     }
 }
@@ -757,7 +828,7 @@ priv fn Generation.best(g: Generation, now: u64) -> Option<u64> {
     let working: Option<u64> = .None
     for i in 0..g.pairs.len() {
         let p = g.pairs[i]
-        if p.state != PairState.Succeeded || p.consent_until <= now { continue }
+        if !p.is_usable(now) { continue }
         if p.nominated { return .Some(i) }
         if working is .None { working = .Some(i) }
     }
@@ -765,6 +836,8 @@ priv fn Generation.best(g: Generation, now: u64) -> Option<u64> {
 }
 
 priv fn Generation.chosen(g: Generation) -> Option<u64> { g.pairs.find_index({ p => p.nominated }) }
+
+priv fn Generation.in_use(g: Generation) -> Option<Pair> { g.pairs.find({ p => p.nominated }) }
 
 priv fn Generation.is_nominated(g: Generation) -> bool { g.chosen() is .Some(_) }
 
@@ -781,11 +854,10 @@ priv fn Generation.deadline(g: Generation, controlling: bool) -> Option<u64> {
     let .Some(started) = g.started else { return .None }
     let t: Option<u64> = .None
     let checks = false
-    let settled = g.is_nominated()
+    let chosen = g.in_use()
     let relayed = g.on_relay()
     for p in g.pairs {
-        let open = !settled || (relayed && !p.is_relayed())
-        if p.triggered || (open && (p.state == PairState.Waiting || p.state == PairState.Frozen)) { checks = true }
+        if p.triggered || ((p.state == PairState.Waiting || p.state == PairState.Frozen) && p.is_wanted(chosen, controlling)) { checks = true }
         if relayed && g.retry_direct > 0 && p.state == PairState.Failed && !p.is_relayed() { t = sooner(t, .Some(g.retry_direct)) }
         if p.state == PairState.Succeeded {
             t = sooner(t, .Some(p.consent_until))
@@ -793,7 +865,10 @@ priv fn Generation.deadline(g: Generation, controlling: bool) -> Option<u64> {
         }
     }
     if checks { t = sooner(t, .Some(g.next_check)) }
-    if controlling { if g.choice() is .Some(c) { t = sooner(t, .Some(c.due)) } }
+    if controlling {
+        if g.choice() is .Some(c) { t = sooner(t, .Some(c.due)) }
+        if g.trial() is .Some(c) { t = sooner(t, .Some(c.due)) }
+    }
     for r in g.requests { t = sooner(t, .Some(r.next)) }
     t = sooner(t, g.watch_at())
     if t is .None { t = .Some(started + FAILURE_PATIENCE) }
@@ -808,12 +883,14 @@ priv fn Generation.run(mut g: Generation, ctx: Context, mut random: rtc.wire.Ran
     g.watch(ctx, mut random, mut out)?
     g.retry(ctx.now)
     if ctx.now < g.next_check { return }
-    if g.next_pair() is .Some(i) {
+    if g.next_pair(ctx.controlling) is .Some(i) {
         g.next_check = ctx.now + ctx.interval
         g.pairs[i].triggered = false
         g.pairs[i].state = PairState.InProgress
         g.ask(ctx, g.pairs[i].path(), false, false, mut random, mut out)?
+        return
     }
+    if ctx.controlling { g.try_out(ctx, mut random, mut out)? }
 }
 
 /// A direct path may start to work later, such as when a firewall opens: while packets go through a
@@ -827,18 +904,21 @@ priv fn Generation.retry(mut g: Generation, now: u64) {
     if now < g.retry_direct { return }
     g.retry_direct = now + DIRECT_RETRY
     for i in 0..g.pairs.len() {
-        if g.pairs[i].state == PairState.Failed && !g.pairs[i].is_relayed() { g.pairs[i].state = PairState.Waiting }
+        if g.pairs[i].is_relayed() { continue }
+        g.pairs[i].picked = false
+        if g.pairs[i].state == PairState.Failed { g.pairs[i].state = PairState.Waiting }
     }
 }
 
 /// The pair to check now (RFC 8445 section 6.1.4.2): one that the other side checked, else the best
 /// waiting one, else the best frozen one whose foundation nobody else is testing.
-priv fn Generation.next_pair(g: Generation) -> Option<u64> {
+priv fn Generation.next_pair(g: Generation, controlling: bool) -> Option<u64> {
     for i in 0..g.pairs.len() { if g.pairs[i].triggered { return .Some(i) } }
-    for i in 0..g.pairs.len() { if g.pairs[i].state == PairState.Waiting && g.is_wanted(i) { return .Some(i) } }
+    let chosen = g.in_use()
+    for i in 0..g.pairs.len() { if g.pairs[i].state == PairState.Waiting && g.pairs[i].is_wanted(chosen, controlling) { return .Some(i) } }
     let fallback: Option<u64> = .None
     for i in 0..g.pairs.len() {
-        if g.pairs[i].state != PairState.Frozen || !g.is_wanted(i) { continue }
+        if g.pairs[i].state != PairState.Frozen || !g.pairs[i].is_wanted(chosen, controlling) { continue }
         if fallback is .None { fallback = .Some(i) }
         let busy = false
         for other in g.pairs {
@@ -855,14 +935,13 @@ priv struct Choice { pair: u64, due: u64 }
 
 /// The pair to nominate, for the controlling side, and when: the best one that works, at once if no
 /// better one is still being tested, else after a short wait. A direct pair that works replaces a
-/// chosen relayed one.
+/// chosen relayed one at once, and a chosen direct one when its trials show that it is quicker.
 priv fn Generation.choice(g: Generation) -> Option<Choice> {
-    let chosen = g.is_nominated()
-    if chosen && !g.on_relay() { return .None }
     for r in g.requests { if r.nominate && !r.cancelled { return .None } }
-    if chosen {
+    if g.in_use() is .Some(chosen) {
+        if !chosen.is_relayed() { return g.quicker(chosen) }
         for i in 0..g.pairs.len() {
-            if g.pairs[i].state == PairState.Succeeded && !g.pairs[i].is_relayed() { return .Some(Choice { pair: i, due: g.next_check }) }
+            if g.pairs[i].is_rival(chosen) { return .Some(Choice { pair: i, due: g.next_check }) }
         }
         return .None
     }
@@ -876,9 +955,59 @@ priv fn Generation.choice(g: Generation) -> Option<Choice> {
     .None
 }
 
+/// The quickest pair that ranks higher than the chosen one and is clearly quicker, once the trials are over. One that
+/// missed an answer loses packets, and is no better path however quick it is.
+///
+/// The rank alone is no reason to move: it says nothing about a tunnel between the same two machines, whose
+/// addresses can rank higher than those of the network below it.
+///
+/// RFC 8445 section 8.1.1 allows one choice, and lets the other side use the highest of several, which is the last one
+/// here as well. An agent that stays on the first path still gets what comes over the other.
+priv fn Generation.quicker(g: Generation, chosen: Pair) -> Option<Choice> {
+    let found: Option<u64> = .None
+    let due = g.next_check
+    for i in 0..g.pairs.len() {
+        let p = g.pairs[i]
+        if p.is_on_trial(chosen) { return .None }
+        // The last trial has had its time for an answer.
+        due = std.num.max(due, p.next_trial)
+        if !p.is_rival(chosen) || p.answered < TRIALS || !p.is_quicker(chosen) { continue }
+        if found is .Some(f) && g.pairs[f].quickest <= p.quickest { continue }
+        found = .Some(i)
+    }
+    .Some(Choice { pair: found?, due })
+}
+
+/// The pair whose trial is next, and when: the one that has waited longest. As long as another pair is on trial, the
+/// chosen one is tried as well, so that it has the same chances.
+priv fn Generation.trial(g: Generation) -> Option<Choice> {
+    let c = g.chosen()?
+    let next: Option<u64> = .None
+    for i in 0..g.pairs.len() {
+        if !g.pairs[i].is_on_trial(g.pairs[c]) { continue }
+        if next is .Some(n) && g.pairs[n].next_trial <= g.pairs[i].next_trial { continue }
+        next = .Some(i)
+    }
+    let first = next?
+    let pair = if g.pairs[c].next_trial <= g.pairs[first].next_trial { c } else { first }
+    .Some(Choice { pair, due: std.num.max(g.pairs[pair].next_trial, g.next_check) })
+}
+
+/// Measures the better pairs that work only after another one was chosen, such as a cable on which the first packet
+/// got lost.
+priv fn Generation.try_out(mut g: Generation, ctx: Context, mut random: rtc.wire.Random, mut out: std.VecDeque<Transmit>) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let .Some(c) = g.trial() else { return }
+    if c.due > ctx.now { return }
+    if !g.pairs[c.pair].nominated { g.pairs[c.pair].trials += 1 }
+    g.pairs[c.pair].next_trial = ctx.now + TRIAL_PAUSE
+    g.next_check = ctx.now + ctx.interval
+    g.ask(ctx, g.pairs[c.pair].path(), false, true, mut random, mut out)?
+}
+
 priv fn Generation.nominate(mut g: Generation, ctx: Context, mut random: rtc.wire.Random, mut out: std.VecDeque<Transmit>) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
     if g.choice() is .Some(c) {
         if c.due > ctx.now { return }
+        g.pairs[c.pair].picked = true
         g.next_check = ctx.now + ctx.interval
         g.ask(ctx, g.pairs[c.pair].path(), true, false, mut random, mut out)?
     }
@@ -969,7 +1098,7 @@ priv fn Generation.send(g: Generation, ctx: Context, r: Request, mut out: std.Ve
 }
 
 /// Applies the answer to one of our requests. `.None` when it is not one.
-priv fn Generation.accept(mut g: Generation, now: u64, path: Path, m: rtc.stun.Message, packet: [u8], mut random: rtc.wire.Random) -> Option<Request> needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+priv fn Generation.accept(mut g: Generation, now: u64, path: Path, m: rtc.stun.Message, packet: [u8], controlling: bool, mut random: rtc.wire.Random) -> Option<Request> needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
     let at: Option<u64> = .None
     for i in 0..g.requests.len() { if g.requests[i].id == m.transaction { at = .Some(i) } }
     let i = at?
@@ -997,18 +1126,23 @@ priv fn Generation.accept(mut g: Generation, now: u64, path: Path, m: rtc.stun.M
     // Consent counts from when the request was sent: the answer says nothing about later. After the
     // last copy of a request, that can be more than the whole lifetime after the first.
     g.pairs[p].consent_until = std.num.max(g.pairs[p].consent_until, r.last_sent + CONSENT_LIFETIME)
-    if r.sent == 1 { g.pairs[p].rtt = .Some(now - r.first_sent) }
+    if r.consent && !g.pairs[p].nominated { g.pairs[p].answered += 1 }
+    if r.sent == 1 {
+        let rtt = now - r.first_sent
+        g.pairs[p].rtt = .Some(rtt)
+        g.pairs[p].quickest = .Some(std.num.min(rtt, g.pairs[p].quickest.unwrap_or(rtt)))
+    }
     if g.first_success is .None {
         g.first_success = .Some(now)
         g.next_consent = now + consent_pause(mut random)?
     }
-    if r.nominate || g.pairs[p].nominate_on_success { g.settle_on(now, p) }
-    if g.pairs[p].nominated { g.works(now) }
+    if r.nominate || g.pairs[p].nominate_on_success { g.settle_on(now, p, controlling) }
+    if g.pairs[p].nominated { g.works(now, controlling) }
     let done = g.pairs[p]
     for k in 0..g.pairs.len() {
         if g.pairs[k].state == PairState.Frozen && g.pairs[k].local.foundation == done.local.foundation &&
             g.pairs[k].remote.foundation == done.remote.foundation { g.pairs[k].state = PairState.Waiting }
     }
-    let _ = g.follow(now)
+    let _ = g.follow(now, controlling)
     .Some(r)
 }

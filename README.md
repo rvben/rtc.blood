@@ -76,9 +76,19 @@ These rules are of our own design. None of them needs signaling.
 
 - **The other side gets another address**, because a router forgot a mapping or the machine took another line. That
   address becomes the path when a protected packet with a new number came from it, a check to it was answered, and
-  nothing came over the old path for half a second (7.5 seconds when only checks come from the new one). This follows
-  the path validation and migration of RFC 9000 and section 6 of RFC 9146. Who only copies packets cannot take over the
-  path while the real ones still arrive.
+  nothing came over the old path for half a second, or for two round trips when those take longer (7.5 seconds when
+  only checks come from the new one). This follows the path validation and migration of RFC 9000 and section 6 of RFC
+  9146. Who only copies packets cannot take over the path while the real ones still arrive.
+- **A better path works only after another one is chosen**, such as a cable that carries nothing in its first second.
+  The controlling side then measures both, five times and 100 ms apart, and chooses again when the better one answered
+  every time and takes less than three quarters of the time. A direct path replaces a relay without measuring. RFC 8445
+  (section 8.1.1) allows one choice, and lets the other side use the best of several, which is the last one here. A side
+  that stays where it was is not asked again, or after half a minute when that is a relay.
+- **The two sides send on different paths**, because a choice got lost or came late. The side that does not choose then
+  goes where the other one sends, also between addresses of its own, by the rule for another address above. That the
+  other side answers checks on the old path does not count: an agent answers on every path. The side that chooses only
+  follows to another address of the other side, and waits longer, so that the two do not swap places. Without any data
+  it takes several checks to notice, which is up to 35 seconds.
 - **The other side stops answering**: nothing for four round trips (1 to 5 seconds) after something went out that it has
   to answer, and no answer to a check either. The video, the sound and the timers of SCTP then stand still, and a check
   goes out every half second. With the first answer everything that waited goes out at once, the video with a keyframe
@@ -89,7 +99,7 @@ These rules are of our own design. None of them needs signaling.
   took to show, as section 4.5 of RFC 8083 asks. Congestion stops the video for good (`Stopped`), and so does a stream
   of which nothing ever arrived. `Peer.is_paused` tells whether encoding makes sense.
 
-Two changes need a new connection: another address of this side itself, and an address behind a relay that has no
+Two changes need a new connection: a new address of this side itself, and an address behind a relay that has no
 permission there yet.
 
 A program that continues over a new connection can end the old one with `Peer.leave` without sending a goodbye.

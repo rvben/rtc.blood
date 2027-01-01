@@ -16,6 +16,8 @@ priv struct World {
     far: Vec<std.sys.SocketAddr>
     /// Addresses that nothing reaches.
     dead: Vec<std.sys.SocketAddr>
+    /// Addresses to and from which 70 packets out of 100 are lost.
+    lossy: Vec<std.sys.SocketAddr>
     /// What a router makes of `A1`. The other side sees this address, and only packets to it reach `a`.
     outside: std.sys.SocketAddr
     cut: bool
@@ -23,8 +25,10 @@ priv struct World {
     mute: bool
     air: Vec<Flight>
     sent: u64
-    /// When `a` sent its checks.
+    /// When `a` sent its checks, over which paths, and the packets.
     checks: Vec<u64>
+    checked: Vec<rtc.ice.Path>
+    asked: Vec<Vec<u8>>
     a_events: Vec<rtc.ice.Event>
     b_events: Vec<rtc.ice.Event>
 }
@@ -51,7 +55,7 @@ priv fn World.new(seed: u64, a_controls: bool, b_controls: bool) -> World needs 
     World {
         a: rtc.ice.Agent.new(a_controls, seed_of(seed, 1), 20_000)?
         b: rtc.ice.Agent.new(b_controls, seed_of(seed, 2), 20_000)?
-        now: 5 * SECOND, seed: seed % 0x7fff_ffff, loss: 0, delay: 10_000, jitter: 0, far: [], dead: [], outside: address(A1), cut: false, mute: false, air: [], sent: 0, checks: []
+        now: 5 * SECOND, seed: seed % 0x7fff_ffff, loss: 0, delay: 10_000, jitter: 0, far: [], dead: [], lossy: [], outside: address(A1), cut: false, mute: false, air: [], sent: 0, checks: [], checked: [], asked: []
         a_events: [], b_events: []
     }
 }
@@ -87,9 +91,10 @@ priv fn World.collect(mut w: World) {
 priv fn World.launch(mut w: World, to_b: bool, t: rtc.ice.Transmit) {
     w.sent += 1
     // The class and the method of STUN: a request.
-    if to_b && t.packet.len() > 1 && t.packet[0] == 0 && t.packet[1] == 1 { w.checks.push(w.now) }
+    if to_b && t.packet.len() > 1 && t.packet[0] == 0 && t.packet[1] == 1 { w.checks.push(w.now); w.checked.push(t.path); w.asked.push(t.packet.clone()) }
     let lost = w.chance(100) < w.loss
     if lost || w.cut || (w.mute && to_b) || w.dead.contains(t.path.local) || w.dead.contains(t.path.remote) { return }
+    if (w.lossy.contains(t.path.local) || w.lossy.contains(t.path.remote)) && w.chance(100) < 70 { return }
     let detour = 0u64
     for x in w.far { if x == t.path.local || x == t.path.remote { detour += 2000 } }
     let at = w.now + w.delay + detour + (if w.jitter > 0 { w.chance(w.jitter) } else { 0u64 })
@@ -102,7 +107,8 @@ priv fn World.launch(mut w: World, to_b: bool, t: rtc.ice.Transmit) {
 priv fn World.deliver(mut w: World, f: Flight, arrival: rtc.wire.Arrival) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
     let local = f.path.remote
     if !f.to_b {
-        if local == w.outside { local = address(A1) } else if local == address(A1) { return }
+        // What a router made of this address before leads nowhere any more.
+        if local == w.outside { local = address(A1) } else if local == address(A1) || !w.a.local_candidates().any({ c => c.base == local }) { return }
     }
     let path = rtc.ice.Path { local, remote: f.path.local }
     if f.packet.is_empty() {
@@ -110,6 +116,16 @@ priv fn World.deliver(mut w: World, f: Flight, arrival: rtc.wire.Arrival) needs 
     } else {
         let _ = if f.to_b { w.b.handle_packet(w.now, local, path.remote, f.packet)? } else { w.a.handle_packet(w.now, local, path.remote, f.packet)? }
     }
+}
+
+/// Which checks of `a`, over this path or over all, are not a repeat of an earlier one.
+priv fn World.different_checks(w: World, path: Option<rtc.ice.Path>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..w.asked.len() {
+        // The transaction of a STUN message.
+        if (path is .None || path == .Some(w.checked[i])) && !w.asked[..i].any({ m => m[8..20] == w.asked[i][8..20] }) { out.push(i) }
+    }
+    out
 }
 
 /// Both sides send a protected packet every 50 ms for this many times.
@@ -121,13 +137,26 @@ priv fn World.talk(mut w: World, times: u64) needs { rtc.crypto.Primitives } fai
     }
 }
 
-/// Hands `a` a check of the other side, from this address to `A1`, that chooses the pair.
-priv fn World.choose(mut w: World, from: str) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+/// Hands `a` a check of the other side that chooses the pair of these addresses.
+priv fn World.choose(mut w: World, to: str, from: str) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    w.probe(to, from, true)?
+}
+
+/// The same, of which `chooses` tells if it chooses that pair.
+priv fn World.probe(mut w: World, to: str, from: str, chooses: bool) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
     let m = begin_check(w.a.local_credentials(), w.b.local_credentials())
     m.u64(rtc.stun.ICE_CONTROLLING, 0xffff_ffff_ffff_ffff)
-    m.flag(rtc.stun.USE_CANDIDATE)
+    if chooses { m.flag(rtc.stun.USE_CANDIDATE) }
     m.authenticate(std.bytes.of_str(w.a.local_credentials().pwd))?
-    assert w.a.handle_packet(w.now, address(A1), address(from), m.finish())?
+    assert w.a.handle_packet(w.now, address(to), address(from), m.finish())?
+}
+
+/// Both sides talk for 10 seconds, in which `a` stays on the pair of these addresses whatever `b` does.
+priv fn World.insist(mut w: World, to: str, from: str) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    for _ in 0..200 {
+        w.choose(to, from)?
+        w.talk(1)?
+    }
 }
 
 /// Hands `b` a check of the other side, which does not control, over the pair of these addresses.
@@ -271,6 +300,115 @@ test "ICE: many addresses on both sides leave room for one that a router made" {
     }
 }
 
+test "ICE: a dead best path gives way to one that works" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = World.new(2, false, true)?
+        w.add_hosts()
+        w.dead.push(address(A1))
+        w.introduce()
+        w.run(w.now + SECOND)?
+        assert w.a.path(w.now) == .Some(rtc.ice.Path { local: address(A2), remote: address(B1) })
+        assert w.agree()
+    }
+}
+
+/// Two machines on a wireless network, `a` with a cable as well that carries nothing in the first 0.3 seconds.
+/// By then the wireless path is chosen. Packets to and from `far` take longer.
+priv fn late_cable(seed: u64, a_controls: bool, far: Vec<std.sys.SocketAddr>) -> World needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let w = World.new(seed, a_controls, !a_controls)?
+    w.delay = 200
+    w.far = far.clone()
+    w.add_hosts()
+    w.dead = [address(A1), address(B2)]
+    w.introduce()
+    w.run(w.now + 3 * SECOND / 10)?
+    assert w.a.path(w.now) == .Some(rtc.ice.Path { local: address(A2), remote: address(B1) })
+    assert w.agree()
+    w.dead = [address(B2)]
+    w
+}
+
+/// Runs for two minutes, in which neither side leaves the path that it has after the first second.
+priv fn World.settles_on(mut w: World, local: str, remote: str) needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    w.run(w.now + SECOND)?
+    let path = rtc.ice.Path { local: address(local), remote: address(remote) }
+    assert w.a.path(w.now) == .Some(path) && w.agree()
+    let (ours, theirs) = (w.a_events.len(), w.b_events.len())
+    w.run(w.now + 120 * SECOND)?
+    assert w.a.path(w.now) == .Some(path) && w.agree()
+    assert w.a_events.len() == ours && w.b_events.len() == theirs
+}
+
+test "ICE: a better path that works late takes over within a second" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        for a_controls in [true, false] {
+            let w = late_cable(7, a_controls, [address(A2)])?
+            w.settles_on(A1, B1)?
+            // Each side had two paths and lost none.
+            assert w.a_events.len() == 2 && w.b_events.len() == 2
+            // The same when the last of its five answers takes longest.
+            let w = late_cable(7, a_controls, [address(A2)])?
+            w.run(w.now + 55 * SECOND / 100)?
+            assert w.a.path(w.now) == .Some(rtc.ice.Path { local: address(A2), remote: address(B1) })
+            w.far = [address(A2), address(A1), address(A1), address(A1)]
+            w.settles_on(A1, B1)?
+            // The same when the first of them takes longest.
+            let w = late_cable(7, a_controls, [address(A2), address(A1), address(A1), address(A1)])?
+            w.run(w.now + 28 * SECOND / 100)?
+            w.far = [address(A2)]
+            w.settles_on(A1, B1)?
+        }
+    }
+}
+
+test "ICE: a path that works late and is not quicker does not take over" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        for a_controls in [true, false] {
+            // As quick as the chosen one, and slower.
+            let w = late_cable(7, a_controls, [])?
+            w.settles_on(A2, B1)?
+            let w = late_cable(7, a_controls, [address(A1)])?
+            w.settles_on(A2, B1)?
+            // As quick as the chosen one, whose first check took longer than the others.
+            let w = late_cable(7, a_controls, [address(A2)])?
+            w.far = []
+            w.settles_on(A2, B1)?
+            // A tenth quicker than the chosen one.
+            let far = [address(A2) for _ in 0..10]
+            far.append_move([address(A1) for _ in 0..9])
+            let w = late_cable(7, a_controls, far)?
+            w.settles_on(A2, B1)?
+        }
+    }
+}
+
+test "ICE: a better path that loses packets does not take over" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = late_cable(seed, seed % 2 == 0, [address(A2)])?
+        w.lossy = [address(A1)]
+        w.talk(1200)?
+        assert w.a.path(w.now) == .Some(rtc.ice.Path { local: address(A2), remote: address(B1) })
+        assert w.agree() && !w.a_events.contains(.ConsentLost) && !w.b_events.contains(.ConsentLost)
+    }
+}
+
+test "ICE: a better path takes over only when all its trials are answered" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let late = rtc.ice.Path { local: address(A1), remote: address(B1) }
+        // Two checks go out before the trials: one of its own, and one because the other side checked the pair as well.
+        // Then come the five trials, and the check that chooses it. The network loses the answer to one of these six.
+        for lost in 2..8u64 {
+            let w = late_cable(7, true, [address(A2)])?
+            while w.different_checks(.Some(late)).len() <= lost && w.now < 8 * SECOND { w.run(w.now + 100)? }
+            assert w.now < 8 * SECOND
+            w.dead = [address(A1), address(B2)]
+            w.run(w.now + 50_000)?
+            w.dead = [address(B2)]
+            w.settles_on(if lost == 7 { A1 } else { A2 }, B1)?
+        }
+    }
+}
+
 test "ICE: a check that chooses the path keeps to the pace of the others" {
     provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
         // The best path answers soon, or so late that another one is chosen, which waited for it.
@@ -289,15 +427,445 @@ test "ICE: a check that chooses the path keeps to the pace of the others" {
     }
 }
 
-test "ICE: a dead best path gives way to one that works" {
+test "ICE: a check that chooses a better path keeps to the pace of the others" {
     provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
-        let w = World.new(2, false, true)?
-        w.add_hosts()
-        w.dead.push(address(A1))
+        // The second is longer than the pause between two trials.
+        for interval in [20_000u64, 150_000] {
+            for relayed in [false, true] {
+                let w = World.new(7, true, false)?
+                w.a = rtc.ice.Agent.new(true, seed_of(7, 1), interval)?
+                w.delay = 200
+                w.far = [address(A2), address(A2)]
+                w.dead = [address(A1)]
+                let _ = w.a.add_local(rtc.ice.Candidate.host(address(A1), 200))
+                let _ = w.a.add_local(if relayed { rtc.ice.Candidate.relayed(address(A2), 1) } else { rtc.ice.Candidate.host(address(A2), 100) })
+                let _ = w.b.add_local(rtc.ice.Candidate.host(address(B1), 200))
+                w.introduce()
+                // Nobody asks for consent within the four seconds of this test.
+                w.run(w.now + SECOND)?
+                assert w.agree() && w.a.path(w.now) is .Some(path) && path.local == address(A2)
+                w.dead = []
+                let before = w.different_checks(.None).len()
+                w.run(w.now + 3 * SECOND)?
+                assert w.agree() && w.a.path(w.now) is .Some(path) && path.local == address(A1)
+                let all = w.different_checks(.None)
+                let choices = [i for i in before..all.len() if rtc.stun.decode(w.asked[all[i]])?.has(rtc.stun.USE_CANDIDATE)]
+                assert choices.len() == 1
+                for i in choices {
+                    assert w.checks[all[i]] >= w.checks[all[i - 1]] + interval
+                    if i + 1 < all.len() { assert w.checks[all[i + 1]] >= w.checks[all[i]] + interval }
+                }
+            }
+        }
+    }
+}
+
+test "ICE: trials and the other checks keep to one pace" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = World.new(7, true, false)?
+        w.delay = 200
+        for i in 1..7u64 {
+            let (ours, theirs) = (address("192.0.2.${i}:4000"), address("198.51.100.${i}:5000"))
+            let _ = w.a.add_local(rtc.ice.Candidate.host(ours, (100 - i).to_u16()))
+            let _ = w.b.add_local(rtc.ice.Candidate.host(theirs, (100 - i).to_u16()))
+            if i < 6 { w.dead.push(ours); w.dead.push(theirs) } else { w.far = [ours, theirs] }
+        }
+        w.introduce()
+        while w.a.path(w.now) is .None && w.now < 8 * SECOND { w.run(w.now + 1000)? }
+        // Many pairs wait for their first check when the trials begin.
+        w.dead = []
+        w.run(w.now + 3 * SECOND)?
+        let begun: Vec<u64> = []
+        for i in w.different_checks(.None) {
+            if !rtc.stun.decode(w.asked[i])?.has(rtc.stun.USE_CANDIDATE) { begun.push(w.checks[i]) }
+        }
+        assert begun.len() > 40
+        for i in 1..begun.len() { assert begun[i] >= begun[i - 1] + 20_000 }
+    }
+}
+
+test "ICE: a better path takes over only after all trials and the answer to the last one" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        // With long pauses between two checks, and with answers that take longer than such a pause. The chosen path is
+        // slow in this many of its trials, and then as quick as the other.
+        for (interval, delay, slow) in [(300_000u64, 200u64, 1u64), (20_000, 20_000, 4)] {
+            let w = World.new(7, true, false)?
+            w.a = rtc.ice.Agent.new(true, seed_of(7, 1), interval)?
+            w.delay = delay
+            w.far = [address(A2) for _ in 0..8]
+            w.add_hosts()
+            w.dead = [address(A1), address(B2)]
+            w.introduce()
+            w.run(w.now + SECOND)?
+            let chosen = rtc.ice.Path { local: address(A2), remote: address(B1) }
+            assert w.agree() && w.a.path(w.now) == .Some(chosen)
+            w.dead = [address(B2)]
+            w.checked = []
+            let end = w.now + 3 * SECOND
+            while w.now < end && w.checked.count({ p => p == chosen }) < slow { w.run(w.now + 1000)? }
+            assert w.now < end
+            w.run(w.now + 50_000)?
+            w.far = []
+            w.run(w.now + 4 * SECOND)?
+            w.settles_on(A2, B1)?
+            assert w.a_events.len() == 1 && w.b_events.len() == 1
+        }
+    }
+}
+
+test "ICE: a better path that ends before the other side hears of the move leads back to the first one" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        for a_controls in [true, false] {
+            for words in [0u64, 200] {
+                let w = late_cable(7, a_controls, [address(A2)])?
+                let end = w.now + SECOND
+                // The side that does not choose moves first.
+                while w.now < end && w.agree() { w.run(w.now + 50)? }
+                assert w.now < end
+                w.dead.push(address(A1))
+                w.air = []
+                w.talk(words)?
+                w.run(w.now + 60 * SECOND)?
+                assert w.agree() && w.a.path(w.now) == .Some(rtc.ice.Path { local: address(A2), remote: address(B1) })
+                assert !w.a_events.contains(.ConsentLost) && !w.b_events.contains(.ConsentLost)
+            }
+        }
+    }
+}
+
+/// Two agents on `A1` and `B1`, of which `b` chooses. All four pairs work.
+priv fn chosen_by_b(seed: u64, delay: u64, jitter: u64) -> World needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let w = World.new(seed, false, true)?
+    w.delay = delay
+    w.jitter = jitter
+    w.add_hosts()
+    w.introduce()
+    w.run(w.now + 20 * SECOND)?
+    assert w.agree() && w.b.path(w.now) is .Some(_)
+    w
+}
+
+test "ICE: a late copy of an older choice does not leave the sides on two paths" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        // A network in one room, another continent, and a bad mobile network.
+        for (delay, jitter) in [(200u64, 0u64), (150_000, 50_000), (400_000, 200_000)] {
+            for (to, from) in [(A1, B2), (A2, B1), (A2, B2)] {
+                for words in [0u64, 120] {
+                    let w = chosen_by_b(seed, delay, jitter)?
+                    let path = w.b.path(w.now)
+                    let moves = w.b_events.len()
+                    w.choose(to, from)?
+                    w.run(w.now + 1)?
+                    // While something is said, the side that does not choose soon sees where the other one sends. Else
+                    // it has only the checks for consent to go by, 4 to 6 seconds apart, and moves with the first one
+                    // after 7.5 seconds. The other one also checks the pair that it left, once, when the consent for
+                    // that ends, and then the wait starts again. That makes 2 times 13.5 seconds. Our own consent for
+                    // the right pair can have ended by then, and then it takes one more check, 6 seconds later. The
+                    // differences in delay and a second copy add less than 2 seconds.
+                    w.talk(words)?
+                    if words == 0 { w.run(w.now + 35 * SECOND)? }
+                    assert w.agree() && w.b.path(w.now) == path
+                    w.talk(words * 10)?
+                    w.run(w.now + 60 * SECOND)?
+                    assert w.agree() && w.b.path(w.now) == path && w.b_events.len() == moves
+                }
+            }
+        }
+    }
+}
+
+test "ICE: a late copy of an older choice does not move the side that chooses, also after a quiet time" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        // Its last sign of life is then older than the time it gives the other side to come back.
+        for (delay, jitter) in [(200u64, 0u64), (150_000, 50_000), (400_000, 200_000)] {
+            for i in 0..30u64 {
+                let w = chosen_by_b(7 + i, delay, jitter)?
+                let path = w.b.path(w.now)
+                let moves = w.b_events.len()
+                w.choose(A2, B1)?
+                w.run(w.now + 2 * SECOND + i * SECOND / 5)?
+                w.talk(120)?
+                assert w.agree() && w.b.path(w.now) == path && w.b_events.len() == moves
+            }
+        }
+    }
+}
+
+test "ICE: a check on the chosen path does not keep a side there while data comes over another" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        // The side that chooses checks the path that it left, at a moment that depends on the seed.
+        for (seed, delay, jitter) in [(70u64, 400_000u64, 200_000u64), (155, 150_000, 50_000), (63, 400_000, 200_000)] {
+            let w = chosen_by_b(seed, delay, jitter)?
+            let path = w.b.path(w.now)
+            let moves = w.b_events.len()
+            w.choose(A2, B1)?
+            w.run(w.now + 1)?
+            w.talk(600)?
+            assert w.agree() && w.b.path(w.now) == path && w.b_events.len() == moves
+        }
+    }
+}
+
+test "ICE: one packet over another path and a check there much later do not move a quiet session" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        // So far away that the other path is checked before one is chosen. It works as long as somebody checks it.
+        let w = chosen_by_b(7, 150_000, 0)?
+        let path = w.a.path(w.now)
+        let moves = w.a_events.len()
+        w.talk(20)?
+        w.launch(false, rtc.ice.Transmit { path: rtc.ice.Path { local: address(B1), remote: address(A2) }, packet: [] })
+        for _ in 0..4 {
+            w.run(w.now + 15 * SECOND)?
+            w.probe(A2, B1, false)?
+            assert w.agree() && w.a.path(w.now) == path && w.a_events.len() == moves
+        }
+    }
+}
+
+test "ICE: the chosen path that is chosen again and again stays as it is" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = chosen_by_b(7, 150_000, 0)?
+        let sent = w.checks.len()
+        for _ in 0..200 {
+            w.choose(A1, B1)?
+            w.run(w.now + SECOND / 10)?
+        }
+        assert w.agree() && w.a_events.len() == 1 && w.b_events.len() == 1
+        // Only the checks for consent go out, every 4 to 6 seconds.
+        assert w.checks.len() - sent <= 5
+    }
+}
+
+test "ICE: over a long way nobody goes back before the other side has moved" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        // The time to the other side, and what the first path takes longer. The last answers come after a second copy of
+        // their request, so they do not tell how long a round trip takes.
+        for (delay, longer) in [(200u64, 10u64), (200_000, 100), (300_000, 60), (400_000, 200)] {
+            for a_controls in [true, false] {
+                for i in 0..10u64 {
+                    let w = World.new(7, a_controls, !a_controls)?
+                    w.delay = delay
+                    w.far = [address(A2) for _ in 0..longer]
+                    w.add_hosts()
+                    w.dead = [address(A1), address(B2)]
+                    w.introduce()
+                    w.talk(60 + i * 10)?
+                    assert w.agree() && w.a.path(w.now) == .Some(rtc.ice.Path { local: address(A2), remote: address(B1) })
+                    w.dead = [address(B2)]
+                    w.talk(600)?
+                    assert w.agree() && w.a.path(w.now) == .Some(rtc.ice.Path { local: address(A1), remote: address(B1) })
+                    assert w.a_events.len() == 2 && w.b_events.len() == 2
+                }
+            }
+        }
+    }
+}
+
+test "ICE: a side goes back only over a path that was answered just before" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        // Consent for the first path ends at about the time at which this side goes back to it.
+        for i in 0..40u64 {
+            let w = chosen_by_b(seed, 400_000, 0)?
+            let back = w.now + 8 * SECOND + i * 400_000
+            while w.now < back {
+                w.choose(A1, B2)?
+                w.run(w.now + SECOND / 2)?
+            }
+            w.run(w.now + 40 * SECOND)?
+            assert w.agree() && !w.a_events.contains(.ConsentLost) && !w.b_events.contains(.ConsentLost)
+        }
+    }
+}
+
+test "ICE: a side that stays on the first path is asked to move once" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        // The first path differs from the better one in an address of the side that stays, or in one of the other side.
+        for (slow, late, other) in [(A2, A1, B2), (B2, B1, A2)] {
+            let w = World.new(7, false, true)?
+            w.delay = 200
+            w.far = [address(slow)]
+            w.add_hosts()
+            w.dead = [address(late), address(other)]
+            w.introduce()
+            w.run(w.now + 3 * SECOND / 10)?
+            w.dead = [address(other)]
+            w.run(w.now + SECOND)?
+            assert w.agree() && w.b.path(w.now) == .Some(rtc.ice.Path { local: address(B1), remote: address(A1) })
+            assert w.b_events.len() == 2
+            // The other side never goes along.
+            let (to, from) = if slow == A2 { (A2, B1) } else { (A1, B2) }
+            w.insist(to, from)?
+            if slow == A2 {
+                // We go back to where it sends, and stay there.
+                assert w.agree() && w.b.path(w.now) == .Some(rtc.ice.Path { local: address(B1), remote: address(A2) })
+                assert w.b_events.len() == 3
+            } else {
+                // Which of our own addresses to use is ours to decide. What comes to the other one arrives as well.
+                assert w.b.path(w.now) == .Some(rtc.ice.Path { local: address(B1), remote: address(A1) })
+                assert w.b_events.len() == 2
+            }
+        }
+    }
+}
+
+test "ICE: a side that stays on the relay is asked to leave it once in half a minute" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let relay = "203.0.113.1:3000"
+        let w = World.new(7, false, true)?
+        let _ = w.a.add_local(rtc.ice.Candidate.host(address(A1), 200))
+        let _ = w.a.add_local(rtc.ice.Candidate.relayed(address(relay), 1))
+        let _ = w.b.add_local(rtc.ice.Candidate.host(address(B1), 200))
+        w.dead = [address(A1)]
         w.introduce()
         w.run(w.now + SECOND)?
-        assert w.a.path(w.now) == .Some(rtc.ice.Path { local: address(A2), remote: address(B1) })
+        assert w.agree() && w.a.is_relayed(w.now)
+        w.dead = []
+        w.run(w.now + 5 * SECOND)?
+        assert w.agree() && !w.a.is_relayed(w.now)
+        w.insist(relay, B1)?
+        assert w.agree() && w.a.is_relayed(w.now)
+        assert w.b_events.len() == 3
+        w.run(w.now + 90 * SECOND)?
+        assert w.agree() && !w.a.is_relayed(w.now)
+        assert w.b_events.len() == 4
+    }
+}
+
+test "ICE: the relay is left again when the other side keeps the direct path alive" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let relay = "203.0.113.1:3000"
+        let w = World.new(7, false, true)?
+        let _ = w.a.add_local(rtc.ice.Candidate.host(address(A1), 200))
+        let _ = w.a.add_local(rtc.ice.Candidate.relayed(address(relay), 1))
+        let _ = w.b.add_local(rtc.ice.Candidate.host(address(B1), 200))
+        w.dead = [address(A1)]
+        w.introduce()
+        w.run(w.now + SECOND)?
+        w.dead = []
+        w.run(w.now + 5 * SECOND)?
+        w.insist(relay, B1)?
+        assert w.agree() && w.a.is_relayed(w.now)
+        // So the direct pair works all the time, and there is nothing to try again.
+        for _ in 0..12 {
+            w.run(w.now + 5 * SECOND)?
+            w.check(B1, A1)?
+        }
+        assert w.agree() && !w.a.is_relayed(w.now)
+    }
+}
+
+test "ICE: many better paths that work late are not all tried at the same moment" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = World.new(7, true, false)?
+        w.delay = 200
+        for i in 1..7u64 {
+            let (ours, theirs) = (address("192.0.2.${i}:4000"), address("198.51.100.${i}:5000"))
+            let _ = w.a.add_local(rtc.ice.Candidate.host(ours, (100 - i).to_u16()))
+            let _ = w.b.add_local(rtc.ice.Candidate.host(theirs, (100 - i).to_u16()))
+            if i < 6 { w.dead.push(ours); w.dead.push(theirs) } else { w.far = [ours, theirs] }
+        }
+        w.introduce()
+        w.run(w.now + 2 * SECOND)?
         assert w.agree()
+        w.dead = []
+        w.checks = []
+        w.checked = []
+        w.run(w.now + 60 * SECOND)?
+        assert w.agree() && w.a.path(w.now) is .Some(path) && !w.far.contains(path.local) && !w.far.contains(path.remote)
+        for i in 3..w.checks.len() { assert w.checks[i] >= w.checks[i - 3] + 10_000 }
+        // Nor are the trials of one of them, which a short gap in the network could take all.
+        for path in w.checked {
+            let times = [w.checks[i] for i in 0..w.checks.len() if w.checked[i] == path]
+            for i in 4..times.len() { assert times[i] >= times[i - 4] + 200_000 }
+        }
+    }
+}
+
+/// Two agents that use the path between `A2` and `B2`, when the other three begin to work. The one between `local` and
+/// `remote` is the quickest and takes `delay`, and the one over `slow` would do as well if it were the only one.
+priv fn better_paths(delay: u64, local: str, remote: str, slow: str) -> World needs { rtc.crypto.Primitives } fails { rtc.crypto.Error } {
+    let w = World.new(7, true, false)?
+    w.delay = delay
+    let slowest = address(if local == A2 { B2 } else { A2 })
+    w.far = [slowest for _ in 0..10]
+    w.far.append_move([address(slow) for _ in 0..4])
+    w.add_hosts()
+    w.dead = [address(A1), address(B1)]
+    w.introduce()
+    w.run(w.now + 3 * SECOND / 10)?
+    assert w.a.path(w.now) == .Some(rtc.ice.Path { local: address(A2), remote: address(B2) })
+    w.dead = []
+    w
+}
+
+test "ICE: the quickest of two better paths that work late takes over" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        // With answers that come before the next check, and after it.
+        for delay in [200u64, 20_000] {
+            // The quickest is the first whose trials are over, the second, or the last.
+            for (local, remote, slow) in [(A1, B1, B2), (A1, B2, B1), (A2, B1, A1)] {
+                let w = better_paths(delay, local, remote, slow)?
+                w.settles_on(local, remote)?
+                assert w.a_events.len() == 2
+            }
+        }
+    }
+}
+
+test "ICE: a quicker path that ranks lower does not take over" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = World.new(7, true, false)?
+        w.delay = 200
+        // So slow that the other pairs are checked as well before its answer comes.
+        w.far = [address(A1) for _ in 0..8]
+        w.far.append_move([address(B1) for _ in 0..8])
+        w.add_hosts()
+        w.introduce()
+        w.run(w.now + SECOND)?
+        let quick = rtc.ice.Path { local: address(A2), remote: address(B2) }
+        let asked = w.different_checks(.Some(quick)).len()
+        assert asked > 0
+        w.settles_on(A1, B1)?
+        assert w.different_checks(.Some(quick)).len() == asked
+    }
+}
+
+test "ICE: the quickest path is waited for when other checks hold up its trials" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = better_paths(200, A2, B1, A1)?
+        let slow = rtc.ice.Path { local: address(A1), remote: address(B1) }
+        // Two checks and five trials.
+        while w.different_checks(.Some(slow)).len() < 7 && w.now < 8 * SECOND { w.run(w.now + 1000)? }
+        assert w.now < 8 * SECOND
+        for i in 3..8u64 {
+            let nobody = address("198.51.100.${i}:2000")
+            w.dead.push(nobody)
+            w.a.add_remote(rtc.ice.Candidate.host(nobody, 150))
+        }
+        w.settles_on(A2, B1)?
+    }
+}
+
+test "ICE: a better path that works late on a bad network does not prevent agreement" (seed: u64) {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = World.new(seed, seed % 2 == 0, seed % 2 == 1)?
+        w.loss = seed % 31
+        w.delay = 200
+        w.jitter = 1 + seed % 7 * 20_000
+        w.far = [address(A2)]
+        w.add_hosts()
+        w.dead = [address(A1), address(B2)]
+        w.introduce()
+        w.run(w.now + seed % 40 * SECOND / 10)?
+        w.dead = [address(B2)]
+        // Without loss before the first consent ends, as in `bad_network`.
+        w.run(w.now + 20 * SECOND)?
+        w.loss = 0
+        w.run(w.now + 40 * SECOND)?
+        assert w.agree()
+        let (path, ours, theirs) = (w.a.path(w.now), w.a_events.len(), w.b_events.len())
+        w.run(w.now + 120 * SECOND)?
+        assert w.agree() && w.a.path(w.now) == path && w.a_events.len() == ours && w.b_events.len() == theirs
     }
 }
 
@@ -347,8 +915,11 @@ test "ICE: the last choice of the other side counts" {
         again.flag(rtc.stun.USE_CANDIDATE)
         again.authenticate(std.bytes.of_str(ours.pwd))?
         assert w.b.handle_packet(w.now, address(B1), address(A2), again.finish())?
-        w.run(w.now + 60 * SECOND)?
+        w.run(w.now + SECOND / 10)?
         assert w.b.path(w.now) == .Some(rtc.ice.Path { local: address(B1), remote: address(A2) })
+        // The choice was not one of `a`, which goes on sending from the address that it chose.
+        w.run(w.now + 60 * SECOND)?
+        assert w.agree() && w.b.path(w.now) == .Some(rtc.ice.Path { local: address(B1), remote: address(A1) })
         assert !w.b_events.contains(.ConsentLost)
     }
 }
@@ -414,6 +985,8 @@ priv fn World.is_followed(w: World) -> bool {
 test "ICE: a machine whose address changes is followed within a second" (seed: u64) {
     provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
         let w = settled(seed)?
+        // No other path is left that could turn out to be quicker.
+        w.dead = [address(A2), address(B2)]
         w.jitter = 30_000
         w.talk(20)?
         assert w.is_followed()
@@ -506,7 +1079,27 @@ test "ICE: copies from another address do not even lead to a check" {
         w.dead = [address(A1)]
         for _ in 0..200u64 {
             w.b.heard(w.now, rtc.ice.Path { local: address(B1), remote: stranger }, .Repeated)
+            w.b.handle_timeout(w.now)?
             while w.b.poll_transmit() is .Some(t) { assert t.path.remote != stranger }
+            w.run(w.now + 50_000)?
+        }
+        assert w.b_events.len() == 1
+    }
+}
+
+test "ICE: packets at another address of ours that is not known to work lead to nothing" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        let w = World.new(5, true, false)?
+        w.add_hosts()
+        w.introduce()
+        // The other pairs lose their consent.
+        w.run(w.now + 40 * SECOND)?
+        assert w.agree() && w.b.path(w.now) == .Some(rtc.ice.Path { local: address(B1), remote: address(A1) })
+        w.dead = [address(A1)]
+        for _ in 0..200u64 {
+            w.b.heard(w.now, rtc.ice.Path { local: address(B2), remote: address(A1) }, .Fresh)
+            w.b.handle_timeout(w.now)?
+            while w.b.poll_transmit() is .Some(t) { assert t.path.local != address(B2) }
             w.run(w.now + 50_000)?
         }
         assert w.b_events.len() == 1
@@ -792,7 +1385,7 @@ test "ICE: a check that repeats the choice does not end a silence" {
         let known = w.a_events.len()
         assert w.a_events[known - 1] == rtc.ice.Event.Silent
         // Some choose a pair with every check that they send.
-        w.choose(B1)?
+        w.choose(A1, B1)?
         w.run(w.now + 1000)?
         assert w.a_events.len() == known
     }
@@ -807,9 +1400,9 @@ test "ICE: the last choice counts, also when it is one from before" {
         w.run(w.now + SECOND)?
         assert w.a.path(w.now) is .Some(path) && path == rtc.ice.Path { local: address(A1), remote: address(B1) }
         // This pair does not work yet, so the choice waits for it.
-        w.choose(B2)?
+        w.choose(A1, B2)?
         w.run(w.now + 1000)?
-        w.choose(B1)?
+        w.choose(A1, B1)?
         w.dead = []
         w.run(w.now + 10 * SECOND)?
         assert w.a.path(w.now) is .Some(path) && path.remote == address(B1)
