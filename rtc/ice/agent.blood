@@ -461,7 +461,11 @@ priv fn Agent.handle_request(mut a: Agent, now: u64, path: Path, m: rtc.stun.Mes
     let .Some(i) = known else { return true }
     a.current.pairs[i].proven = true
     let chosen = m.has(rtc.stun.USE_CANDIDATE) && !a.controlling
-    if a.current.pairs[i].is_usable(now) {
+    // Only the pair in use is asked for consent. A move to another one that was not asked for a while waits for an
+    // answer, because consent for it may be about to end.
+    let moves = chosen && a.current.best(now) != .Some(i)
+    let works = a.current.pairs[i].is_usable(now) && (!moves || a.current.pairs[i].is_fresh(now))
+    if works {
         if chosen { a.current.settle_on(now, i, a.controlling) }
     } else {
         if chosen {

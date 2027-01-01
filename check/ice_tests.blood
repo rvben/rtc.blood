@@ -636,6 +636,58 @@ test "ICE: the chosen path that is chosen again and again stays as it is" {
     }
 }
 
+test "ICE: a late choice of a path whose consent is about to end does not end the session" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        // So far away that each pair is checked before one is chosen. Nobody asks for consent on the others after that.
+        for i in 0..30u64 {
+            let w = chosen_by_b(7, 150_000, 0)?
+            w.run(w.now + i * SECOND / 2)?
+            w.choose(A2, B2)?
+            w.run(w.now + 60 * SECOND)?
+            assert w.agree() && !w.a_events.contains(.ConsentLost) && !w.b_events.contains(.ConsentLost)
+        }
+    }
+}
+
+test "ICE: a late first choice of a path that is not in use does not end the session" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        // `b` hears of `a` this late, and then cannot use the best path for a moment.
+        for i in 0..60u64 {
+            let w = World.new(7, false, true)?
+            w.add_hosts()
+            assert w.a.set_remote_credentials(w.now, w.b.local_credentials())
+            for c in w.b.local_candidates().to_vec() { w.a.add_remote(c) }
+            w.run(w.now + i * SECOND / 2)?
+            assert w.b.set_remote_credentials(w.now, w.a.local_credentials())
+            for c in w.a.local_candidates().to_vec() { w.b.add_remote(c) }
+            w.dead = [address(A1)]
+            w.run(w.now + SECOND)?
+            w.dead = []
+            w.run(w.now + 40 * SECOND)?
+            assert w.agree() && !w.a_events.contains(.ConsentLost) && !w.b_events.contains(.ConsentLost)
+        }
+    }
+}
+
+test "ICE: a first choice that comes late does not end the session" {
+    provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
+        // The network fails for this long as soon as `a` has its first answer. The other side chooses after that.
+        for i in 0..28u64 {
+            let w = World.new(7, false, true)?
+            let _ = w.a.add_local(rtc.ice.Candidate.host(address(A1), 200))
+            let _ = w.b.add_local(rtc.ice.Candidate.host(address(B1), 200))
+            w.introduce()
+            while w.a.path(w.now) is .None && w.now < 6 * SECOND { w.run(w.now + 1000)? }
+            w.air = []
+            w.cut = true
+            w.run(w.now + i * SECOND / 2)?
+            w.cut = false
+            w.run(w.now + 30 * SECOND)?
+            assert w.agree() && !w.a_events.contains(.ConsentLost) && !w.b_events.contains(.ConsentLost)
+        }
+    }
+}
+
 test "ICE: over a long way nobody goes back before the other side has moved" {
     provide { rtc.openssl.Native, rtc.openssl.OpenSsl } {
         // The time to the other side, and what the first path takes longer. The last answers come after a second copy of
