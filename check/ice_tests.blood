@@ -555,27 +555,31 @@ test "ICE: a path on which nothing answers is silent after two seconds, and the 
         w.add_hosts()
         w.introduce()
         w.run(w.now + 2 * SECOND)?
+        // A side can use another path for a moment before the one that is chosen.
+        assert w.agree()
+        w.a_events = []
+        w.b_events = []
         w.cut = true
         w.a.expects(w.now)
         w.run(w.now + 1_900_000)?
-        assert w.a_events.len() == 1
+        assert w.a_events.is_empty()
         w.run(w.now + 200_000)?
-        assert w.a_events.len() == 2 && w.a_events[1] == rtc.ice.Event.Silent
+        assert w.a_events.len() == 1 && w.a_events[0] == rtc.ice.Event.Silent
         // The path stays in use. Two checks go out each second, and those of the other side for consent.
         let before = w.sent
         w.run(w.now + 10 * SECOND + seed % 5 * SECOND)?
-        assert w.agree() && w.a_events.len() == 2
+        assert w.agree() && w.a_events.len() == 1
         assert w.sent - before >= 20 && w.sent - before <= 2 * 14 + 4
         w.cut = false
         w.run(w.now + 500_000 + 2 * (w.delay + w.jitter))?
-        assert w.a_events.len() == 3 && w.a_events[2] == rtc.ice.Event.Answering
+        assert w.a_events.len() == 2 && w.a_events[1] == rtc.ice.Event.Answering
         // Nobody asked for an answer there.
-        assert w.b_events.len() == 1
+        assert w.b_events.is_empty()
         // And back to a check every five seconds.
         w.run(w.now + SECOND)?
         let after = w.sent
         w.run(w.now + 50 * SECOND)?
-        assert w.sent - after <= 52 && w.a_events.len() == 3
+        assert w.sent - after <= 52 && w.a_events.len() == 2
     }
 }
 
